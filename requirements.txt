@@ -12,7 +12,7 @@ aiosqlite==0.22.1
     # via streamvault
 alembic==1.20.1
     # via streamvault
-annotated-doc==0.0.6
+annotated-doc==0.0.7
     # via fastapi
 annotated-types==0.8.0
     # via pydantic
@@ -22,7 +22,7 @@ anyio==4.16.0
     #   httpx
     #   starlette
     #   watchfiles
-apprise==2.2.0
+apprise==2.3.0
     # via streamvault
 argon2-cffi==25.1.0
     # via streamvault
@@ -33,11 +33,11 @@ attrs==26.1.0
     #   aiohttp
     #   outcome
     #   trio
-bcrypt==5.0.0
+bcrypt==5.1.0
     # via streamvault
-cachetools==8.0.0
+cachetools==8.0.5
     # via streamvault
-certifi==2026.10.23
+certifi==2026.11.20
     # via
     #   apprise
     #   httpcore
@@ -49,7 +49,7 @@ cffi==2.1.1
     #   argon2-cffi-bindings
     #   cryptography
     #   trio
-charset-normalizer==3.5.2
+charset-normalizer==3.5.3
     # via requests
 click==8.5.1
     # via
@@ -60,7 +60,7 @@ cryptography==50.0.2
     #   http-ece
     #   py-vapid
     #   streamvault
-fastapi==0.163.1
+fastapi==0.165.1
     # via streamvault
 frozenlist==1.8.0
     # via
@@ -79,9 +79,9 @@ httpcore==1.0.9
     # via httpx
 httptools==0.9.0
     # via uvicorn
-httpx==0.28.1
+httpx==0.29.0
     # via streamvault
-idna==3.20
+idna==3.21
     # via
     #   anyio
     #   httpx
@@ -90,11 +90,11 @@ idna==3.20
     #   yarl
 isodate==0.7.2
     # via streamlink
-lxml==6.1.3
+lxml==6.2.1
     # via streamlink
 mako==1.4.3
     # via alembic
-markdown==3.11.3
+markdown==3.11.4
     # via apprise
 markupsafe==3.0.4
     # via mako
@@ -106,7 +106,7 @@ oauthlib==4.0.1
     # via
     #   requests-oauthlib
     #   streamvault
-opentelemetry-api==1.45.2
+opentelemetry-api==1.45.3
     # via fastapi
 outcome==1.3.0.post0
     # via
@@ -134,15 +134,15 @@ pycountry==26.2.16
     # via streamlink
 pycparser==3.12 ; implementation_name != 'PyPy'
     # via cffi
-pycryptodome==4.5.0
+pycryptodome==4.7.0
     # via streamlink
-pydantic==2.14.3
+pydantic==2.14.4
     # via
     #   fastapi
     #   pydantic-settings
-pydantic-core==2.50.4
+pydantic-core==2.50.5
     # via pydantic
-pydantic-settings==2.16.3
+pydantic-settings==2.16.4
     # via streamvault
 pyjwt==2.15.1
     # via streamvault
@@ -155,7 +155,7 @@ python-dotenv==1.2.4
     #   uvicorn
 python-multipart==0.0.34
     # via streamvault
-pyyaml==6.0.3
+pyyaml==6.0.4
     # via
     #   apprise
     #   uvicorn
@@ -170,7 +170,7 @@ sniffio==1.3.1
     # via trio
 sortedcontainers==2.4.0
     # via trio
-sqlalchemy==2.1.8
+sqlalchemy==2.1.9
     # via
     #   alembic
     #   streamvault
@@ -210,7 +210,7 @@ urllib3==2.8.0
     #   apprise
     #   requests
     #   streamlink
-uvicorn==0.54.0
+uvicorn==0.55.0
     # via streamvault
 uvloop==0.23.0 ; platform_python_implementation != 'PyPy' and sys_platform != 'cygwin' and sys_platform != 'win32'
     # via uvicorn
