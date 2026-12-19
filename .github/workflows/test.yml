@@ -174,7 +174,7 @@ jobs:
       - name: Set up Node.js 24
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
-          node-version: '24'
+          node-version: '^24.24.0'
           cache: 'npm'
           cache-dependency-path: app/frontend/package-lock.json
 
@@ -275,7 +275,7 @@ jobs:
       - name: Set up Node.js 24
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
-          node-version: '24'
+          node-version: '^24.24.0'
           cache: 'npm'
           cache-dependency-path: app/frontend/package-lock.json
       - name: Install dependencies
@@ -339,7 +339,7 @@ jobs:
           fetch-depth: 0
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
-          node-version: '24'
+          node-version: '^24.24.0'
           cache: npm
           cache-dependency-path: app/frontend/package-lock.json
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
@@ -381,7 +381,7 @@ jobs:
       - name: Set up Node.js 24
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
-          node-version: '24'
+          node-version: '^24.24.0'
           cache: 'npm'
           cache-dependency-path: app/frontend/package-lock.json
       - name: Install dependencies and Chromium
@@ -410,7 +410,7 @@ jobs:
       - name: Set up Node.js 24
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
-          node-version: '24'
+          node-version: '^24.24.0'
           cache: 'npm'
           cache-dependency-path: app/frontend/package-lock.json
       - name: Prefer the Ubuntu archive on affected EC2 runners
@@ -444,7 +444,7 @@ jobs:
       - name: Set up Node.js 24
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
-          node-version: '24'
+          node-version: '^24.24.0'
           cache: 'npm'
           cache-dependency-path: app/frontend/package-lock.json
       - name: Install dependencies and Chromium
@@ -470,7 +470,7 @@ jobs:
           python-version: '3.14'
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
-          node-version: '24'
+          node-version: '^24.24.0'
           cache: 'npm'
           cache-dependency-path: app/frontend/package-lock.json
       - name: Install locked dependencies and Chromium
