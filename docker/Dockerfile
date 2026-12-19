@@ -146,7 +146,7 @@ RUN mkdir -p \
 # RUN apk del gcc g++ python3-dev musl-dev cmake
 
 # Switch to non-root user for security
-USER appuser
+USER 1000:1000
 
 # Labels for image metadata (OCI standard)
 LABEL org.opencontainers.image.title="StreamVault" \
@@ -160,7 +160,7 @@ LABEL org.opencontainers.image.title="StreamVault" \
 # Health check for container orchestration
 # Uses the /api/health/live endpoint for lightweight liveness checks
 HEALTHCHECK --interval=30s --timeout=10s --start-period=40s --retries=3 \
-    CMD python -m app.healthcheck
+    CMD ["python", "-m", "app.healthcheck"]
 
 EXPOSE 7000
 
@@ -206,7 +206,7 @@ RUN mkdir -p /recordings && \
     chown -R appuser:appuser /recordings && \
     chmod 775 /recordings
 
-USER appuser
+USER 1000:1000
 WORKDIR /app
 
 # Labels for image metadata (OCI standard)
@@ -220,7 +220,7 @@ LABEL org.opencontainers.image.title="StreamVault" \
 
 # Health check for container orchestration
 HEALTHCHECK --interval=30s --timeout=10s --start-period=40s --retries=3 \
-    CMD python -m app.healthcheck
+    CMD ["python", "-m", "app.healthcheck"]
 
 EXPOSE 7000
 
