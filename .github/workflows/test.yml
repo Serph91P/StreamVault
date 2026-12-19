@@ -49,7 +49,7 @@ jobs:
           base_dir=$(mktemp -d "$RUNNER_TEMP/streamvault-coverage-base.XXXXXX")
           git archive "$COVERAGE_BASE_SHA" | tar -x -C "$base_dir"
           cd "$base_dir"
-          if [[ -e pyproject.toml || -e uv.lock ]]; then
+          if [[ -e pyproject.toml || -L pyproject.toml || -e uv.lock || -L uv.lock ]]; then
             if [[ ! -f pyproject.toml || ! -f uv.lock ]]; then
               echo 'Base coverage requires both pyproject.toml and uv.lock for a uv project.' >&2
               exit 1
