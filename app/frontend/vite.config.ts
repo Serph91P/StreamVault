@@ -181,9 +181,6 @@ export default defineConfig({
     // PERFORMANCE OPTIMIZATION
     rollupOptions: {
       output: {
-        chunkFileNames: chunk => chunk.name === 'hls.min'
-          ? 'assets/hls-[hash].js'
-          : 'assets/[name]-[hash].js',
         manualChunks(id) {
           // Split vendor libraries for better caching
           if (id.includes('node_modules/vue/') || id.includes('node_modules/vue-router/')) {
