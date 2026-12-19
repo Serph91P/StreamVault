@@ -84,7 +84,7 @@ def _validate_runtime_contract(dockerfile: str) -> None:
     ]
     assert user_instructions
     final_user_index, final_user = user_instructions[-1]
-    assert final_user == "appuser"
+    assert final_user == "1000:1000"
 
     assert copy_index < cleanup_index < final_user_index
     assert all("setuptools==" not in value for _, value in runtime)
@@ -106,6 +106,18 @@ def _validate_runtime_contract(dockerfile: str) -> None:
 
 def test_runtime_image_removes_pip_and_normalizes_public_runtime_paths():
     _validate_runtime_contract(DOCKERFILE.read_text(encoding="utf-8"))
+
+
+def test_final_image_exposes_numeric_nonroot_user_and_group():
+    instructions = _instructions(DOCKERFILE.read_text(encoding="utf-8"))
+    final_users = []
+    stage = None
+    for keyword, value in instructions:
+        if keyword == "FROM":
+            stage = value.rsplit(" ", 1)[-1]
+        elif keyword == "USER" and stage == "final":
+            final_users.append(value)
+    assert final_users[-1:] == ["1000:1000"]
 
 
 def test_contract_rejects_commented_out_runtime_cleanup():
@@ -133,12 +145,12 @@ def test_contract_rejects_runtime_package_upgrade_removal():
 
 def test_contract_rejects_later_root_user_override():
     dockerfile = DOCKERFILE.read_text(encoding="utf-8")
-    marker = "USER appuser\nWORKDIR /app"
+    marker = "USER 1000:1000\nWORKDIR /app"
     assert marker in dockerfile
 
     with pytest.raises(AssertionError):
         _validate_runtime_contract(
-            dockerfile.replace(marker, "USER appuser\nUSER root\nWORKDIR /app", 1)
+            dockerfile.replace(marker, "USER 1000:1000\nUSER root\nWORKDIR /app", 1)
         )
 
 
