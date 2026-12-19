@@ -42,18 +42,33 @@ jobs:
           sudo apt-get install -y --no-install-recommends ffmpeg
 
       - name: Measure actual base repository coverage
+        shell: bash
         env:
           COVERAGE_BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: |
           base_dir=$(mktemp -d "$RUNNER_TEMP/streamvault-coverage-base.XXXXXX")
           git archive "$COVERAGE_BASE_SHA" | tar -x -C "$base_dir"
-          uv sync --project "$base_dir" --locked --all-groups
-          (
-            cd "$base_dir"
-            uv run pytest tests/ -q --cov=app \
-              --cov-report=json:"$GITHUB_WORKSPACE/base-coverage.json" \
-              --cov-report= --tb=short
-          )
+          cd "$base_dir"
+          if [[ -e pyproject.toml || -L pyproject.toml || -e uv.lock || -L uv.lock ]]; then
+            if [[ ! -f pyproject.toml || ! -f uv.lock ]]; then
+              echo 'Base coverage requires both pyproject.toml and uv.lock for a uv project.' >&2
+              exit 1
+            fi
+            uv sync --locked --all-groups
+          elif [[ -f requirements.txt ]]; then
+            uv venv --python "$(command -v python)" .venv
+            uv pip install --python .venv/bin/python -r requirements.txt pytest pytest-asyncio pytest-cov httpx
+            # Match the branch and subprocess coverage enabled by the modern config.
+            export COVERAGE_RCFILE="$base_dir/.legacy-base.coveragerc"
+            printf '[run]\nbranch = true\npatch = subprocess\n' > "$COVERAGE_RCFILE"
+          else
+            echo 'Base coverage requires pyproject.toml and uv.lock, or legacy requirements.txt.' >&2
+            exit 1
+          fi
+          export PATH="$base_dir/.venv/bin:$PATH"
+          .venv/bin/python -m pytest tests/ -q --cov=app \
+            --cov-report=json:"$GITHUB_WORKSPACE/base-coverage.json" \
+            --cov-report= --tb=short
 
       - name: Save base coverage
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
