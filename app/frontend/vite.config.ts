@@ -3,6 +3,7 @@ import { defineConfig, type Plugin } from 'vite'
 import vue from '@vitejs/plugin-vue'
 import { VitePWA } from 'vite-plugin-pwa'
 import type { RuntimeCaching } from 'workbox-build'
+import { minifySync as oxcMinify } from 'rolldown/utils'
 import { compactProductionChunks } from './scripts/compact-production-chunks'
 
 // Auth stays outside precache and SPA fallback. Only this public document route
@@ -76,13 +77,16 @@ function retryableSettingsPanelHost(): Plugin {
       // entry cannot poison a later user retry. Because this generated import
       // bypasses Vite's normal preload wrapper, restore the chunk's extracted
       // CSS dependency explicitly and resolve only after it has loaded.
+      const references = `const panelUrl=${JSON.stringify(relativePanelHostChunk)},panelCssUrls=${JSON.stringify(relativePanelHostCss)};\n`
+      const source = `const loadCss=(path,query)=>{const url=new URL(path,import.meta.url);if([...document.styleSheets].some(({href})=>href&&new URL(href).pathname===url.pathname))return;return new Promise((resolve,reject)=>{const link=document.createElement('link');link.rel='stylesheet';link.href=url.href+query;link.onload=()=>resolve();link.onerror=()=>{link.remove();reject(new Error('Settings panel stylesheet could not be loaded'))};document.head.append(link)})};
+export const loadSettingsPanelHost=async attempt=>{const query='?retry='+encodeURIComponent(attempt);const[,panelModule]=await Promise.all([Promise.all(panelCssUrls.map(url=>loadCss(url,query))),import(panelUrl+query)]);return panelModule};
+`
+      // Assets emitted in generateBundle do not pass through renderChunk.
+      const { code } = oxcMinify(publicPath, source, { compress: true, mangle: true })
       this.emitFile({
         type: 'asset',
         fileName: publicPath.slice(1),
-        source: `const panelUrl=${JSON.stringify(relativePanelHostChunk)},panelCssUrls=${JSON.stringify(relativePanelHostCss)};
-const loadCss=(path,attempt)=>{const url=new URL(path,import.meta.url);if([...document.styleSheets].some(({href})=>href&&new URL(href).pathname===url.pathname))return;return new Promise((resolve,reject)=>{const link=document.createElement('link');link.rel='stylesheet';link.href=url.href+'?retry='+encodeURIComponent(attempt);link.onload=()=>resolve();link.onerror=()=>{link.remove();reject(new Error('Settings panel stylesheet could not be loaded'))};document.head.append(link)})};
-export const loadSettingsPanelHost=async attempt=>{const[,panelModule]=await Promise.all([Promise.all(panelCssUrls.map(url=>loadCss(url,attempt))),import(panelUrl+'?retry='+encodeURIComponent(attempt))]);return panelModule};
-`,
+        source: references + code,
       })
     },
   }
@@ -177,9 +181,6 @@ export default defineConfig({
     // PERFORMANCE OPTIMIZATION
     rollupOptions: {
       output: {
-        chunkFileNames: chunk => chunk.name === 'hls.min'
-          ? 'assets/hls-[hash].js'
-          : 'assets/[name]-[hash].js',
         manualChunks(id) {
           // Split vendor libraries for better caching
           if (id.includes('node_modules/vue/') || id.includes('node_modules/vue-router/')) {
