@@ -142,6 +142,8 @@ def test_full_head_and_base_measurements_have_separate_unweakened_job_limits():
         ),
         ({"requirements.txt": "", "pyproject.toml": ""}, "", False),
         ({"requirements.txt": "", "uv.lock": "locked"}, "", False),
+        ({"requirements.txt": "", "uv.lock": None}, "", False),
+        ({"requirements.txt": "", "pyproject.toml": None}, "", False),
         (
             {"requirements.txt": "", "pyproject.toml": "", "uv.lock": "broken"},
             "locked",
@@ -154,6 +156,8 @@ def test_full_head_and_base_measurements_have_separate_unweakened_job_limits():
         "locked",
         "missing-lock",
         "missing-project",
+        "dangling-lock",
+        "dangling-project",
         "broken-lock",
         "missing-manifests",
     ],
@@ -176,7 +180,10 @@ def test_base_coverage_measures_archived_tests_or_fails_closed(
         "'from app.sample import classify; assert classify(True) == 1'], check=True)\n"
     )
     for path, content in manifests.items():
-        (repo / path).write_text(content)
+        if content is None:
+            (repo / path).symlink_to("absent-manifest")
+        else:
+            (repo / path).write_text(content)
 
     def git(*args):
         return subprocess.check_output(["git", *args], cwd=repo, text=True).strip()
