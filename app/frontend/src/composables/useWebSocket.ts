@@ -1,9 +1,9 @@
 import { ref, onMounted, onUnmounted } from 'vue'
 import type { Ref } from 'vue'
-import { logDebug, logWebSocket } from '@/utils/logger'
 import router from '@/router'
 import { hasRealtimeEventType, normalizeRealtimeEventType, parseRealtimeEvent } from '@/types/events'
 import type { RealtimeEvent } from '@/types/events'
+import { fetchRealtimeEvents, RealtimeReplayAuthError } from '@/services/realtime'
 
 type ConnectionStatus = 'auth_failed' | 'connected' | 'connecting' | 'disconnected' | 'error' | 'failed' | 'offline' | 'reconnecting'
 
@@ -32,6 +32,11 @@ export class WebSocketManager {
   private wsUrl: string
   private connectionId: string | null = null
   private isRedirecting = false
+  private hasConnected = false
+  private lastEventId = 0
+  private generation?: string
+  private terminalAuthFailure = false
+  private authRouteBlocked = false
   private recentEventKeys = new Map<string, number>()
   private readonly dedupeWindowMs = 5000
   private readonly maxRecentEventKeys = 200
@@ -39,6 +44,8 @@ export class WebSocketManager {
   // Reactive state shared across all components
   public messages: Ref<RealtimeEvent<string>[]> = ref([])
   public connectionStatus = ref<ConnectionStatus>('disconnected')
+  // A lost replay prefix invalidates projections, not the local event history.
+  public snapshotRevision = ref(0)
   public isBrowserOnline = ref(typeof navigator === 'undefined' ? true : navigator.onLine)
   public reconnectAttempt = ref(0)
   public maxReconnectAttemptCount = this.maxReconnectAttempts
@@ -52,14 +59,31 @@ export class WebSocketManager {
     // 🎭 MOCK MODE: Check if using mock data
     const USE_MOCK_DATA = import.meta.env.VITE_USE_MOCK_DATA === 'true'
     if (USE_MOCK_DATA) {
-      console.log('🎭 Mock mode: WebSocket connections disabled')
+      if (import.meta.env.DEV) console.debug('🎭 Mock mode: WebSocket connections disabled')
     }
     
-    logDebug('WebSocketManager', `Singleton created with URL: ${this.wsUrl}`)
+    if (import.meta.env.DEV) console.debug(`WebSocket singleton created with URL: ${this.wsUrl}`)
 
     window.addEventListener('online', this.handleOnline)
     window.addEventListener('offline', this.handleOffline)
     document.addEventListener('visibilitychange', this.handleVisibilityChange)
+    router.afterEach((to) => {
+      this.handleRouteChange(to.path)
+    })
+  }
+
+  private isAuthRoute(path: string): boolean {
+    return path.startsWith('/auth/') || path === '/welcome' || path === '/onboarding' || path === '/setup'
+  }
+
+  private handleRouteChange(path: string): void {
+    this.authRouteBlocked = this.isAuthRoute(path)
+    if (this.authRouteBlocked) {
+      this.disconnect()
+      return
+    }
+
+    this.ensureConnected()
   }
 
   private handleOnline = () => {
@@ -67,7 +91,9 @@ export class WebSocketManager {
     if (this.connectionStatus.value === 'offline') {
       this.connectionStatus.value = 'disconnected'
     }
-    this.ensureConnected()
+    if (!this.terminalAuthFailure) {
+      this.ensureConnected()
+    }
   }
 
   private handleOffline = () => {
@@ -80,7 +106,7 @@ export class WebSocketManager {
   }
 
   private handleVisibilityChange = () => {
-    if (document.visibilityState === 'visible') {
+    if (document.visibilityState === 'visible' && !this.terminalAuthFailure) {
       this.ensureConnected()
     }
   }
@@ -88,9 +114,9 @@ export class WebSocketManager {
   public static getInstance(): WebSocketManager {
     if (!WebSocketManager.instance) {
       WebSocketManager.instance = new WebSocketManager()
-      logDebug('WebSocketManager', 'Singleton instance created')
+      if (import.meta.env.DEV) console.debug('WebSocket singleton instance created')
     } else {
-      logDebug('WebSocketManager', 'Singleton instance reused')
+      if (import.meta.env.DEV) console.debug('WebSocket singleton instance reused')
     }
     return WebSocketManager.instance
   }
@@ -101,26 +127,26 @@ export class WebSocketManager {
     // 🎭 MOCK MODE: Skip WebSocket connection in mock mode
     const USE_MOCK_DATA = import.meta.env.VITE_USE_MOCK_DATA === 'true'
     if (USE_MOCK_DATA) {
-      console.log('🎭 Mock mode: Skipping WebSocket connection')
+      if (import.meta.env.DEV) console.debug('🎭 Mock mode: Skipping WebSocket connection')
       return
     }
     
     // Auto-connect when first subscriber joins
     if (this.subscribers.size === 1) {
-      console.log('🔌 First subscriber - connecting WebSocket')
+      if (import.meta.env.DEV) console.debug('🔌 First subscriber - connecting WebSocket')
       this.connect()
     } else {
-      console.log(`📡 Additional subscriber (${this.subscribers.size} total) - reusing existing connection`)
+      if (import.meta.env.DEV) console.debug(`📡 Additional subscriber (${this.subscribers.size} total) - reusing existing connection`)
     }
   }
 
   public unsubscribe(callback: () => void) {
     this.subscribers.delete(callback)
-    console.log(`📡 Subscriber removed (${this.subscribers.size} remaining)`)
+    if (import.meta.env.DEV) console.debug(`📡 Subscriber removed (${this.subscribers.size} remaining)`)
     
     // Auto-disconnect when last subscriber leaves
     if (this.subscribers.size === 0) {
-      console.log('🔌 Last subscriber gone - disconnecting WebSocket')
+      if (import.meta.env.DEV) console.debug('🔌 Last subscriber gone - disconnecting WebSocket')
       this.disconnect()
     }
   }
@@ -142,6 +168,7 @@ export class WebSocketManager {
       // No active subscriber yet, the next subscribe() will connect for us.
       return
     }
+    this.terminalAuthFailure = false
     this.connect()
   }
 
@@ -152,50 +179,71 @@ export class WebSocketManager {
     }
     this.reconnectAttempts = 0
     this.reconnectAttempt.value = 0
+    this.terminalAuthFailure = false
     this.connect()
   }
 
   private connect() {
+    if (import.meta.env.VITE_USE_MOCK_DATA === 'true') {
+      return
+    }
+
     if (!this.isBrowserOnline.value) {
       this.connectionStatus.value = 'offline'
       return
     }
 
-    // Don't connect on auth pages - there's no valid session
+    // Don't connect on auth/setup routes. The persistent app subscription is
+    // already active there, so router.afterEach starts the same singleton as
+    // soon as authenticated navigation reaches a protected route.
     const path = window.location.pathname
-    if (path.startsWith('/auth/')) {
-      console.log('⏭️ Skipping WebSocket connection on auth page')
+    if (this.authRouteBlocked || this.isAuthRoute(path)) {
+      if (import.meta.env.DEV) console.debug('⏭️ Skipping WebSocket connection on auth page')
       return
     }
 
     // Prevent multiple connections
     if (this.ws && (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING)) {
-      console.log('⚠️ WebSocket already connected or connecting, skipping')
+      if (import.meta.env.DEV) console.debug('⚠️ WebSocket already connected or connecting, skipping')
       return
     }
-    
+
     // Clean up existing connection
     if (this.ws) {
       this.ws.close()
     }
-    
-    console.log('🔌 Creating single WebSocket connection for entire app')
-    this.connectionStatus.value = 'connecting'
-    this.ws = new WebSocket(this.wsUrl)
 
-    this.ws.onopen = () => {
-      logWebSocket('WebSocketManager', 'connected', 'WebSocket connected successfully')
-      this.connectionStatus.value = 'connected'
+    if (import.meta.env.DEV) console.debug('🔌 Creating single WebSocket connection for entire app')
+    this.connectionStatus.value = 'connecting'
+    const socket = new WebSocket(this.wsUrl)
+    const queuedLiveEvents: RealtimeEvent<string>[] = []
+    let isReplaying = false
+    this.ws = socket
+
+    socket.onopen = () => {
+      if (import.meta.env.DEV) console.debug('WebSocket connected successfully')
       this.reconnectAttempts = 0
       this.reconnectAttempt.value = 0
-      
+
       if (this.reconnectTimer) {
         clearTimeout(this.reconnectTimer)
         this.reconnectTimer = null
       }
+
+      const shouldReplay = this.hasConnected
+      this.hasConnected = true
+      if (!shouldReplay) {
+        this.connectionStatus.value = 'connected'
+        return
+      }
+
+      isReplaying = true
+      void this.replayMissedEvents(socket, this.lastEventId, queuedLiveEvents, () => {
+        isReplaying = false
+      })
     }
 
-    this.ws.onmessage = (event) => {
+    socket.onmessage = (event) => {
       try {
         const message = parseRealtimeEvent(JSON.parse(event.data))
         if (!message) {
@@ -203,67 +251,38 @@ export class WebSocketManager {
           return
         }
 
-        if (this.isDuplicateMessage(message)) {
-          logDebug('WebSocketManager', `Skipping duplicate WebSocket event: ${message.type}`)
-          return
+        if (isReplaying) {
+          queuedLiveEvents.push(message)
+        } else {
+          this.dispatchMessage(message)
         }
-
-        this.messages.value.push(message)
-        
-        // Store connection ID from server for debugging
-        if (hasRealtimeEventType(message, 'connection.status') && message.data?.connection_id) {
-          this.connectionId = message.data.connection_id
-          const realIp = message.data.real_ip
-          const isProxied = message.data.is_reverse_proxied
-          const proxyInfo = isProxied ? ' (via reverse proxy)' : ''
-          console.log(`🆔 WebSocket connection ID: ${this.connectionId} - Real IP: ${realIp}${proxyInfo}`)
-        }
-        
-        // Keep only last 100 messages to prevent memory leaks
-        if (this.messages.value.length > 100) {
-          this.messages.value = this.messages.value.slice(-100)
-        }
-
-        this.messageListeners.forEach((listener) => {
-          try {
-            listener(message)
-          } catch (listenerError) {
-            console.error('Error in WebSocket message listener:', listenerError)
-          }
-        })
       } catch (error) {
         console.error('Error parsing WebSocket message:', error)
       }
     }
 
-    this.ws.onclose = (event) => {
-      console.log('🔌 WebSocket disconnected:', event.reason)
-      this.connectionStatus.value = 'disconnected'
-      this.ws = null
-      
-      // SECURITY: Don't reconnect on auth failures (code 4001/4003)
-      // These indicate the session is invalid/expired - redirect to login
-      if (event.code === 4001 || event.code === 4003) {
-        console.warn('🔒 WebSocket auth failed - session invalid or expired')
-        this.connectionStatus.value = 'auth_failed'
-        // Use Vue Router (soft navigation) instead of window.location.href
-        // to prevent full page reload → reconnect → auth fail → reload loop
-        if (!this.isRedirecting) {
-          this.isRedirecting = true
-          router.push('/auth/login').finally(() => {
-            this.isRedirecting = false
-          })
-        }
+    socket.onclose = (event) => {
+      if (import.meta.env.DEV) console.debug('🔌 WebSocket disconnected:', event.reason)
+      if (this.ws !== socket) {
         return
       }
-      
+      this.connectionStatus.value = 'disconnected'
+      this.ws = null
+
+      // SECURITY: Don't reconnect on auth failures (code 4001/4003)
+      // These indicate the session is invalid/expired - redirect to login
+      if (event.code === 4001 || event.code === 4003 || this.terminalAuthFailure) {
+        this.handleAuthenticationFailure()
+        return
+      }
+
       // Only attempt reconnection if we still have subscribers
-      if (this.subscribers.size > 0) {
+      if (this.subscribers.size > 0 && !this.authRouteBlocked) {
         this.attemptReconnect()
       }
     }
 
-    this.ws.onerror = (error) => {
+    socket.onerror = (error) => {
       console.error('WebSocket error:', error)
       this.connectionStatus.value = 'error'
     }
@@ -281,7 +300,7 @@ export class WebSocketManager {
     }
     
     this.connectionStatus.value = 'disconnected'
-    console.log('🔌 WebSocket disconnected')
+    if (import.meta.env.DEV) console.debug('🔌 WebSocket disconnected')
   }
 
   private attemptReconnect() {
@@ -295,9 +314,10 @@ export class WebSocketManager {
       this.connectionStatus.value = 'failed'
       
       // After failure, wait 60 seconds and reset retry counter for fresh attempt
-      setTimeout(() => {
+      this.reconnectTimer = window.setTimeout(() => {
+        this.reconnectTimer = null
         if (this.subscribers.size > 0) {
-          console.log('🔄 Resetting retry counter after cooldown period')
+          if (import.meta.env.DEV) console.debug('🔄 Resetting retry counter after cooldown period')
           this.reconnectAttempts = 0
           this.reconnectAttempt.value = 0
           this.connectionStatus.value = 'disconnected'
@@ -315,13 +335,133 @@ export class WebSocketManager {
     const jitter = Math.random() * 0.3 * baseDelay  // Add 0-30% jitter
     const delay = Math.min(baseDelay + jitter, 30000)
     
-    console.log(`🔄 Reconnecting in ${Math.round(delay)}ms (attempt ${this.reconnectAttempts}/${this.maxReconnectAttempts})`)
+    if (import.meta.env.DEV) console.debug(`🔄 Reconnecting in ${Math.round(delay)}ms (attempt ${this.reconnectAttempts}/${this.maxReconnectAttempts})`)
     
     this.reconnectTimer = window.setTimeout(() => {
+      this.reconnectTimer = null
       if (this.subscribers.size > 0) {
         this.connect()
       }
     }, delay)
+  }
+
+  private async replayMissedEvents(
+    socket: WebSocket,
+    since: number,
+    queuedLiveEvents: RealtimeEvent<string>[],
+    finishReplay: () => void
+  ) {
+    try {
+      const replay = await fetchRealtimeEvents(since, this.generation)
+      if (this.ws !== socket || socket.readyState !== WebSocket.OPEN) {
+        return
+      }
+
+      const reset = replay.reset || replay.latest_event_id < since
+        || (this.generation && replay.generation && this.generation !== replay.generation)
+      if (reset) {
+        this.lastEventId = 0
+        this.recentEventKeys.clear()
+      }
+      if (replay.generation) this.generation = replay.generation
+
+      if (replay.gap) {
+        console.warn(`Realtime replay retention gap after event ${since}; applying retained events`)
+      }
+      replay.events.forEach((message) => this.dispatchMessage(message))
+      finishReplay()
+      queuedLiveEvents.forEach((message) => this.dispatchMessage(message))
+      // Retained snapshots are not proof of current state after a missing prefix.
+      if (reset || replay.gap) this.snapshotRevision.value++
+      this.connectionStatus.value = 'connected'
+    } catch (error) {
+      if (this.ws !== socket) {
+        return
+      }
+      if (error instanceof RealtimeReplayAuthError) {
+        this.terminalAuthFailure = true
+        this.handleAuthenticationFailure()
+        socket.close()
+        return
+      }
+
+      console.error('Failed to replay realtime events:', error)
+      finishReplay()
+      queuedLiveEvents.forEach((message) => this.dispatchMessage(message))
+      this.connectionStatus.value = 'connected'
+    }
+  }
+
+  private handleAuthenticationFailure() {
+    this.terminalAuthFailure = true
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer)
+      this.reconnectTimer = null
+    }
+    console.warn('🔒 WebSocket auth failed - session invalid or expired')
+    this.connectionStatus.value = 'auth_failed'
+    // Use Vue Router (soft navigation) instead of window.location.href
+    // to prevent full page reload → reconnect → auth fail → reload loop
+    if (!this.isRedirecting) {
+      this.isRedirecting = true
+      router.push('/auth/login').finally(() => {
+        this.isRedirecting = false
+      })
+    }
+  }
+
+  private dispatchMessage(message: RealtimeEvent<string>) {
+    if (hasRealtimeEventType(message, 'connection.status')) {
+      const generation = asRecord(message.data).generation
+      if (typeof generation === 'string') {
+        if (this.generation && this.generation !== generation) {
+          this.lastEventId = 0
+          this.recentEventKeys.clear()
+          this.snapshotRevision.value++
+        }
+        this.generation = generation
+      }
+    }
+    if (
+      typeof message.event_id === 'number'
+      && Number.isFinite(message.event_id)
+      && message.event_id <= this.lastEventId
+    ) {
+      if (import.meta.env.DEV) console.debug(`Skipping stale WebSocket event: ${message.type}`)
+      return
+    }
+
+    if (this.isDuplicateMessage(message)) {
+      if (import.meta.env.DEV) console.debug(`Skipping duplicate WebSocket event: ${message.type}`)
+      return
+    }
+
+    if (typeof message.event_id === 'number' && Number.isFinite(message.event_id)) {
+      this.lastEventId = Math.max(this.lastEventId, message.event_id)
+    }
+    this.messages.value.push(message)
+
+    // Store connection ID from server for debugging
+    if (hasRealtimeEventType(message, 'connection.status') && message.data?.connection_id) {
+      this.connectionId = message.data.connection_id
+      const realIp = message.data.real_ip
+      const isProxied = message.data.is_reverse_proxied
+      const proxyInfo = isProxied ? ' (via reverse proxy)' : ''
+      if (import.meta.env.DEV) console.debug(`🆔 WebSocket connection ID: ${this.connectionId} - Real IP: ${realIp}${proxyInfo}`)
+    }
+
+    // Keep only last 100 messages to prevent memory leaks
+    if (this.messages.value.length > 100) {
+      this.messages.value = this.messages.value.slice(-100)
+    }
+
+    this.messageListeners.forEach((listener) => {
+      try {
+        listener(message)
+      } catch (listenerError) {
+        console.error('Error in WebSocket message listener:', listenerError)
+      }
+    })
   }
 
   private getMessageDedupeKey(message: RealtimeEvent<string>): string | null {
@@ -389,12 +529,12 @@ export function useWebSocket() {
   }
   
   onMounted(() => {
-    console.log(`📱 Component ${componentId} subscribing to WebSocket`)
+    if (import.meta.env.DEV) console.debug(`📱 Component ${componentId} subscribing to WebSocket`)
     manager.subscribe(componentCallback)
   })
   
   onUnmounted(() => {
-    console.log(`📱 Component ${componentId} unsubscribing from WebSocket`)
+    if (import.meta.env.DEV) console.debug(`📱 Component ${componentId} unsubscribing from WebSocket`)
     manager.unsubscribe(componentCallback)
   })
   

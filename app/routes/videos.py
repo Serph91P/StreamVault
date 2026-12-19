@@ -2,16 +2,23 @@ from fastapi import APIRouter, HTTPException, Request, Depends, Query
 from fastapi.responses import StreamingResponse, FileResponse, JSONResponse
 import os
 import urllib.parse
-from typing import List, Optional
+from typing import List, Optional, Literal
+from datetime import datetime
+from collections.abc import Callable
+from app.bootstrap.settings import resolve_app_settings
+from app.config.settings import Settings
+from app.database import SessionLocal
+from app.utils.async_db_utils import run_in_thread_pool
+from app.utils.media_response import SnapshotFileResponse
 import logging
 from pathlib import Path
 import mimetypes
 import re
+import math
 from secrets import token_urlsafe
-from datetime import datetime, timezone
 from sqlalchemy.orm import Session
-from app.database import get_db
-from app.models import Stream, Streamer, Recording, ActiveRecordingState
+
+from app.models import Stream, Streamer, Recording, StreamEvent
 from app.utils.security_enhanced import (
     safe_file_access,
     safe_error_message,
@@ -29,6 +36,17 @@ from app.utils.token_store import (
     cleanup_expired_tokens,
 )
 from app.services.core.auth_service import AuthService
+from app.services.media.video_catalog_service import (
+    VideoCatalogService,
+    get_video_thumbnail_url as _catalog_thumbnail_url,
+)
+from app.dependencies import (
+    AuthIdentity,
+    get_current_identity,
+    get_db,
+    get_video_catalog_service,
+    get_application_session_factory,
+)
 
 logger = logging.getLogger("streamvault")
 
@@ -75,23 +93,24 @@ def parse_vtt_chapters(vtt_content: str) -> list:
             if current_chapter and current_chapter.get("title"):
                 chapters.append(current_chapter)
 
-            start_time = timestamp_match.group(1)
+            start_time, end_time = timestamp_match.groups()
 
-            # Convert timestamp to seconds for consistency
-            time_parts = start_time.split(":")
-            if len(time_parts) == 3:
-                hours, minutes, seconds = time_parts
-                total_seconds = int(hours) * 3600 + int(minutes) * 60 + float(seconds)
-            else:
+            def timestamp_seconds(value: str) -> float:
+                hours, minutes, seconds = value.split(":")
+                return int(hours) * 3600 + int(minutes) * 60 + float(seconds)
+
+            try:
+                start_seconds = timestamp_seconds(start_time)
+                end_seconds = timestamp_seconds(end_time)
+            except ValueError:
                 logger.warning(f"Invalid timestamp format encountered: {start_time}")
                 continue
 
             current_chapter = {
                 "id": len(chapters) + 1,
-                "start": total_seconds,
-                "start_time": start_time,
+                "start": start_seconds,
+                "end": end_seconds,
                 "title": "",
-                "type": "chapter",
             }
         # Skip lines that are not relevant to chapter titles (e.g., WebVTT metadata or cue types)
         elif (
@@ -126,27 +145,49 @@ def parse_ffmpeg_chapters(ffmpeg_content: str) -> list:
             continue
 
         lines = block.strip().split("\n")
+        timebase = None
         start_time = None
+        end_time = None
         title = None
 
         for line in lines:
             if line.startswith("TIMEBASE="):
-                continue
+                try:
+                    numerator, denominator = line.split("=", 1)[1].split("/", 1)
+                    timebase = float(numerator) / float(denominator)
+                except ValueError, ZeroDivisionError, IndexError:
+                    continue
             elif line.startswith("START="):
                 # Extract start time in timebase units
-                start_value = line.split("=")[1]
+                start_value = line.split("=", 1)[1]
                 try:
                     start_time = float(start_value)
-                except (ValueError, IndexError):
+                except ValueError, IndexError:
+                    continue
+            elif line.startswith("END="):
+                end_value = line.split("=", 1)[1]
+                try:
+                    end_time = float(end_value)
+                except ValueError, IndexError:
                     continue
             elif line.startswith("title="):
                 title = line.split("=", 1)[1] if "=" in line else None
 
-        if start_time is not None:
+        if timebase is not None and start_time is not None and end_time is not None:
+            start_seconds = start_time * timebase
+            end_seconds = end_time * timebase
+            if (
+                not math.isfinite(start_seconds)
+                or not math.isfinite(end_seconds)
+                or start_seconds < 0
+                or end_seconds < start_seconds
+            ):
+                continue
             chapters.append(
                 {
                     "id": len(chapters) + 1,
-                    "start": start_time,
+                    "start": start_seconds,
+                    "end": end_seconds,
                     "title": title or f"Chapter {len(chapters) + 1}",
                 }
             )
@@ -154,31 +195,83 @@ def parse_ffmpeg_chapters(ffmpeg_content: str) -> list:
     return chapters
 
 
-def get_video_thumbnail_url(stream_id: int, recording_path: str) -> Optional[str]:
-    """Get the correct thumbnail URL for a video"""
-    try:
-        recording_path_obj = Path(recording_path)
-        base_filename = recording_path_obj.stem
-        video_dir = recording_path_obj.parent
+def _add_vtt_category_provenance(chapters: list, stream: Stream, db: Session) -> None:
+    """Attach categories only when a VTT cue exactly matches generated event data."""
+    for chapter in chapters:
+        chapter["category_name"] = None
 
-        # Priority order for thumbnail files:
-        # 1. {base_filename}-thumb.jpg (Plex format, usually correct)
-        # 2. {base_filename}_thumbnail.jpg (fallback)
+    if not chapters or not stream.started_at:
+        return
 
-        thumbnail_candidates = [
-            video_dir / f"{base_filename}-thumb.jpg",
-            video_dir / f"{base_filename}_thumbnail.jpg",
+    events = (
+        db.query(StreamEvent)
+        .filter(StreamEvent.stream_id == stream.id)
+        .order_by(StreamEvent.timestamp)
+        .all()
+    )
+    events = sorted(events, key=lambda event: event.timestamp)
+    if not events:
+        # Match the generator's transient no-history fallback; do not persist it.
+        events = [
+            StreamEvent(
+                stream_id=stream.id,
+                timestamp=stream.started_at,
+                title=stream.title or "Stream",
+                category_name=getattr(stream, "category_name", None) or "Stream",
+                event_type="category_change",
+            )
         ]
 
-        for thumbnail_path in thumbnail_candidates:
-            if thumbnail_path.exists() and thumbnail_path.is_file():
-                # Return relative URL for API access
-                return f"/api/videos/{stream_id}/thumbnail"
+    pre_stream_events = [
+        event for event in events if event.timestamp < stream.started_at
+    ]
+    if pre_stream_events:
+        prepared_events = [max(pre_stream_events, key=lambda event: event.timestamp)]
+        post_stream_events = [
+            event for event in events if event.timestamp >= stream.started_at
+        ]
+        if post_stream_events and post_stream_events[0].timestamp == stream.started_at:
+            post_stream_events = post_stream_events[1:]
+        prepared_events.extend(post_stream_events)
+    else:
+        prepared_events = events
 
-        return None
-    except Exception as e:
-        logger.error(f"Error getting thumbnail for stream {stream_id}: {e}")
-        return None
+    generated_cues = []
+    if len(prepared_events) == 1:
+        event = prepared_events[0]
+        title = event.title or "Stream"
+        if event.category_name:
+            title += f" ({event.category_name})"
+        generated_cues.append((0.0, title, event.category_name))
+    else:
+        last_start = None
+        for event in prepared_events:
+            start = max(0.0, (event.timestamp - stream.started_at).total_seconds())
+            if last_start == start:
+                continue
+            last_start = start
+            title = event.title or "Stream"
+            if event.category_name:
+                title += f" ({event.category_name})"
+            generated_cues.append((start, title, event.category_name))
+
+    for chapter in chapters:
+        matches = [
+            category_name
+            for start, title, category_name in generated_cues
+            if title == chapter["title"] and abs(start - chapter["start"]) <= 0.001
+        ]
+        if len(matches) == 1:
+            chapter["category_name"] = matches[0]
+
+
+def get_video_thumbnail_url(stream_id: int, recording_path: str) -> Optional[str]:
+    """Get the correct thumbnail URL for a video (delegates to the catalog seam).
+
+    Retained as this name for any callers that imported it from the router; the
+    canonical implementation now lives in ``video_catalog_service``.
+    """
+    return _catalog_thumbnail_url(stream_id, recording_path)
 
 
 router = APIRouter(prefix="/api", tags=["videos"])
@@ -212,258 +305,100 @@ def is_video_file(filename: str) -> bool:
     return Path(filename).suffix.lower() in video_extensions
 
 
+def _read_catalog_page(session_factory: Callable[[], Session], **options):
+    from sqlalchemy.orm.exc import StaleDataError
+
+    with session_factory() as db:
+        try:
+            result = VideoCatalogService(db).list_page(**options)
+            if not result["index"]["retry_required"]:
+                return result
+        except StaleDataError:
+            db.rollback()
+        raise HTTPException(
+            status_code=409,
+            detail="Catalog changed during revalidation; refresh the page",
+        )
+
+
+@router.get("/videos/catalog")
+async def get_video_catalog(
+    session_factory: Callable[[], Session] = Depends(get_application_session_factory),
+    page: int = Query(1, ge=1),
+    page_size: int = Query(50, ge=1, le=100),
+    q: Optional[str] = Query(None, max_length=200),
+    streamer_id: Optional[int] = Query(None, ge=1),
+    streamer: Optional[str] = Query(None, max_length=100),
+    category: Optional[str] = Query(None, max_length=200),
+    recording: Optional[bool] = None,
+    sort: Literal["date", "title", "streamer", "duration", "size"] = "date",
+    order: Optional[Literal["asc", "desc"]] = None,
+    created_from: Optional[datetime] = None,
+    created_before: Optional[datetime] = None,
+    duration: Optional[Literal["short", "medium", "long"]] = None,
+    identity: AuthIdentity = Depends(get_current_identity),
+):
+    if not identity.interactive:
+        raise HTTPException(status_code=401, detail="Authentication required")
+    if any(
+        value is not None and value.tzinfo is None
+        for value in (created_from, created_before)
+    ):
+        raise HTTPException(
+            status_code=422, detail="Catalog date filters require a UTC offset"
+        )
+    return await run_in_thread_pool(
+        _read_catalog_page,
+        session_factory,
+        page=page,
+        page_size=page_size,
+        q=q,
+        streamer_id=streamer_id,
+        streamer=streamer,
+        category=category,
+        recording=recording,
+        sort=sort,
+        order=order,
+        created_from=created_from,
+        created_before=created_before,
+        duration=duration,
+    )
+
+
+@router.get("/videos/{stream_id}/metadata")
+async def get_video_metadata(
+    stream_id: int,
+    session_factory: Callable[[], Session] = Depends(get_application_session_factory),
+    identity: AuthIdentity = Depends(get_current_identity),
+):
+    if not identity.interactive:
+        raise HTTPException(status_code=401, detail="Authentication required")
+    result = await run_in_thread_pool(
+        _read_catalog_page, session_factory, stream_id=stream_id, page_size=1
+    )
+    if not result["items"]:
+        raise HTTPException(
+            status_code=503 if result["index"]["pending"] else 404,
+            detail="Video metadata unavailable",
+        )
+    return result["items"][0]
+
+
 @router.get("/videos")
-async def get_videos(request: Request, db: Session = Depends(get_db)):
+def get_videos(
+    request: Request,
+    db: Session = Depends(get_db),
+    video_catalog: VideoCatalogService = Depends(get_video_catalog_service),
+    identity: AuthIdentity = Depends(get_current_identity),
+):
     """Get all videos from database with file verification"""
-    # Check authentication via session cookie
-    session_token = request.cookies.get("session")
-    if not session_token:
+    # The library uses the canonical JWT-or-legacy interactive identity.
+    # API keys remain intentionally excluded from browser media access.
+    if not identity.interactive:
         raise HTTPException(status_code=401, detail="Authentication required")
 
-    # Validate session
-    auth_service = AuthService(db)
-    if not await auth_service.validate_session(session_token):
-        raise HTTPException(status_code=401, detail="Invalid session")
-
-    videos = []
-
     try:
-        # Strategy 1: Get videos from streams that have recording_path set
-        streams_with_paths = (
-            db.query(Stream, Streamer)
-            .join(Streamer, Stream.streamer_id == Streamer.id)
-            .filter(Stream.recording_path.isnot(None), Stream.recording_path != "")
-            .order_by(Stream.started_at.desc())
-            .all()
-        )
-
-        logger.debug(f"Found {len(streams_with_paths)} streams with recording paths")
-
-        for stream, streamer in streams_with_paths:
-            try:
-                recording_path = Path(stream.recording_path)
-
-                if recording_path.exists() and recording_path.is_file():
-                    file_stats = recording_path.stat()
-
-                    duration = None
-                    if stream.started_at and stream.ended_at:
-                        duration = (stream.ended_at - stream.started_at).total_seconds()
-
-                    # Get thumbnail URL with null fallback
-                    thumbnail_url = get_video_thumbnail_url(
-                        stream.id, str(recording_path)
-                    )
-
-                    video_info = {
-                        "id": stream.id,
-                        "title": stream.title or f"Stream {stream.id}",
-                        "streamer_name": streamer.username,
-                        "streamer_id": streamer.id,
-                        "file_path": str(recording_path),
-                        "file_size": file_stats.st_size,
-                        "created_at": stream.started_at.isoformat()
-                        if stream.started_at
-                        else None,
-                        "started_at": stream.started_at.isoformat()
-                        if stream.started_at
-                        else None,
-                        "ended_at": stream.ended_at.isoformat()
-                        if stream.ended_at
-                        else None,
-                        "duration": duration,
-                        "category_name": stream.category_name,
-                        "language": stream.language,
-                        "thumbnail_url": thumbnail_url,  # Always included (null if not found)
-                        "has_thumbnail": thumbnail_url
-                        is not None,  # Explicit flag for frontend
-                    }
-                    videos.append(video_info)
-                    logger.debug(
-                        f"Added video from stream: {stream.title} by {streamer.username}"
-                    )
-
-            except Exception as e:
-                logger.error(f"Error processing stream {stream.id}: {e}")
-                continue
-
-        # Strategy 2: Get videos from recordings that have valid files but no recording_path in stream
-        recordings_with_files = (
-            db.query(Recording, Stream, Streamer)
-            .join(Stream, Recording.stream_id == Stream.id)
-            .join(Streamer, Stream.streamer_id == Streamer.id)
-            .filter(
-                Recording.path.isnot(None),
-                Recording.path != "",
-                Recording.status.in_(["completed", "post_processing"]),
-            )
-            .order_by(Recording.start_time.desc())
-            .all()
-        )
-
-        logger.debug(f"Found {len(recordings_with_files)} recordings with file paths")
-
-        # Keep track of streams we've already added to avoid duplicates
-        added_stream_ids = {video["id"] for video in videos}
-
-        for recording, stream, streamer in recordings_with_files:
-            # Skip if we already added this stream
-            if stream.id in added_stream_ids:
-                continue
-
-            try:
-                # Try both .ts and .mp4 files
-                recording_path = Path(recording.path)
-                mp4_path = recording_path.with_suffix(".mp4")
-
-                final_path = None
-                file_stats = None
-
-                # Prefer .mp4 if it exists
-                if mp4_path.exists():
-                    final_path = mp4_path
-                    file_stats = mp4_path.stat()
-                elif recording_path.exists():
-                    final_path = recording_path
-                    file_stats = recording_path.stat()
-
-                if final_path and file_stats:
-                    # Update the stream's recording_path for future use (self-healing)
-                    if not stream.recording_path:
-                        stream.recording_path = str(final_path)
-                        logger.debug(
-                            f"Auto-updated recording_path for stream {stream.id}: {final_path}"
-                        )
-
-                    duration = None
-                    if recording.start_time and recording.end_time:
-                        duration = (
-                            recording.end_time - recording.start_time
-                        ).total_seconds()
-                    elif stream.started_at and stream.ended_at:
-                        duration = (stream.ended_at - stream.started_at).total_seconds()
-
-                    # Get thumbnail with null fallback
-                    thumbnail_url = get_video_thumbnail_url(stream.id, str(final_path))
-
-                    video_info = {
-                        "id": stream.id,
-                        "title": stream.title or f"Stream {stream.id}",
-                        "streamer_name": streamer.username,
-                        "streamer_id": streamer.id,
-                        "file_path": str(final_path),
-                        "file_size": file_stats.st_size,
-                        "created_at": (
-                            (recording.start_time or stream.started_at).isoformat()
-                            if (recording.start_time or stream.started_at)
-                            else None
-                        ),
-                        "started_at": (
-                            (recording.start_time or stream.started_at).isoformat()
-                            if (recording.start_time or stream.started_at)
-                            else None
-                        ),
-                        "ended_at": (
-                            (recording.end_time or stream.ended_at).isoformat()
-                            if (recording.end_time or stream.ended_at)
-                            else None
-                        ),
-                        "duration": duration,
-                        "category_name": stream.category_name,
-                        "language": stream.language,
-                        "thumbnail_url": thumbnail_url,  # Always included (null if not found)
-                        "has_thumbnail": thumbnail_url
-                        is not None,  # Explicit flag for frontend
-                    }
-                    videos.append(video_info)
-                    added_stream_ids.add(stream.id)
-                    logger.debug(
-                        f"Added video from recording: {stream.title} by {streamer.username}"
-                    )
-
-            except Exception as e:
-                logger.error(f"Error processing recording {recording.id}: {e}")
-                continue
-
-        # Strategy 3: Surface CURRENTLY-RECORDING streams so the user can see
-        # them on the videos list before the recording finishes. We pull from
-        # ActiveRecordingState (the persistence table) which is the same source
-        # the recovery loop trusts. The .ts file may still be growing, so we
-        # report best-effort size and mark is_recording=True so the frontend
-        # can render a "Live recording" badge instead of a play button.
-        try:
-            active_states = (
-                db.query(ActiveRecordingState, Stream, Streamer)
-                .join(Stream, ActiveRecordingState.stream_id == Stream.id)
-                .join(Streamer, Stream.streamer_id == Streamer.id)
-                .filter(ActiveRecordingState.status == "active")
-                .all()
-            )
-
-            for state, stream, streamer in active_states:
-                if stream.id in added_stream_ids:
-                    # Already covered (e.g. a finished mp4 exists alongside the live ts).
-                    continue
-                try:
-                    ts_path = (
-                        Path(state.ts_output_path) if state.ts_output_path else None
-                    )
-                    file_size = 0
-                    file_path_str = str(ts_path) if ts_path else None
-                    if ts_path and ts_path.exists() and ts_path.is_file():
-                        file_size = ts_path.stat().st_size
-
-                    started = state.started_at or stream.started_at
-                    duration = None
-                    if started:
-                        duration = (
-                            datetime.now(timezone.utc) - started
-                        ).total_seconds()
-
-                    thumbnail_url = (
-                        get_video_thumbnail_url(stream.id, file_path_str)
-                        if file_path_str
-                        else None
-                    )
-
-                    videos.append(
-                        {
-                            "id": stream.id,
-                            "title": stream.title or f"Stream {stream.id}",
-                            "streamer_name": streamer.username,
-                            "streamer_id": streamer.id,
-                            "file_path": file_path_str,
-                            "file_size": file_size,
-                            "created_at": started.isoformat() if started else None,
-                            "started_at": started.isoformat() if started else None,
-                            "ended_at": None,
-                            "duration": duration,
-                            "category_name": stream.category_name,
-                            "language": stream.language,
-                            "thumbnail_url": thumbnail_url,
-                            "has_thumbnail": thumbnail_url is not None,
-                            "is_recording": True,
-                            "recording_id": state.recording_id,
-                        }
-                    )
-                    added_stream_ids.add(stream.id)
-                except Exception as e:
-                    logger.error(
-                        f"Error surfacing active recording {state.recording_id}: {e}"
-                    )
-                    continue
-        except Exception as e:
-            logger.error(f"Error querying active recording states: {e}")
-
-        # Commit any auto-updates to recording_path
-        if len(videos) > len(streams_with_paths):
-            db.commit()
-            logger.debug(
-                f"Auto-updated {len(videos) - len(streams_with_paths)} recording paths"
-            )
-
-        logger.info(f"Returning {len(videos)} videos")
-
+        videos = video_catalog.list_all_videos()
     except Exception as e:
         logger.error(f"Error getting videos from database: {e}")
         return []
@@ -551,20 +486,17 @@ async def debug_video_access(
 
 
 @router.post("/videos/{stream_id}/share-token")
-async def generate_share_token(
-    stream_id: int, request: Request, db: Session = Depends(get_db)
+def generate_share_token(
+    stream_id: int,
+    request: Request,
+    db: Session = Depends(get_db),
+    identity: AuthIdentity = Depends(get_current_identity),
 ):
     """Generate a secure temporary share token for external video access (VLC, etc.)"""
     try:
-        # Check authentication via session cookie
-        session_token = request.cookies.get("session")
-        if not session_token:
+        # Browser media actions require an interactive JWT or legacy session.
+        if not identity.interactive:
             raise HTTPException(status_code=401, detail="Authentication required")
-
-        # Validate session
-        auth_service = AuthService(db)
-        if not await auth_service.validate_session(session_token):
-            raise HTTPException(status_code=401, detail="Invalid session")
 
         # Check if stream exists
         stream = db.query(Stream).filter(Stream.id == stream_id).first()
@@ -575,15 +507,13 @@ async def generate_share_token(
         share_token = token_urlsafe(32)  # Generate a secure random token
 
         # Store the share token with expiration
-        store_share_token(share_token, stream_id, TOKEN_EXPIRATION_SECONDS)
+        store_share_token(share_token, stream_id, TOKEN_EXPIRATION_SECONDS, db=db)
 
         # Clean up any expired tokens while we're here
-        cleanup_expired_tokens()
+        cleanup_expired_tokens(db=db)
 
-        # Create the share URL using BASE_URL from settings (ensures correct HTTPS URL)
-        from app.config.settings import get_settings
-
-        settings = get_settings()
+        # Create the share URL using the owner's configured origin.
+        settings = resolve_app_settings(request.app)
         base_url = settings.BASE_URL.rstrip("/")
         share_url = f"{base_url}/api/videos/public/{stream_id}?token={share_token}"
 
@@ -603,22 +533,17 @@ async def generate_share_token(
 
 
 @router.get("/videos/{stream_id}/thumbnail")
-async def get_video_thumbnail(
-    stream_id: int, request: Request, db: Session = Depends(get_db)
+def get_video_thumbnail(
+    stream_id: int,
+    request: Request,
+    db: Session = Depends(get_db),
+    identity: AuthIdentity = Depends(get_current_identity),
 ):
     """Serve video thumbnail image - returns 404 if not found (graceful degradation)"""
     try:
-        # Check authentication via session cookie
-        session_token = request.cookies.get("session")
-        if not session_token:
-            logger.warning(f"🔴 THUMBNAIL_NO_SESSION: stream_id={stream_id}")
+        if not identity.interactive:
+            logger.warning(f"🔴 THUMBNAIL_NONINTERACTIVE_AUTH: stream_id={stream_id}")
             raise HTTPException(status_code=401, detail="Authentication required")
-
-        # Validate session
-        auth_service = AuthService(db)
-        if not await auth_service.validate_session(session_token):
-            logger.warning(f"🔴 THUMBNAIL_INVALID_SESSION: stream_id={stream_id}")
-            raise HTTPException(status_code=401, detail="Invalid session")
 
         # Get stream from database
         stream = db.query(Stream).filter(Stream.id == stream_id).first()
@@ -719,23 +644,44 @@ async def get_video_thumbnail(
         raise HTTPException(status_code=500, detail="Internal server error")
 
 
+def _media_read_in_worker(
+    operation, *args, session_factory: Callable[[], Session] | None = None
+):
+    with (session_factory or SessionLocal)() as db:
+        return operation(db, *args)
+
+
+@router.head("/videos/public/{stream_id}", operation_id="head_public_video")
 @router.get("/videos/public/{stream_id}")
 async def stream_video_public(
+    request: Request,
     stream_id: int,
     token: str = Query(...),
-    request: Request = None,
-    db: Session = Depends(get_db),
+    session_factory: Callable[[], Session] = Depends(get_application_session_factory),
 ):
     """Stream video with token-based authentication for external players like VLC"""
+    from app.utils.async_db_utils import run_in_thread_pool
+
+    return await run_in_thread_pool(
+        _media_read_in_worker,
+        _public_video_response,
+        stream_id,
+        token,
+        resolve_app_settings(request.app),
+        session_factory=session_factory,
+    )
+
+
+def _public_video_response(db, stream_id, token, settings: Settings):
     try:
         logger.info(f"Public video stream request for stream_id: {stream_id}")
 
         # Validate the share token
-        token_stream_id = validate_share_token(token)
+        token_stream_id = validate_share_token(token, db=db)
         if not token_stream_id or token_stream_id != stream_id:
             # Also try validating as a session token for backward compatibility
-            auth_service = AuthService(db)
-            if not await auth_service.validate_session(token):
+            auth_service = AuthService(db, settings=settings)
+            if auth_service.resolve_legacy_session(token) is None:
                 raise HTTPException(status_code=401, detail="Invalid or expired token")
 
         # Get stream from database
@@ -747,7 +693,11 @@ async def stream_video_public(
             raise HTTPException(status_code=404, detail="Video not found")
 
         # SECURITY: Validate path and file type
-        validated_path = validate_path_security(stream.recording_path, "read")
+        validated_path = validate_path_security(
+            stream.recording_path,
+            "read",
+            recording_directory=settings.RECORDING_DIRECTORY,
+        )
         try:
             validate_file_type(validated_path, ALLOWED_VIDEO_EXTENSIONS)
         except ValueError as e:
@@ -762,7 +712,8 @@ async def stream_video_public(
 
         # Get file info
         try:
-            file_size = file_path.stat().st_size
+            file_stat = file_path.stat()
+            file_size = file_stat.st_size
         except OSError as e:
             logger.error(f"Error accessing file: {e}")
             raise HTTPException(status_code=500, detail="Error accessing file")
@@ -772,68 +723,12 @@ async def stream_video_public(
         if not mime_type:
             mime_type = "video/mp4"
 
-        # Handle range requests (important for seeking in VLC)
-        range_header = request.headers.get("range") if request else None
-        if range_header:
-            try:
-                range_match = re.match(r"bytes=(\d+)-(\d*)", range_header)
-                if not range_match:
-                    raise HTTPException(status_code=400, detail="Invalid range header")
-
-                start = int(range_match.group(1))
-                end = (
-                    int(range_match.group(2)) if range_match.group(2) else file_size - 1
-                )
-
-                if start >= file_size or end >= file_size or start > end:
-                    raise HTTPException(status_code=416, detail="Range not satisfiable")
-
-                chunk_size = end - start + 1
-
-                def generate_chunk():
-                    with open(str(file_path), "rb") as f:
-                        f.seek(start)
-                        remaining = chunk_size
-                        while remaining > 0:
-                            read_size = min(8192, remaining)
-                            data = f.read(read_size)
-                            if not data:
-                                break
-                            remaining -= len(data)
-                            yield data
-
-                headers = {
-                    "Content-Range": f"bytes {start}-{end}/{file_size}",
-                    "Accept-Ranges": "bytes",
-                    "Content-Length": str(chunk_size),
-                    "Content-Type": mime_type,
-                    "Cache-Control": "no-cache",
-                }
-
-                return StreamingResponse(
-                    generate_chunk(), status_code=206, headers=headers
-                )
-            except ValueError:
-                # Invalid range header, serve full file
-                pass
-
-        # No range request, stream entire file
-        def generate_file():
-            with open(str(file_path), "rb") as f:
-                while True:
-                    data = f.read(8192)
-                    if not data:
-                        break
-                    yield data
-
-        headers = {
-            "Content-Length": str(file_size),
-            "Accept-Ranges": "bytes",
-            "Content-Type": mime_type,
-            "Cache-Control": "no-cache",
-        }
-
-        return StreamingResponse(generate_file(), headers=headers)
+        return SnapshotFileResponse(
+            str(file_path),
+            media_type=mime_type,
+            stat_result=file_stat,
+            headers={"Cache-Control": "no-cache", "Content-Length": str(file_size)},
+        )
 
     except HTTPException:
         raise
@@ -842,35 +737,32 @@ async def stream_video_public(
         raise HTTPException(status_code=500, detail="Internal server error")
 
 
+@router.head("/videos/{stream_id}/stream", operation_id="head_stored_video")
 @router.get("/videos/{stream_id}/stream")
-async def stream_video_by_id(
-    stream_id: int, request: Request, db: Session = Depends(get_db)
+def stream_video_by_id(
+    stream_id: int,
+    request: Request,
+    session_factory: Callable[[], Session] = Depends(get_application_session_factory),
+    identity: AuthIdentity = Depends(get_current_identity),
 ):
     """Stream a video file by stream ID with range request support"""
+    return _media_read_in_worker(
+        _stored_video_response,
+        stream_id,
+        identity,
+        resolve_app_settings(request.app),
+        session_factory=session_factory,
+    )
+
+
+def _stored_video_response(db, stream_id, identity, settings: Settings):
     try:
         logger.info(f"Video stream request for stream_id: {stream_id}")
         # SECURITY: Never log headers or cookies - CWE-532
 
-        # Check authentication via session cookie
-        session_token = request.cookies.get("session")
-        if not session_token:
-            logger.error("No session token found in cookies")
+        if not identity.interactive:
+            logger.error("Non-interactive authentication cannot stream media")
             raise HTTPException(status_code=401, detail="Authentication required")
-
-        logger.debug("Session token found")
-
-        # Validate session
-        try:
-            auth_service = AuthService(db)
-            session_valid = await auth_service.validate_session(session_token)
-            logger.info(f"Session validation result: {session_valid}")
-
-            if not session_valid:
-                logger.error("Session validation failed")
-                raise HTTPException(status_code=401, detail="Invalid session")
-        except Exception as e:
-            logger.error(f"Session validation error: {e}")
-            raise HTTPException(status_code=401, detail="Session validation error")
 
         # Get stream from database with detailed logging
         stream = db.query(Stream).filter(Stream.id == stream_id).first()
@@ -896,7 +788,11 @@ async def stream_video_by_id(
 
         # SECURITY: Validate path and file type
         try:
-            validated_path = validate_path_security(stream.recording_path, "read")
+            validated_path = validate_path_security(
+                stream.recording_path,
+                "read",
+                recording_directory=settings.RECORDING_DIRECTORY,
+            )
         except HTTPException as e:
             logger.error(f"Path validation failed for stream {stream_id}: {e.detail}")
             raise HTTPException(status_code=403, detail="Invalid file path")
@@ -937,7 +833,8 @@ async def stream_video_by_id(
 
         # Get file info
         try:
-            file_size = file_path.stat().st_size
+            file_stat = file_path.stat()
+            file_size = file_stat.st_size
             logger.info(f"File size: {file_size} bytes")
         except OSError as e:
             logger.error(f"Error accessing file stats: {e}")
@@ -948,68 +845,12 @@ async def stream_video_by_id(
         if not mime_type:
             mime_type = "video/mp4"
 
-        # Handle range requests
-        range_header = request.headers.get("range")
-        if range_header:
-            # Parse range header
-            try:
-                range_match = re.match(r"bytes=(\d+)-(\d*)", range_header)
-                if not range_match:
-                    raise HTTPException(status_code=400, detail="Invalid range header")
-
-                start = int(range_match.group(1))
-                end = (
-                    int(range_match.group(2)) if range_match.group(2) else file_size - 1
-                )
-
-                if start >= file_size or end >= file_size or start > end:
-                    raise HTTPException(status_code=416, detail="Range not satisfiable")
-
-                chunk_size = end - start + 1
-
-                def generate_chunk():
-                    with open(str(file_path), "rb") as f:
-                        f.seek(start)
-                        remaining = chunk_size
-                        while remaining > 0:
-                            read_size = min(8192, remaining)
-                            data = f.read(read_size)
-                            if not data:
-                                break
-                            remaining -= len(data)
-                            yield data
-
-                headers = {
-                    "Content-Range": f"bytes {start}-{end}/{file_size}",
-                    "Accept-Ranges": "bytes",
-                    "Content-Length": str(chunk_size),
-                    "Content-Type": mime_type,
-                    "Cache-Control": "no-cache",
-                }
-
-                return StreamingResponse(
-                    generate_chunk(), status_code=206, headers=headers
-                )
-            except ValueError:
-                raise HTTPException(status_code=400, detail="Invalid range header")
-        else:
-            # No range request, stream entire file
-            def generate_file():
-                with open(str(file_path), "rb") as f:
-                    while True:
-                        data = f.read(8192)
-                        if not data:
-                            break
-                        yield data
-
-            headers = {
-                "Content-Length": str(file_size),
-                "Accept-Ranges": "bytes",
-                "Content-Type": mime_type,
-                "Cache-Control": "no-cache",
-            }
-
-            return StreamingResponse(generate_file(), headers=headers)
+        return SnapshotFileResponse(
+            str(file_path),
+            media_type=mime_type,
+            stat_result=file_stat,
+            headers={"Cache-Control": "no-cache", "Content-Length": str(file_size)},
+        )
 
     except HTTPException:
         raise
@@ -1019,28 +860,21 @@ async def stream_video_by_id(
 
 
 @router.get("/videos/{stream_id}/chapters")
-async def get_video_chapters(
-    stream_id: int, request: Request, db: Session = Depends(get_db)
+def get_video_chapters(
+    stream_id: int,
+    request: Request,
+    db: Session = Depends(get_db),
+    identity: AuthIdentity = Depends(get_current_identity),
 ):
     """Get chapters for a video from metadata files"""
     try:
         logger.info(f"🎬 CHAPTER_REQUEST: Getting chapters for stream {stream_id}")
 
-        # Check authentication via session cookie
-        session_token = request.cookies.get("session")
-        if not session_token:
+        if not identity.interactive:
             logger.warning(
-                f"🎬 CHAPTER_AUTH_FAIL: No session token for stream {stream_id}"
+                f"🎬 CHAPTER_AUTH_FAIL: Non-interactive authentication for stream {stream_id}"
             )
             raise HTTPException(status_code=401, detail="Authentication required")
-
-        # Validate session
-        auth_service = AuthService(db)
-        if not await auth_service.validate_session(session_token):
-            logger.warning(
-                f"🎬 CHAPTER_SESSION_INVALID: Invalid session for stream {stream_id}"
-            )
-            raise HTTPException(status_code=401, detail="Invalid session")
 
         logger.info(
             f"🎬 CHAPTER_AUTH_OK: Authentication successful for stream {stream_id}"
@@ -1064,6 +898,7 @@ async def get_video_chapters(
         )
 
         chapters = []
+        vtt_chapters_loaded = False
 
         # Try to load chapters from VTT file first (best for web)
         if (
@@ -1075,6 +910,9 @@ async def get_video_chapters(
                 with open(metadata.chapters_vtt_path, "r", encoding="utf-8") as f:
                     vtt_content = f.read()
                     chapters = parse_vtt_chapters(vtt_content)
+                    if chapters:
+                        _add_vtt_category_provenance(chapters, stream, db)
+                        vtt_chapters_loaded = True
                     logger.info(
                         f"🎬 CHAPTER_VTT_LOADED: Loaded {len(chapters)} chapters from VTT file"
                     )
@@ -1136,6 +974,10 @@ async def get_video_chapters(
             ]
             logger.info("🎬 CHAPTER_DEFAULT: Created default chapter")
 
+        if not vtt_chapters_loaded:
+            for chapter in chapters:
+                chapter["category_name"] = None
+
         logger.info(
             f"🎬 CHAPTER_SUCCESS: Returning {len(chapters)} chapters for stream {stream_id}"
         )
@@ -1152,20 +994,17 @@ async def get_video_chapters(
 
 
 @router.get("/videos/{streamer_name}/{filename}")
-async def stream_video(
-    streamer_name: str, filename: str, request: Request, db: Session = Depends(get_db)
+def stream_video(
+    streamer_name: str,
+    filename: str,
+    request: Request,
+    db: Session = Depends(get_db),
+    identity: AuthIdentity = Depends(get_current_identity),
 ):
     """Stream a video file with range request support - CodeQL-safe implementation"""
     try:
-        # Check authentication via session cookie
-        session_token = request.cookies.get("session")
-        if not session_token:
+        if not identity.interactive:
             raise HTTPException(status_code=401, detail="Authentication required")
-
-        # Validate session
-        auth_service = AuthService(db)
-        if not await auth_service.validate_session(session_token):
-            raise HTTPException(status_code=401, detail="Invalid session")
 
         recordings_dir = get_recordings_directory()
         if not recordings_dir:
@@ -1337,7 +1176,7 @@ async def get_streamer_videos(
                     }
                     videos.append(video_info)
 
-            except (HTTPException, OSError):
+            except HTTPException, OSError:
                 continue
 
         # Sort by creation time (newest first)
@@ -1354,7 +1193,10 @@ async def get_streamer_videos(
 
 @router.get("/videos/streamer/{streamer_id}")
 async def get_videos_by_streamer(
-    streamer_id: int, request: Request, db: Session = Depends(get_db)
+    streamer_id: int,
+    request: Request,
+    db: Session = Depends(get_db),
+    video_catalog: VideoCatalogService = Depends(get_video_catalog_service),
 ):
     """Get all videos for a specific streamer"""
     # Check authentication via session cookie
@@ -1367,96 +1209,8 @@ async def get_videos_by_streamer(
     if not await auth_service.validate_session(session_token):
         raise HTTPException(status_code=401, detail="Invalid session")
 
-    videos = []
-
     try:
-        # Query streams for specific streamer
-        streams = (
-            db.query(Stream, Streamer)
-            .join(Streamer, Stream.streamer_id == Streamer.id)
-            .filter(
-                Stream.streamer_id == streamer_id,
-                Stream.recording_path.isnot(None),
-                Stream.recording_path != "",
-            )
-            .order_by(Stream.started_at.desc())
-            .all()
-        )
-
-        logger.debug(f"Found {len(streams)} videos for streamer {streamer_id}")
-
-        for stream, streamer in streams:
-            try:
-                # Verify the recording exists
-                recording_path = Path(stream.recording_path)
-
-                # CRITICAL FIX: Handle both finished recordings AND active segmented recordings
-                # Finished: /path/to/file.ts (is_file)
-                # Active: /path/to/file_segments/ (is_dir with .ts segments inside)
-                is_finished_file = recording_path.exists() and recording_path.is_file()
-                is_segmented_dir = (
-                    recording_path.exists()
-                    and recording_path.is_dir()
-                    and recording_path.name.endswith("_segments")
-                )
-
-                if is_finished_file or is_segmented_dir:
-                    # Get file stats (use first segment for directory)
-                    if is_finished_file:
-                        file_stats = recording_path.stat()
-                        file_size = file_stats.st_size
-                    else:
-                        # For segmented recordings, sum up all segment files
-                        file_size = sum(
-                            f.stat().st_size
-                            for f in recording_path.glob("*.ts")
-                            if f.is_file()
-                        )
-
-                    # Calculate duration if available
-                    duration = None
-                    if stream.started_at and stream.ended_at:
-                        duration = (stream.ended_at - stream.started_at).total_seconds()
-
-                    # Get thumbnail with null fallback
-                    thumbnail_url = get_video_thumbnail_url(
-                        stream.id, str(recording_path)
-                    )
-
-                    video_info = {
-                        "id": stream.id,
-                        "title": stream.title or f"Stream {stream.id}",
-                        "streamer_name": streamer.username,
-                        "streamer_id": streamer.id,
-                        "file_path": str(recording_path),
-                        "file_size": file_size,
-                        "created_at": stream.started_at.isoformat()
-                        if stream.started_at
-                        else None,
-                        "started_at": stream.started_at.isoformat()
-                        if stream.started_at
-                        else None,
-                        "ended_at": stream.ended_at.isoformat()
-                        if stream.ended_at
-                        else None,
-                        "duration": duration,
-                        "category_name": stream.category_name,
-                        "language": stream.language,
-                        "thumbnail_url": thumbnail_url,  # Always included (null if not found)
-                        "has_thumbnail": thumbnail_url
-                        is not None,  # Explicit flag for frontend
-                        "is_segmented": is_segmented_dir,  # Flag for active recordings
-                    }
-                    videos.append(video_info)
-                else:
-                    logger.warning(f"Recording file not found: {stream.recording_path}")
-
-            except Exception as e:
-                logger.error(f"Error processing stream {stream.id}: {e}")
-                continue
-
-        logger.info(f"Returning {len(videos)} videos for streamer {streamer_id}")
-
+        videos = video_catalog.list_for_streamer(streamer_id)
     except Exception as e:
         logger.error(f"Error getting videos for streamer {streamer_id}: {e}")
         return []
@@ -1636,7 +1390,7 @@ async def test_video_access(
 
 
 @router.get("/stream/{stream_id}/has-recording")
-async def check_stream_has_recording(stream_id: int, db: Session = Depends(get_db)):
+def check_stream_has_recording(stream_id: int, db: Session = Depends(get_db)):
     """Check if a specific stream has a recording available - simplified version"""
 
     try:
@@ -1686,7 +1440,7 @@ async def check_stream_has_recording(stream_id: int, db: Session = Depends(get_d
 
 
 @router.post("/streams/check-recordings")
-async def check_multiple_streams_recordings(
+def check_multiple_streams_recordings(
     stream_ids: List[int], db: Session = Depends(get_db)
 ):
     """Check recording availability for multiple streams at once - simplified version"""
@@ -1765,7 +1519,7 @@ async def check_multiple_streams_recordings(
 
 
 @router.get("/debug/videos-database")
-async def debug_videos_database(
+def debug_videos_database(
     db: Session = Depends(get_db),
     streamer_username: str = Query(
         None, description="Filter by specific streamer username"

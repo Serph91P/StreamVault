@@ -1,5 +1,5 @@
 <template>
-  <GlassCard
+  <SurfaceCard
     variant="subtle"
     hoverable
     :padding="false"
@@ -12,6 +12,7 @@
         class="video-card-link"
         :to="videoRoute"
         :aria-label="watchLabel"
+        @click.capture="prepareVideoReturnForAcceptedLinkClick"
       />
       <button
         v-else-if="disableNavigation"
@@ -30,7 +31,7 @@
       <div class="video-thumbnail">
         <img
           v-if="hasThumbnail"
-          :src="video.thumbnail_url"
+          :src="video.thumbnail_url || undefined"
           :alt="thumbnailAlt"
           loading="lazy"
           @error="handleThumbnailError"
@@ -101,44 +102,30 @@
         </div>
       </div>
     </div>
-  </GlassCard>
+  </SurfaceCard>
 </template>
 
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
+import type { CatalogVideo as Video } from '@/types/video'
+import { prepareVideoReturn } from '@/composables/useNavigation'
 import StatusBadge, { type StatusBadgeTone } from '@/components/base/StatusBadge.vue'
-import GlassCard from './GlassCard.vue'
+import SurfaceCard from './SurfaceCard.vue'
 
 type VideoStatus = 'recording' | 'processing' | 'ready' | 'failed'
 
-interface Video {
-  id: number
-  title?: string | null
-  thumbnail_url?: string
-  duration?: number
-  file_size?: number
-  view_count?: number
-  viewer_count?: number
-  created_at?: string
-  recorded_at?: string
-  stream_date?: string
-  streamer_name?: string
-  streamer_id?: number  // Required for navigation to video player
-  category_name?: string
-  file_path?: string
-  status?: VideoStatus | string
-  is_recording?: boolean
-}
 
 interface Props {
   video: Video
   viewMode?: 'grid' | 'list'
   disableNavigation?: boolean
+  origin?: string
 }
 
 const props = withDefaults(defineProps<Props>(), {
   viewMode: 'grid',
-  disableNavigation: false
+  disableNavigation: false,
+  origin: '/videos'
 })
 const emit = defineEmits<{
   play: [video: Video]
@@ -268,12 +255,22 @@ const videoRoute = computed(() => ({
   params: {
     streamerId: props.video.streamer_id,
     streamId: props.video.id
-  },
-  query: {
-    title: displayTitle.value,
-    streamerName: props.video.streamer_name
   }
 }))
+
+// RouterLink's own click handler prevents the default browser navigation for
+// an accepted same-tab activation. Capture runs before that handler so its
+// preventDefault call cannot suppress the return snapshot for ordinary clicks.
+const prepareVideoReturnForAcceptedLinkClick = (event: MouseEvent) => {
+  const link = event.currentTarget
+  const opensAnotherContext = link instanceof HTMLAnchorElement
+    && Boolean(link.target) && link.target !== '_self'
+
+  if (event.defaultPrevented || event.button !== 0 || event.ctrlKey || event.metaKey
+    || event.altKey || event.shiftKey || opensAnotherContext) return
+
+  prepareVideoReturn(props.origin)
+}
 
 const handleSelect = () => {
   emit('select', props.video)
@@ -303,7 +300,7 @@ const handlePlay = () => {
     }
 
     .video-title {
-      color: var(--primary-color);
+      color: var(--sv-sem-action-foreground);
     }
   }
 }
@@ -327,9 +324,8 @@ const handlePlay = () => {
   cursor: pointer;
 
   &:focus-visible {
-    outline: 2px solid var(--primary-color);
-    outline-offset: 3px;
-    box-shadow: var(--shadow-primary);
+    outline: 2px solid var(--sv-sem-action-focus);
+    outline-offset: -3px;
   }
 }
 
@@ -386,15 +382,14 @@ const handlePlay = () => {
 
   .placeholder-label {
     font-size: var(--text-xs);
-    color: var(--text-tertiary);
+    color: var(--sv-sem-text-secondary);
     font-weight: v.$font-medium;
     white-space: nowrap;
   }
 
   .placeholder-cue {
     font-size: 11px;
-    color: var(--text-tertiary);
-    opacity: 0.7;
+    color: var(--sv-sem-text-secondary);
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
@@ -427,6 +422,7 @@ const handlePlay = () => {
 
 .hover-overlay {
   position: absolute;
+  z-index: 2;
   top: 0;
   left: 0;
   width: 100%;
@@ -441,10 +437,17 @@ const handlePlay = () => {
   justify-content: center;
 
   opacity: 0;
+  pointer-events: none;
   transition: opacity v.$duration-200 v.$ease-out;
 
   &.is-disabled {
     background: rgba(0, 0, 0, 0.48);
+  }
+
+  @media (hover: none) {
+    // Touch users have no hover state that can reveal the independent Play control.
+    // Keep the overlay visible so it never creates an invisible hit target over Watch.
+    opacity: 1;
   }
 }
 
@@ -455,7 +458,7 @@ const handlePlay = () => {
   height: 64px;
   padding: 0;
 
-  background: var(--primary-color);
+  background: var(--sv-sem-action-primary);
   border: 3px solid white;
   border-radius: 50%;
 
@@ -464,7 +467,7 @@ const handlePlay = () => {
   justify-content: center;
 
   cursor: pointer;
-  transform: scale(0.9);
+  pointer-events: auto;
   transition: all v.$duration-200 v.$ease-out;
 
   .icon-play {
@@ -476,13 +479,9 @@ const handlePlay = () => {
   }
 
   &:hover {
-    transform: scale(1);
-    box-shadow: 0 8px 24px rgba(var(--primary-500-rgb), 0.5);
+    background: var(--sv-sem-action-primary-hover);
   }
 
-  &:active {
-    transform: scale(0.95);
-  }
 
   &:disabled {
     width: auto;
@@ -521,12 +520,7 @@ const handlePlay = () => {
   line-height: v.$leading-snug;
   margin: 0 0 var(--spacing-2) 0;
 
-  // Limit to 2 lines
-  display: -webkit-box;
-  -webkit-line-clamp: 2;
-  line-clamp: 2;  // Standard property for compatibility
-  -webkit-box-orient: vertical;
-  overflow: hidden;
+  overflow-wrap: anywhere;
 
   transition: color v.$duration-200 v.$ease-out;
 }
@@ -667,12 +661,12 @@ const handlePlay = () => {
    Horizontal layout with thumbnail on left
    ======================================== */
 .video-card.list-mode {
-  :deep(.glass-card-content) {
+  :deep(.surface-card-body) {
     padding: 0;
   }
 
   // The row layout lives on .video-card-action: thumbnail and info are its
-  // children (.glass-card-content only wraps this single element, so flexing
+  // children (.surface-card-body only wraps this single element, so flexing
   // the content div had no effect and the info stacked under the thumbnail).
   .video-card-action {
     display: flex;
@@ -740,8 +734,6 @@ const handlePlay = () => {
   .video-title {
     font-size: var(--text-sm);
     margin: 0;
-    -webkit-line-clamp: 1;
-    line-clamp: 1;
   }
 
   .video-meta {
@@ -783,12 +775,12 @@ const handlePlay = () => {
     }
 
     .video-title {
-      font-size: var(--text-xs);
+      font-size: var(--text-sm);
     }
 
     .video-meta,
     .video-stats {
-      font-size: 11px;
+      font-size: var(--text-xs);
     }
   }
 }

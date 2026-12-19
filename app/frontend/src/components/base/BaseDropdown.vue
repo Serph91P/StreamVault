@@ -46,6 +46,7 @@ const effectiveState = computed<'default' | 'error' | 'success'>(() =>
 )
 
 const selectClasses = computed(() => [
+  'base-form-control-target',
   effectiveState.value === 'error' && 'error',
   effectiveState.value === 'success' && 'success',
 ])
@@ -54,14 +55,15 @@ const describedBy = computed(() => {
   const ids: string[] = []
   const externalDescribedBy = attrs['aria-describedby']
   if (typeof externalDescribedBy === 'string') ids.push(externalDescribedBy)
+  if (props.hint) ids.push(hintId.value)
   if (props.error) ids.push(errorId.value)
   else if (props.success) ids.push(successId.value)
-  else if (props.hint) ids.push(hintId.value)
   return ids.length ? ids.join(' ') : undefined
 })
 
 function onChange(ev: Event) {
-  const v = (ev.target as HTMLSelectElement).value
+  const raw = (ev.target as HTMLSelectElement).value
+  const v = props.options?.find(option => String(option.value) === raw)?.value ?? raw
   emit('update:modelValue', v)
   emit('change', v)
 }
@@ -94,14 +96,29 @@ function onChange(ev: Event) {
       </template>
       <slot v-else />
     </select>
-    <small v-if="error" :id="errorId" class="form-error">{{ error }}</small>
+    <small v-if="hint" :id="hintId" class="form-hint">{{ hint }}</small>
+    <small v-if="error" :id="errorId" class="form-error" role="alert">{{ error }}</small>
     <small v-else-if="success" :id="successId" class="form-success">{{ success }}</small>
-    <small v-else-if="hint" :id="hintId" class="form-hint">{{ hint }}</small>
   </div>
 </template>
 
 <style scoped lang="scss">
 @use '@/styles/variables' as v;
+
+.base-form-control-target {
+  min-height: var(--sv-fdn-size-target);
+  background: var(--sv-cmp-field-background);
+  border-color: var(--sv-cmp-field-border);
+  // The legacy global select reset uses a fixed SVG that disappears in some
+  // light-theme cascades. The native indicator follows the active color scheme.
+  appearance: auto;
+  background-image: none;
+  color-scheme: light dark;
+
+  &:hover:not(:disabled) { border-color: var(--sv-cmp-field-border-hover); }
+  &:focus-visible { border-color: var(--sv-cmp-field-border-focus); }
+  &.error { border-color: var(--sv-cmp-field-error); }
+}
 
 .form-error {
   display: block;

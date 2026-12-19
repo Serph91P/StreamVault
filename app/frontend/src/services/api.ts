@@ -11,9 +11,23 @@ import {
   mockActiveRecordings,
   mockQueueStats,
   mockActiveTasks,
-  mockSettings,
   mockProxies
 } from '../mocks/mockData'
+import type {
+  BestProxyResponse,
+  ProxyAddRequest,
+  ProxyAddResponse,
+  ProxyConfigSettings,
+  ProxyConfigUpdateResponse,
+  ProxyHealthCheckResponse,
+  ProxyListResponse,
+  ProxySettings,
+  ProxySuccessResponse,
+  ProxyToggleResponse
+} from '@/types/proxy'
+import type { NotificationSettings, StreamerNotificationSettings } from '@/types/settings'
+import type { ApiKey, ApiKeyCreated } from '@/types/api-keys'
+import type { CatalogVideo, VideoCatalogPage, VideoCatalogQuery, VideoDeleteOutcome } from '@/types/video'
 
 // Check if mock mode is enabled
 const USE_MOCK_DATA = import.meta.env.VITE_USE_MOCK_DATA === 'true'
@@ -32,20 +46,9 @@ const mockResponse = async <T>(data: T): Promise<T> => {
 const mockStreamersApi = {
   getAll: () => mockResponse({ streamers: mockStreamers }),
   get: (id: number) => mockResponse(mockStreamers.find(s => s.id === id) || null),
-  add: (username: string) => mockResponse({
-    id: Date.now(),
-    username,
-    display_name: username,
-    is_live: false,
-    is_recording: false
-  }),
-  delete: (id: number, deleteRecordings = false) => mockResponse({ success: true, deleteRecordings }),
-  validate: (username: string) => mockResponse({
-    valid: true,
-    user_id: '12345',
-    display_name: username,
-    profile_image_url: 'https://static-cdn.jtvnw.net/user-default-pictures-uv/cdd517fe-def4-11e9-948e-784f43822e80-profile_image-300x300.png'
-  }),
+  delete: async (_id: string | number, _deleteRecordings?: boolean): Promise<void> => {
+    await mockResponse(undefined)
+  },
   getStreams: (streamerId: number) => {
     const streamerVideos = mockVideos.filter(video => video.streamer_id === streamerId)
     // Map mock videos to stream format expected by StreamCard
@@ -67,63 +70,124 @@ const mockStreamersApi = {
     return mockResponse({ streams })
   },
   deleteAllStreams: (streamerId: number) => mockResponse({ success: true, streamerId }),
-  deleteStream: (streamerId: number, streamId: number) => mockResponse({ success: true, streamerId, streamId }),
   getStreamChapters: (_streamerId: number, _streamId: number) => mockResponse({ chapters: [] }),
   checkLiveStatus: (streamerId: number) => mockResponse({ streamer_id: streamerId, is_live: false }),
-  getDebugLiveStatus: () => mockResponse({ live: 0, offline: mockStreamers.length }),
-  getSubscriptions: () => mockResponse({ data: [] }),
-  deleteSubscriptions: () => mockResponse({ success: true }),
-  deleteSubscription: (subscriptionId: string) => mockResponse({ success: true, subscriptionId }),
-  resubscribeAll: () => mockResponse({ success: true }),
-  forceRecord: (_id: number) => mockResponse({ success: true, message: 'Recording started' })
+}
+
+let mockVideoCatalog = mockVideos
+const catalogMockItems = (): CatalogVideo[] => mockVideoCatalog.map(video => ({
+  ...video, created_at: video.recorded_at, is_recording: false,
+  streamer_name: mockStreamers.find(streamer => streamer.id === video.streamer_id)?.username ?? '',
+}))
+
+async function mockCatalogPage(params: VideoCatalogQuery = {}, signal?: AbortSignal): Promise<VideoCatalogPage> {
+  signal?.throwIfAborted()
+  const page = params.page ?? 1
+  const size = params.page_size ?? 50
+  const sort = params.sort ?? 'date'
+  if (!Number.isInteger(page) || page < 1 || !Number.isInteger(size) || size < 1 || size > 100 || !['date', 'title', 'streamer', 'duration', 'size'].includes(sort)) {
+    throw new realApi.ApiRequestError('Invalid catalog query', 'http_error', 422)
+  }
+  const all = catalogMockItems()
+  const filtered = all.filter(video => {
+    const q = params.q?.toLowerCase()
+    const duration = video.duration ?? 0
+    const date = Date.parse(video.created_at ?? '')
+    return (!q || `${video.title ?? ''} ${video.streamer_name}`.toLowerCase().includes(q))
+      && (params.streamer_id === undefined || video.streamer_id === params.streamer_id)
+      && (params.streamer === undefined || video.streamer_name === params.streamer)
+      && (params.category === undefined || video.category_name === params.category)
+      && (params.recording === undefined || video.is_recording === params.recording)
+      && (!params.created_from || date >= Date.parse(params.created_from))
+      && (!params.created_before || date < Date.parse(params.created_before))
+      && (!params.duration || (params.duration === 'short' ? duration < 3600 : params.duration === 'medium' ? duration >= 3600 && duration <= 10800 : duration > 10800))
+  })
+  const value = (video: CatalogVideo) => sort === 'title' ? (video.title ?? '').toLowerCase() : sort === 'streamer' ? (video.streamer_name ?? '').toLowerCase() : sort === 'date' ? Date.parse(video.created_at ?? '') : sort === 'size' ? video.file_size ?? 0 : video.duration ?? 0
+  const descending = params.order ? params.order === 'desc' : !['title', 'streamer'].includes(sort)
+  filtered.sort((a, b) => {
+    const av = value(a), bv = value(b)
+    return (av < bv ? -1 : av > bv ? 1 : 0) * (descending ? -1 : 1) || a.id - b.id
+  })
+  const streamers = mockStreamers.map(streamer => ({ id: streamer.id, name: streamer.username, count: all.filter(video => video.streamer_id === streamer.id).length })).filter(streamer => streamer.count > 0)
+  await mockDelay(200)
+  signal?.throwIfAborted()
+  return {
+    items: filtered.slice((page - 1) * size, page * size), total: filtered.length, page, page_size: size, has_more: page * size < filtered.length,
+    index: { pending: 0, missing: 0, error: 0, complete: true, oldest_checked_at: null, page_revalidation_changed: false, retry_required: false },
+    summary: { total: all.length, duration: all.reduce((sum, video) => sum + (video.duration ?? 0), 0), file_size: all.reduce((sum, video) => sum + (video.file_size ?? 0), 0), streamers, categories: [...new Set(all.map(video => video.category_name).filter((name): name is string => Boolean(name)))].sort() },
+  }
 }
 
 const mockVideoApi = {
-  getAll: () => mockResponse(mockVideos),
-  getById: (id: number) => mockResponse(mockVideos.find(v => v.id === id) || null),
+  getPage: mockCatalogPage,
+  getMetadata: async (id: number): Promise<CatalogVideo> => {
+    const video = catalogMockItems().find(video => video.id === id)
+    if (!video) throw new realApi.ApiRequestError('Video metadata unavailable', 'http_error', 404)
+    return mockResponse(video)
+  },
+  getAll: (_params: Record<string, any> = {}) => mockResponse([...mockVideoCatalog]),
   delete: (_id: number) => mockResponse({ success: true }),
-  deleteMultiple: (ids: number[]) => mockResponse({ success: true, count: ids.length }),
-  getChapters: (_id: number) => mockResponse([]),
-  regenerateMetadata: (_id: number) => mockResponse({ success: true })
+  deleteMultiple: async (ids: number[]): Promise<VideoDeleteOutcome[]> => {
+    await mockDelay(200)
+    mockVideoCatalog = mockVideoCatalog.filter(video => !ids.includes(video.id))
+    return ids.map(id => ({ id, status: 'fulfilled', value: { success: true } }))
+  },
+  getVideoStreamUrl: (id: number): string => `/api/videos/${id}/stream`,
+  getChapters: (_id: number) => mockResponse([
+    { id: 1, title: 'Stream Start', start: 0, end: 600 }
+  ]),
+  createShareToken: (id: number, _data: Record<string, never> = {}) => mockResponse({
+    success: true,
+    share_url: `/api/videos/public/${id}?token=mock-share-token`,
+    expires_in: '24 hours'
+  })
 }
 
 const mockRecordingApi = {
   getActiveRecordings: () => mockResponse(mockActiveRecordings),
-  stop: (_streamerId: number) => mockResponse({ success: true }),
-  startRecording: (_streamerId: number) => mockResponse({ success: true }),
-  stopRecording: (_streamerId: number) => mockResponse({ success: true }),
-  getSettings: () => mockResponse({}),
-  updateSettings: (_settings: any) => mockResponse({ success: true }),
-  getStreamerSettings: (_streamerId: number) => mockResponse({}),
-  updateStreamerSettings: (_streamerId: number, _settings: any) => mockResponse({ success: true }),
-  forceStartRecording: (streamerId: number) => mockResponse({ success: true, streamerId }),
-  forceStopRecording: (recordingId: number) => mockResponse({ success: true, recordingId }),
-  getRecordingStatus: (recordingId: number) => mockResponse({ recordingId, status: 'stopped' }),
-  deleteRecording: (recordingId: number) => mockResponse({ success: true, recordingId }),
-  getRecordingHistory: () => mockResponse([]),
-  checkStreamerLiveStatus: (streamerId: number) => mockResponse({ streamer_id: streamerId, is_live: false })
+  stopRecording: (_streamerId: number) => mockResponse(undefined),
+  forceStartRecording: (streamerId: number) => mockResponse({ status: 'success', streamerId }),
 }
 
 const mockBackgroundQueueApi = {
   getStats: () => mockResponse(mockQueueStats),
   getActiveTasks: () => mockResponse(mockActiveTasks),
   getRecentTasks: () => mockResponse([]),
-  getTask: (taskId: string) => mockResponse({ taskId, status: 'queued' }),
-  enqueueTask: (taskData: any) => mockResponse({ success: true, task: taskData }),
-  enqueueMetadataGeneration: (streamId: number) => mockResponse({ success: true, streamId }),
-  enqueueThumbnailGeneration: (streamId: number) => mockResponse({ success: true, streamId }),
-  enqueueFileCleanup: (streamerId: number) => mockResponse({ success: true, streamerId }),
-  getHealth: () => mockResponse({ healthy: true }),
-  cancelStreamTasks: (streamId: number) => mockResponse({ success: true, streamId })
+  cancelStreamTasks: (_streamId: number) => mockResponse(undefined)
 }
 
+let mockGlobalSettings: NotificationSettings = {
+  notification_url: '',
+  notifications_enabled: true,
+  apprise_docs_url: '',
+  notify_online_global: true,
+  notify_offline_global: true,
+  notify_update_global: true
+}
+const mockStreamerSettings: StreamerNotificationSettings[] = []
 const mockSettingsApi = {
-  getAll: () => mockResponse(mockSettings),
-  update: (data: any) => mockResponse({ ...mockSettings, ...data }),
-  getRecordingSettings: () => mockResponse(mockSettings.recording || {}),
-  updateRecordingSettings: (_data: any) => mockResponse({ success: true }),
-  getNotificationSettings: () => mockResponse(mockSettings.notifications || {}),
-  updateNotificationSettings: (_data: any) => mockResponse({ success: true })
+  getGlobalSettings: () => mockResponse({ ...mockGlobalSettings }),
+  updateGlobalSettings: (settings: Partial<NotificationSettings>) => {
+    mockGlobalSettings = { ...mockGlobalSettings, ...settings }
+    return mockResponse({ ...mockGlobalSettings })
+  },
+  getStreamerSettings: () => mockResponse([...mockStreamerSettings]),
+  updateStreamerSettings: (streamerId: number, settings: Partial<StreamerNotificationSettings>) =>
+    mockResponse({ streamer_id: streamerId, notify_online: true, notify_offline: true, notify_update: true, ...settings })
+}
+
+let mockApiKeys: ApiKey[] = []
+const mockApiKeysApi = {
+  getAll: () => mockResponse([...mockApiKeys]),
+  create: (name: string): Promise<ApiKeyCreated> => {
+    const key = { id: Date.now(), name, prefix: 'sv_mock', key: 'mock-key', created_at: new Date().toISOString(), last_used_at: null }
+    mockApiKeys.push(key)
+    return mockResponse(key)
+  },
+  revoke: (id: number) => {
+    mockApiKeys = mockApiKeys.filter(key => key.id !== id)
+    return mockResponse(undefined)
+  }
 }
 
 const mockNotificationApi = {
@@ -132,13 +196,110 @@ const mockNotificationApi = {
   clear: () => mockResponse({ success: true })
 }
 
+let mockProxyConfig: ProxyConfigSettings = {
+  enable_proxy: true,
+  proxy_health_check_enabled: true,
+  proxy_health_check_interval_seconds: 300,
+  proxy_max_consecutive_failures: 3,
+  fallback_to_direct_connection: true
+}
+
+const maskProxyUrl = (proxyUrl: string): string => {
+  try {
+    const parsed = new URL(proxyUrl)
+    // URL.port drops explicit default ports (for example http://host:80), while
+    // the backend's urllib serializer preserves every explicitly supplied port.
+    const authority = proxyUrl.match(/^[A-Za-z][A-Za-z\d+.-]*:\/\/([^/?#]*)/)?.[1]
+    const credentialSeparator = authority?.lastIndexOf('@') ?? -1
+    const hostAndPort = authority?.slice(credentialSeparator + 1)
+    const explicitPort = hostAndPort?.match(/:(\d+)$/)?.[1]
+    const port = explicitPort === undefined ? '' : String(Number(explicitPort))
+    return port ? `${parsed.hostname}:${port}` : parsed.hostname
+  } catch {
+    return '[REDACTED_PROXY_URL]'
+  }
+}
+
+let mockProxyState: ProxySettings[] = mockProxies.map(proxy => {
+  const maskedUrl = maskProxyUrl(proxy.proxy_url)
+  return {
+    ...proxy,
+    proxy_url: maskedUrl,
+    masked_url: maskedUrl
+  }
+})
+
 const mockProxyApi = {
-  getAll: () => mockResponse(mockProxies),
-  create: (data: any) => mockResponse({ ...data, id: Date.now() }),
-  update: (id: number, data: any) => mockResponse({ ...data, id }),
-  delete: (_id: number) => mockResponse({ success: true }),
-  test: (_id: number) => mockResponse({ success: true, latency: 123 }),
-  healthCheck: () => mockResponse({ healthy: 3, unhealthy: 0 })
+  getAll: (): Promise<ProxyListResponse> => mockResponse({
+    proxies: mockProxyState.map(proxy => ({ ...proxy })),
+    system_config: { ...mockProxyConfig }
+  }),
+  add: (request: ProxyAddRequest): Promise<ProxyAddResponse> => {
+    const proxyId = Math.max(0, ...mockProxyState.map(proxy => proxy.id)) + 1
+    const maskedUrl = maskProxyUrl(request.proxy_url)
+    mockProxyState.push({
+      id: proxyId,
+      proxy_url: maskedUrl,
+      masked_url: maskedUrl,
+      priority: request.priority ?? 0,
+      enabled: true,
+      health_status: 'unknown',
+      last_check: null,
+      response_time_ms: null,
+      consecutive_failures: 0,
+      last_error: null,
+      total_requests: 0,
+      successful_requests: 0,
+      failed_requests: 0,
+      created_at: new Date().toISOString()
+    })
+    return mockResponse({
+      success: true,
+      proxy_id: proxyId,
+      message: 'Proxy added successfully. Health check in progress.'
+    })
+  },
+  delete: (proxyId: number): Promise<ProxySuccessResponse> => {
+    mockProxyState = mockProxyState.filter(proxy => proxy.id !== proxyId)
+    return mockResponse({ success: true, message: `Proxy ${proxyId} deleted successfully` })
+  },
+  toggle: (proxyId: number): Promise<ProxyToggleResponse> => {
+    const proxy = mockProxyState.find(candidate => candidate.id === proxyId)
+    if (proxy) proxy.enabled = !proxy.enabled
+    return mockResponse({
+      success: true,
+      enabled: proxy?.enabled ?? false,
+      message: 'Proxy toggled successfully'
+    })
+  },
+  test: (proxyId: number): Promise<ProxyHealthCheckResponse> => mockResponse({
+    success: true,
+    result: {
+      proxy_id: proxyId,
+      health_status: 'healthy',
+      response_time_ms: 123,
+      consecutive_failures: 0,
+      enabled: mockProxyState.find(candidate => candidate.id === proxyId)?.enabled ?? false,
+      error: null
+    }
+  }),
+  updatePriority: (proxyId: number, priority: number): Promise<ProxySuccessResponse> => {
+    const proxy = mockProxyState.find(candidate => candidate.id === proxyId)
+    if (proxy) proxy.priority = priority
+    return mockResponse({ success: true, message: `Proxy priority updated to ${priority}` })
+  },
+  updateConfig: (config: Partial<ProxyConfigSettings>): Promise<ProxyConfigUpdateResponse> => {
+    mockProxyConfig = { ...mockProxyConfig, ...config }
+    return mockResponse({
+      success: true,
+      message: 'Proxy configuration updated successfully',
+      config: { ...mockProxyConfig }
+    })
+  },
+  getBest: (): Promise<BestProxyResponse> => mockResponse({
+    proxy: mockProxyState.find(proxy => proxy.enabled && proxy.health_status === 'healthy') ?? null,
+    message: 'Best available proxy'
+  })
 }
 
 const mockSystemApi = {
@@ -153,75 +314,51 @@ const mockSystemApi = {
   getStreamersStatus: (_params: Record<string, any> = {}) => mockResponse({ live: 2, offline: 2, total: 4 }),
   getStreamsStatus: (_params: Record<string, any> = {}) => mockResponse({ live: 2, total: 4 }),
   getActiveRecordingsStatus: (_params: Record<string, any> = {}) => mockResponse({ active: 1, total: 1 }),
-  getBackgroundQueueStatus: () => mockResponse(mockQueueStats),
   getNotificationsStatus: (_params: Record<string, any> = {}) => mockResponse({ unread: 0, total: 0 })
 }
 
 const mockStreamsApi = {
-  delete: (streamId: number) => mockResponse({ success: true, streamId }),
-  checkRecordings: (streamIds: number[]) => mockResponse({ success: true, processed: streamIds.length })
+  delete: (_streamId: number) => mockResponse(undefined),
 }
 
 const mockAuthApi = {
-  getAuthUrl: () => mockResponse({ url: 'https://twitch.tv/oauth/mock' }),
-  handleCallback: (code: string, state: string) => mockResponse({ success: true, code, state }),
-  getFollowedChannels: () => mockResponse([
-    { user_id: '123', user_login: 'mock1', user_name: 'Mock Channel 1' },
-    { user_id: '456', user_login: 'mock2', user_name: 'Mock Channel 2' }
-  ]),
-  importStreamers: (_streamerIds: number[]) => mockResponse({ imported: 0, total: 0 }),
-  login: (_data: any) => mockResponse({ success: true, token: 'mock-token' }),
-  logout: () => mockResponse({ success: true }),
-  check: () => mockResponse({ authenticated: true }),
-  setup: () => mockResponse({ setup_required: false }),
-  getConnectionStatus: () => mockResponse({ 
-    connected: false, 
-    has_oauth_token: false,
-    has_browser_token: true,
-    token_source: 'browser'
-  }),
-  getCallbackUrl: () => mockResponse({ callback_url: 'http://localhost:8000/auth/callback' }),
-  exchangeCode: (_code: string) => mockResponse({ success: true }),
-  disconnect: () => mockResponse({ success: true }),
-  importFollowedChannels: () => mockResponse({ imported: 0, total: 0 })
+  getAuthUrl: (_state?: string) => mockResponse({ auth_url: 'https://twitch.tv/oauth/mock' }),
+  getFollowedChannels: () => mockResponse({ channels: [
+    { id: '123', login: 'mock1', display_name: 'Mock Channel 1' },
+    { id: '456', login: 'mock2', display_name: 'Mock Channel 2' }
+  ] }),
+  importStreamers: (_streamers: { id: string; login: string; display_name: string }[]) => mockResponse({ imported: [], already_exists: [], failed: [] }),
+  getCallbackUrl: () => mockResponse({ url: 'http://localhost:8000/api/twitch/callback' }),
 }
 
-const mockImagesApi = {
-  getThumbnail: (_videoId: number) => mockResponse(null),
-  getStreamerAvatar: (_streamerId: number) => mockResponse(null)
-}
 
 const mockSubscriptionsApi = {
-  getAll: () => mockResponse({ data: [] }),
-  deleteAll: () => mockResponse({ success: true }),
-  delete: (subscriptionId: string) => mockResponse({ success: true, subscriptionId }),
-  resubscribeAll: () => mockResponse({ success: true })
+  getAll: () => mockResponse({ total: 0, subscriptions: [] }),
+  deleteAll: () => mockResponse({
+    success: true,
+    deleted_subscriptions: [],
+    total_deleted: 0,
+    total_failed: 0
+  }),
+  delete: (subscriptionId: string) => mockResponse({
+    success: true,
+    message: `Subscription ${subscriptionId} deleted`
+  }),
+  resubscribeAll: () => mockResponse({
+    success: true,
+    message: 'All subscriptions resubscribed',
+    results: [],
+    total_processed: 0
+  })
 }
 
 const mockCategoriesApi = {
-  getAll: () => mockResponse([]),
-  getFavorites: () => mockResponse([]),
-  addFavorite: (categoryId: number) => mockResponse({ success: true, categoryId }),
-  removeFavorite: (categoryId: number) => mockResponse({ success: true, categoryId }),
   getImage: (categoryName: string) => mockResponse({ category_name: categoryName, image_url: null }),
-  getImagesBatch: (names: string[]) => mockResponse({
-    category_images: names.reduce<Record<string, string | null>>((acc, name) => {
-      acc[name] = null
-      return acc
-    }, {})
-  }),
-  preloadImages: (names: string[]) => mockResponse({ message: `Started preloading ${names.length} category images`, categories: names }),
-  refreshImages: (names: string[]) => mockResponse({ message: `Started refreshing ${names.length} category images`, categories: names }),
-  cleanupImages: (daysOld: number = 30) => mockResponse({ success: true, daysOld }),
-  getCacheStatus: () => mockResponse({ cached_categories: 0, failed_downloads: 0 }),
-  getMissingImages: () => mockResponse({ missing: [] })
+  preloadImages: (_names: string[]) => mockResponse(undefined),
 }
 
 const mockFilenamePresetsApi = {
-  getAll: () => mockResponse({ status: 'success', data: [] }),
-  create: (data: any) => mockResponse({ ...data, id: Date.now() }),
-  update: (_id: number, _data: any) => mockResponse({ success: true }),
-  delete: (_id: number) => mockResponse({ success: true })
+  getAll: () => mockResponse({ status: 'success', data: [] })
 }
 
 const mockLiveApi = {
@@ -244,16 +381,6 @@ const mockLiveApi = {
     success: true,
     message: 'Stream stopped (mock)'
   }),
-  getLiveStreamStatus: (sessionId: string) => mockResponse({
-    session_id: sessionId,
-    streamer_name: 'mock_streamer',
-    quality: 'best',
-    is_active: true,
-    created_at: new Date().toISOString(),
-    last_accessed: new Date().toISOString(),
-    playlist_url: '/api/live/stream/mock/playlist.m3u8'
-  }),
-  getActiveLiveStreams: () => mockResponse({ streams: [] }),
   getPlaylistUrl: (sessionId: string): string => `/api/live/stream/${sessionId}/playlist.m3u8`
 }
 
@@ -263,14 +390,15 @@ const mockLiveApi = {
 
 import * as realApi from './api-real'
 
+export { ApiRequestError, isApiRequestError } from './api-real'
+export type { ApiRequestErrorCode } from './api-real'
+
 // ============================================================================
 // CONDITIONAL EXPORTS
 // ============================================================================
 
-if (USE_MOCK_DATA) {
-  console.log('🎭 Using MOCK API for all endpoints')
-} else {
-  console.log('🌐 Using REAL API for all endpoints')
+if (import.meta.env.DEV) {
+  if (import.meta.env.DEV) console.debug(USE_MOCK_DATA ? '🎭 Using MOCK API for all endpoints' : '🌐 Using REAL API for all endpoints')
 }
 
 export const streamersApi = USE_MOCK_DATA ? mockStreamersApi : realApi.streamersApi
@@ -278,29 +406,14 @@ export const videoApi = USE_MOCK_DATA ? mockVideoApi : realApi.videoApi
 export const recordingApi = USE_MOCK_DATA ? mockRecordingApi : realApi.recordingApi
 export const backgroundQueueApi = USE_MOCK_DATA ? mockBackgroundQueueApi : realApi.backgroundQueueApi
 export const settingsApi = USE_MOCK_DATA ? mockSettingsApi : realApi.settingsApi
+export const apiKeysApi = USE_MOCK_DATA ? mockApiKeysApi : realApi.apiKeysApi
 export const notificationApi = USE_MOCK_DATA ? mockNotificationApi : realApi.notificationApi
 export const systemApi = USE_MOCK_DATA ? mockSystemApi : realApi.systemApi
 export const streamsApi = USE_MOCK_DATA ? mockStreamsApi : realApi.streamsApi
 export const authApi = USE_MOCK_DATA ? mockAuthApi : realApi.authApi
-export const imagesApi = USE_MOCK_DATA ? mockImagesApi : realApi.imagesApi
-export const subscriptionsApi = USE_MOCK_DATA ? mockSubscriptionsApi : (realApi.subscriptionsApi || { getAll: () => Promise.resolve([]) })
-export const categoriesApi = USE_MOCK_DATA ? mockCategoriesApi : (realApi.categoriesApi || { getAll: () => Promise.resolve([]) })
-export const filenamePresetsApi = USE_MOCK_DATA ? mockFilenamePresetsApi : (realApi.filenamePresetsApi || { getAll: () => Promise.resolve([]) })
+export const subscriptionsApi = USE_MOCK_DATA ? mockSubscriptionsApi : realApi.subscriptionsApi
+export const categoriesApi = USE_MOCK_DATA ? mockCategoriesApi : realApi.categoriesApi
+export const filenamePresetsApi = USE_MOCK_DATA ? mockFilenamePresetsApi : realApi.filenamePresetsApi
 
-// Proxy API only exists in mock mode (no real backend endpoint yet)
-export const proxyApi = USE_MOCK_DATA ? mockProxyApi : {
-  getAll: () => Promise.resolve([]),
-  create: () => Promise.resolve({ success: false }),
-  update: () => Promise.resolve({ success: false }),
-  delete: () => Promise.resolve({ success: false }),
-  test: () => Promise.resolve({ success: false }),
-  healthCheck: () => Promise.resolve({ healthy: 0, unhealthy: 0 })
-}
-
-export const liveApi = USE_MOCK_DATA ? mockLiveApi : (realApi.liveApi || {
-  startLiveStream: () => Promise.resolve({ success: false }),
-  stopLiveStream: () => Promise.resolve({ success: false }),
-  getLiveStreamStatus: () => Promise.resolve(null),
-  getActiveLiveStreams: () => Promise.resolve({ streams: [] }),
-  getPlaylistUrl: (sessionId: string) => `/api/live/stream/${sessionId}/playlist.m3u8`
-})
+export const proxyApi = USE_MOCK_DATA ? mockProxyApi : realApi.proxyApi
+export const liveApi = USE_MOCK_DATA ? mockLiveApi : realApi.liveApi

@@ -5,7 +5,7 @@
  *  - basic focus trap (TAB / SHIFT+TAB cycle within container)
  *  - autofocus first focusable element when opened
  *
- * Multiple stacked modals are supported via a shared lock counter.
+ * Multiple stacked modals share one focus/isolation and body-lock stack.
  *
  * Usage:
  *   const dialogRef = ref<HTMLElement | null>(null)
@@ -13,24 +13,60 @@
  *
  *   <div ref="dialogRef" v-if="isOpen" role="dialog" aria-modal="true">...</div>
  */
-import { ref, watch, onBeforeUnmount, type Ref } from 'vue'
+import { ref, unref, watch, onBeforeUnmount, type Ref } from 'vue'
+import { containFocus, getFocusable } from '@/utils/focus'
 
 export interface UseModalOptions {
+  /** Separate sibling backdrop that belongs to this dialog's interaction surface. */
+  backdrop?: Ref<HTMLElement | null>
   /** Called when the modal should close (ESC, programmatic close, etc.) */
   onClose?: () => void
   /** Disable the ESC-to-close handler. */
-  closeOnEscape?: boolean
+  closeOnEscape?: boolean | Ref<boolean>
   /** Focus the first focusable element on open. */
   autoFocus?: boolean
 }
 
-let lockCount = 0
 let savedScrollY = 0
 let savedBodyStyles: { overflow: string; position: string; top: string; width: string } | null = null
+interface ModalStackEntry {
+  backdrop?: Ref<HTMLElement | null>
+  restoreTarget: HTMLElement | null
+  container: Ref<HTMLElement | null>
+  onKeydown?: (event: KeyboardEvent) => void
+}
+
+const modalStack: ModalStackEntry[] = []
+
+// The existing stack owns both keyboard focus and background isolation.
+const isolated = new Map<HTMLElement, [inert: boolean, hidden: string | null]>()
+function syncIsolation() {
+  for (const [element, [inert, hidden]] of isolated) {
+    element.inert = inert
+    if (hidden === null) element.removeAttribute('aria-hidden')
+    else element.setAttribute('aria-hidden', hidden)
+  }
+  isolated.clear()
+  const top = modalStack.at(-1)
+  let current = top?.container.value
+  while (current && current !== document.body) {
+    const parent = current.parentElement
+    for (const sibling of parent?.children ?? []) {
+      if (!(sibling instanceof HTMLElement) || sibling === current || sibling === top?.backdrop?.value) continue
+      isolated.set(sibling, [sibling.inert, sibling.getAttribute('aria-hidden')])
+      sibling.inert = true
+      sibling.setAttribute('aria-hidden', 'true')
+    }
+    current = parent
+  }
+}
+
+function handleOverlayKeydown(event: KeyboardEvent) {
+  modalStack.at(-1)?.onKeydown?.(event)
+}
 
 function lockBody() {
-  lockCount += 1
-  if (lockCount > 1) return
+  if (modalStack.length > 1) return
   savedScrollY = window.scrollY
   savedBodyStyles = {
     overflow: document.body.style.overflow,
@@ -45,31 +81,14 @@ function lockBody() {
 }
 
 function unlockBody() {
-  lockCount = Math.max(0, lockCount - 1)
-  if (lockCount > 0) return
+  if (modalStack.length > 0) return
   if (savedBodyStyles) {
-    document.body.style.overflow = savedBodyStyles.overflow
-    document.body.style.position = savedBodyStyles.position
-    document.body.style.top = savedBodyStyles.top
-    document.body.style.width = savedBodyStyles.width
+    Object.assign(document.body.style, savedBodyStyles)
     savedBodyStyles = null
   }
   window.scrollTo(0, savedScrollY)
 }
 
-const FOCUSABLE_SELECTOR = [
-  'a[href]',
-  'button:not([disabled])',
-  'input:not([disabled]):not([type="hidden"])',
-  'select:not([disabled])',
-  'textarea:not([disabled])',
-  '[tabindex]:not([tabindex="-1"])',
-].join(',')
-
-function getFocusable(container: HTMLElement): HTMLElement[] {
-  return Array.from(container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR))
-    .filter((el) => !el.hasAttribute('disabled') && el.offsetParent !== null)
-}
 
 export function useModal(
   containerRef: Ref<HTMLElement | null>,
@@ -77,81 +96,74 @@ export function useModal(
 ) {
   const { onClose, closeOnEscape = true, autoFocus = true } = options
   const isOpen = ref(false)
-  let previouslyFocused: HTMLElement | null = null
+  const stackEntry: ModalStackEntry = { restoreTarget: null, container: containerRef, backdrop: options.backdrop }
+
+  const isTopmost = () => modalStack.at(-1) === stackEntry
 
   const handleKeydown = (event: KeyboardEvent) => {
-    if (!isOpen.value) return
+    if (!isTopmost()) return
 
-    if (event.key === 'Escape' && closeOnEscape) {
+    if (event.key === 'Escape' && unref(closeOnEscape)) {
       event.preventDefault()
       close()
       return
     }
 
-    if (event.key === 'Tab' && containerRef.value) {
-      const focusable = getFocusable(containerRef.value)
-      if (focusable.length === 0) {
-        event.preventDefault()
-        return
-      }
-      const first = focusable[0]
-      const last = focusable[focusable.length - 1]
-      const active = document.activeElement as HTMLElement | null
-
-      if (event.shiftKey) {
-        if (active === first || !containerRef.value.contains(active)) {
-          event.preventDefault()
-          last.focus()
-        }
-      } else if (active === last) {
-        event.preventDefault()
-        first.focus()
-      }
-    }
+    if (containerRef.value) containFocus(event, containerRef.value)
   }
+
+  stackEntry.onKeydown = handleKeydown
 
   const open = () => {
     if (isOpen.value) return
     isOpen.value = true
-    previouslyFocused = document.activeElement as HTMLElement | null
+    stackEntry.restoreTarget = document.activeElement as HTMLElement | null
+    modalStack.push(stackEntry)
     lockBody()
-    document.addEventListener('keydown', handleKeydown)
+    if (modalStack.length === 1) document.addEventListener('keydown', handleOverlayKeydown)
   }
 
-  const close = () => {
+  const close = (notify = true) => {
     if (!isOpen.value) return
     isOpen.value = false
-    document.removeEventListener('keydown', handleKeydown)
+    const stackIndex = modalStack.lastIndexOf(stackEntry)
+    const wasTopmost = isTopmost()
+    const nextModal = stackIndex === -1 ? undefined : modalStack[stackIndex + 1]
+    if (
+      nextModal
+      && nextModal.restoreTarget
+      && containerRef.value?.contains(nextModal.restoreTarget)
+    ) {
+      nextModal.restoreTarget = stackEntry.restoreTarget
+    }
+    if (stackIndex !== -1) modalStack.splice(stackIndex, 1)
+    syncIsolation()
     unlockBody()
-    if (previouslyFocused && typeof previouslyFocused.focus === 'function') {
-      previouslyFocused.focus()
+    if (modalStack.length === 0) document.removeEventListener('keydown', handleOverlayKeydown)
+    const restoreTarget = stackEntry.restoreTarget
+    if (wasTopmost && restoreTarget?.isConnected) {
+      restoreTarget.focus()
     }
-    previouslyFocused = null
-    onClose?.()
+    stackEntry.restoreTarget = null
+    if (notify) onClose?.()
+    if (wasTopmost && restoreTarget?.isConnected) {
+      requestAnimationFrame(() => restoreTarget.isConnected && restoreTarget.focus())
+    }
   }
 
-  if (autoFocus) {
-    watch(
-      () => [isOpen.value, containerRef.value] as const,
-      ([open, el]) => {
-        if (!open || !el) return
-        // wait a tick so the v-if rendered children are in the DOM
-        requestAnimationFrame(() => {
-          const focusable = getFocusable(el)
-          if (focusable.length > 0) focusable[0].focus()
-          else el.focus?.()
-        })
-      },
-      { flush: 'post' }
-    )
-  }
+  watch(() => [isOpen.value, containerRef.value] as const, ([open, el]) => {
+    if (!open || !el) return
+    if (isTopmost()) syncIsolation()
+    if (!autoFocus) return
+    // wait a tick so the v-if rendered children are in the DOM
+    requestAnimationFrame(() => {
+      if (!isTopmost()) return
+      const target = getFocusable(el)[0] ?? el
+      target.focus()
+    })
+  }, { flush: 'post' })
 
-  onBeforeUnmount(() => {
-    if (isOpen.value) {
-      document.removeEventListener('keydown', handleKeydown)
-      unlockBody()
-    }
-  })
+  onBeforeUnmount(() => close(false))
 
   return { isOpen, open, close }
 }

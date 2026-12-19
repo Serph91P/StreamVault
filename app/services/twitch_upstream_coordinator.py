@@ -4,17 +4,21 @@ import os
 import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from typing import Callable, Optional
+from typing import Any, Callable, Optional
 
 import psutil
 from sqlalchemy import select
+from sqlalchemy.dialects.postgresql import insert as postgresql_insert
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session
 
 from app.models import (
     GlobalSettings,
     TwitchUpstreamCoordinationState,
     TwitchUpstreamLease,
 )
+from app.observability import service_metrics
+from app.utils.async_db_utils import run_in_thread_pool
 
 AUTHENTICATED_TWITCH_ACCOUNT = "streamvault-global-twitch-account"
 ACTIVE_STATES = ("STARTING", "ACTIVE", "ROTATING", "RECOVERING")
@@ -43,6 +47,19 @@ class TwitchUpstreamReservation:
     process_group_id: Optional[int] = None
     process_started_at: Optional[datetime] = None
     process_start_fingerprint: Optional[str] = None
+    auth_priority: int = 0
+    anonymous_available: bool = True
+    auth_requested: bool = False
+    handoff_target_channel: Optional[str] = None
+    handoff_action: Optional[str] = None
+    handoff_reason: Optional[str] = None
+    partial_recording_warning: bool = False
+
+
+@dataclass(frozen=True)
+class TwitchAuthTransition:
+    action: str
+    reservation: TwitchUpstreamReservation
 
 
 class TwitchUpstreamConflict(RuntimeError):
@@ -120,6 +137,9 @@ class TwitchUpstreamCoordinator:
         recording_id: Optional[int] = None,
         live_session_id: Optional[str] = None,
         expected_generation: Optional[int] = None,
+        auth_priority: int = 0,
+        anonymous_available: bool = True,
+        prefer_authenticated: bool = False,
     ) -> TwitchUpstreamReservation:
         return await asyncio.to_thread(
             self._reserve,
@@ -130,6 +150,9 @@ class TwitchUpstreamCoordinator:
             recording_id,
             live_session_id,
             expected_generation,
+            auth_priority,
+            anonymous_available,
+            prefer_authenticated,
         )
 
     async def activate(
@@ -152,7 +175,7 @@ class TwitchUpstreamCoordinator:
             process_start_fingerprint,
         )
 
-    async def heartbeat(self, *, channel_key: str, generation: int) -> bool:
+    async def heartbeat(self, *, channel_key: str | None, generation: int) -> bool:
         return await asyncio.to_thread(self._heartbeat, channel_key, generation)
 
     async def begin_rotation(
@@ -170,6 +193,8 @@ class TwitchUpstreamCoordinator:
         process_started_at: Optional[datetime] = None,
         process_start_fingerprint: Optional[str] = None,
         purpose: str = "RECORDING",
+        auth_key: Any = Ellipsis,
+        transition_failure_reason: Optional[str] = None,
     ) -> TwitchUpstreamReservation:
         return await asyncio.to_thread(
             self._handoff_rotation,
@@ -180,17 +205,56 @@ class TwitchUpstreamCoordinator:
             process_started_at,
             process_start_fingerprint,
             purpose,
+            auth_key,
+            transition_failure_reason,
         )
+
+    async def begin_auth_transition(
+        self, *, channel_key: str, generation: int
+    ) -> TwitchAuthTransition:
+        return await asyncio.to_thread(
+            self._begin_auth_transition, channel_key, generation
+        )
+
+    async def update_auth_priority(
+        self, *, channel_key: str, generation: int, priority: int
+    ) -> TwitchUpstreamReservation:
+        return await asyncio.to_thread(
+            self._update_auth_priority, channel_key, generation, priority
+        )
+
+    async def run_capture_maintenance[T](self, operation: Callable[[Session], T]) -> T:
+        """Serialize a bounded synchronous maintenance mutation with admission.
+
+        Both the Session and ORM values stay inside this worker-thread callback.
+        Only detached result data crosses back to the event loop.
+        """
+        return await run_in_thread_pool(self._run_capture_maintenance, operation)
+
+    def _run_capture_maintenance[T](self, operation: Callable[[Session], T]) -> T:
+        with self._session_factory() as db:
+            self._begin_guarded_transaction(db)
+            self._lock_guard(db, self._utcnow())
+            result = operation(db)
+            db.commit()
+            return result
 
     async def release(
         self,
         *,
-        channel_key: str,
+        channel_key: str | None,
         generation: int,
         reason: str,
+        expected_process_identity: Optional[tuple[int, int | None, str | None]] = None,
+        expected_live_session_id: Optional[str] = None,
     ) -> bool:
         return await asyncio.to_thread(
-            self._release, channel_key, generation, reason[:64]
+            self._release,
+            channel_key,
+            generation,
+            reason[:64],
+            expected_process_identity,
+            expected_live_session_id,
         )
 
     async def reconcile(self, *, batch_size: int = 100) -> int:
@@ -202,11 +266,11 @@ class TwitchUpstreamCoordinator:
     async def assert_stop_authorized(
         self,
         *,
-        channel_key: str,
+        channel_key: str | None,
         generation: int,
         process_pid: int,
-        process_group_id: int,
-        process_start_fingerprint: str,
+        process_group_id: int | None,
+        process_start_fingerprint: str | None,
         expected_purpose: Optional[str] = None,
         requesting_owner_user_id: Optional[int] = None,
     ) -> TwitchUpstreamReservation:
@@ -221,14 +285,84 @@ class TwitchUpstreamCoordinator:
             requesting_owner_user_id,
         )
 
+    async def assert_local_process_cleanup_authorized(
+        self,
+        *,
+        channel_key: str | None,
+        generation: int,
+        process_pid: int,
+        process_group_id: int | None,
+        process_start_fingerprint: str | None,
+        expected_purpose: str,
+        requesting_owner_user_id: Optional[int],
+        expected_live_session_id: str,
+    ) -> None:
+        """Fence cleanup of a locally spawned child, including after revocation.
+
+        The caller must still verify its saved native identity before signaling.
+        A replacement lease may never be stopped merely because it adopted the
+        same physical process as the caller's old session.
+        """
+        await asyncio.to_thread(
+            self._assert_local_process_cleanup_authorized,
+            channel_key,
+            generation,
+            process_pid,
+            process_group_id,
+            process_start_fingerprint,
+            expected_purpose,
+            requesting_owner_user_id,
+            expected_live_session_id,
+        )
+
+    def _assert_local_process_cleanup_authorized(
+        self,
+        channel_key: str | None,
+        generation: int,
+        process_pid: int,
+        process_group_id: int | None,
+        process_start_fingerprint: str | None,
+        expected_purpose: str,
+        requesting_owner_user_id: int | None,
+        expected_live_session_id: str,
+    ) -> None:
+        with self._session_factory() as db:
+            lease = db.execute(
+                select(TwitchUpstreamLease).where(
+                    TwitchUpstreamLease.channel_key == channel_key
+                )
+            ).scalar_one_or_none()
+            if (
+                lease is not None
+                and (
+                    lease.process_pid,
+                    lease.process_group_id,
+                    lease.process_start_fingerprint,
+                )
+                == (process_pid, process_group_id, process_start_fingerprint)
+                and (
+                    lease.generation,
+                    lease.purpose,
+                    lease.owner_user_id,
+                    lease.live_session_id,
+                )
+                != (
+                    generation,
+                    expected_purpose,
+                    requesting_owner_user_id,
+                    expected_live_session_id,
+                )
+            ):
+                raise PermissionError("replacement process owner")
+
     async def assert_exited_process_cleanup_authorized(
         self,
         *,
-        channel_key: str,
+        channel_key: str | None,
         generation: int,
         process_pid: int,
-        process_group_id: int,
-        process_start_fingerprint: str,
+        process_group_id: int | None,
+        process_start_fingerprint: str | None,
         expected_purpose: str,
         requesting_owner_user_id: Optional[int],
         expected_live_session_id: str,
@@ -272,6 +406,9 @@ class TwitchUpstreamCoordinator:
         recording_id,
         live_session_id,
         expected_generation,
+        auth_priority,
+        anonymous_available,
+        prefer_authenticated,
     ):
         if not channel_key or len(channel_key) > 255:
             raise ValueError("channel_key must be a non-empty Twitch channel ID")
@@ -354,6 +491,8 @@ class TwitchUpstreamCoordinator:
                 .filter(TwitchUpstreamLease.state.in_(ACTIVE_STATES))
                 .count()
             )
+            handoff_reason = None
+            auth_requested = False
             if auth_key is not None:
                 authenticated_count = (
                     db.query(TwitchUpstreamLease)
@@ -364,11 +503,62 @@ class TwitchUpstreamCoordinator:
                     .count()
                 )
                 if authenticated_count >= self._authenticated_budget:
-                    self._conflict(
-                        "twitch_upstream_authenticated_budget_exhausted",
-                        "authenticated_budget_exhausted",
-                        channel_key,
-                    )
+                    if purpose in ("RECORDING", "RECOVERY") and prefer_authenticated:
+                        owner = (
+                            db.query(TwitchUpstreamLease)
+                            .filter(
+                                TwitchUpstreamLease.auth_key.is_not(None),
+                                TwitchUpstreamLease.state.in_(ACTIVE_STATES),
+                            )
+                            .order_by(TwitchUpstreamLease.id)
+                            .first()
+                        )
+                        auth_requested = True
+                        auth_key = None
+                        # Priority-driven displacement is intentionally dormant.
+                        # Retain the former concrete reservation policy here as
+                        # inactive source; no live path calls or evaluates it:
+                        # if (
+                        #     owner
+                        #     and owner.purpose in (
+                        #         "RECORDING", "RECOVERY", "ROTATION"
+                        #     )
+                        #     and owner.anonymous_available
+                        #     and auth_priority > owner.auth_priority
+                        # ):
+                        #     current_target = None
+                        #     if owner.handoff_target_channel:
+                        #         current_target = (
+                        #             db.query(TwitchUpstreamLease)
+                        #             .filter(
+                        #                 TwitchUpstreamLease.channel_key
+                        #                 == owner.handoff_target_channel,
+                        #                 TwitchUpstreamLease.state.in_(ACTIVE_STATES),
+                        #             )
+                        #             .first()
+                        #         )
+                        #     if (
+                        #         current_target is None
+                        #         or auth_priority > current_target.auth_priority
+                        #     ):
+                        #         owner.handoff_target_channel = channel_key
+                        #         owner.handoff_reason = "higher_priority_recording"
+                        #         owner.handoff_requested_at = now
+                        #     handoff_reason = "awaiting_higher_priority_handoff"
+                        # A valid owner instead stays stable; this requester
+                        # records anonymously and may use the slot after release.
+                        if owner and owner.purpose == "LIVE":
+                            handoff_reason = "live_playback_owner_not_preemptible"
+                        elif owner and not owner.anonymous_available:
+                            handoff_reason = "owner_anonymous_unavailable"
+                        else:
+                            handoff_reason = "authenticated_owner_stable"
+                    else:
+                        self._conflict(
+                            "twitch_upstream_authenticated_budget_exhausted",
+                            "authenticated_budget_exhausted",
+                            channel_key,
+                        )
 
             settings = db.query(GlobalSettings).first()
             total_budget = settings.twitch_max_concurrent_upstreams if settings else 5
@@ -403,6 +593,14 @@ class TwitchUpstreamCoordinator:
                 lease.purpose = purpose
                 lease.state = state
                 lease.generation = generation
+            lease.auth_priority = auth_priority
+            lease.anonymous_available = anonymous_available
+            lease.auth_requested = auth_requested
+            lease.handoff_target_channel = None
+            lease.handoff_action = None
+            lease.handoff_reason = handoff_reason
+            lease.handoff_requested_at = now if handoff_reason else None
+            lease.partial_recording_warning = False
             lease.process_pid = None
             lease.process_group_id = None
             lease.process_started_at = None
@@ -521,6 +719,8 @@ class TwitchUpstreamCoordinator:
         process_started_at,
         process_start_fingerprint,
         purpose,
+        auth_key,
+        transition_failure_reason,
     ):
         if purpose not in ("RECORDING", "LIVE"):
             raise ValueError("rotation handoff purpose must be RECORDING or LIVE")
@@ -538,7 +738,37 @@ class TwitchUpstreamCoordinator:
             lease = self._lease_for_generation(db, channel_key, generation)
             if lease.state != "ROTATING":
                 raise PermissionError("lease is not rotating")
+            transition_action = lease.handoff_action
+            transition_target = lease.handoff_target_channel
             lease.purpose = purpose
+            if auth_key is not Ellipsis:
+                lease.auth_key = auth_key
+                if auth_key is not None or transition_failure_reason:
+                    lease.auth_requested = False
+                lease.partial_recording_warning = True
+            if (
+                transition_failure_reason
+                and transition_action == "demote"
+                and transition_target
+            ):
+                target = (
+                    db.query(TwitchUpstreamLease)
+                    .filter(
+                        TwitchUpstreamLease.channel_key == transition_target,
+                        TwitchUpstreamLease.state.in_(ACTIVE_STATES),
+                    )
+                    .first()
+                )
+                if target is not None:
+                    target.auth_requested = False
+                    target.handoff_reason = transition_failure_reason
+                    target.handoff_requested_at = None
+                    target.updated_at = now
+            if transition_action is not None:
+                lease.handoff_target_channel = None
+                lease.handoff_action = None
+                lease.handoff_reason = transition_failure_reason
+                lease.handoff_requested_at = None
             self._set_active_identity(lease, identity, now)
             db.commit()
             return self._snapshot(lease)
@@ -548,7 +778,152 @@ class TwitchUpstreamCoordinator:
         finally:
             db.close()
 
-    def _release(self, channel_key, generation, reason):
+    def _begin_auth_transition(self, channel_key, generation):
+        now = self._utcnow()
+        db = self._session_factory()
+        try:
+            self._begin_guarded_transaction(db)
+            self._lock_guard(db, now)
+            lease = self._lease_for_generation(db, channel_key, generation)
+            if lease.state != "ACTIVE":
+                raise PermissionError("only an active lease may change authentication")
+            # Ignore legacy priority-handoff markers on authenticated owners.
+            # They remain wire/schema compatible but cannot interrupt a valid
+            # owner now that priority-based displacement is dormant.
+            # Former concrete transition selection, retained fully inactive:
+            # if lease.auth_key is not None and lease.handoff_target_channel:
+            #     action = "demote"
+            # elif lease.auth_key is None and lease.auth_requested:
+            #     authenticated_count = (
+            #         db.query(TwitchUpstreamLease)
+            #         .filter(
+            #             TwitchUpstreamLease.auth_key.is_not(None),
+            #             TwitchUpstreamLease.state.in_(ACTIVE_STATES),
+            #         )
+            #         .count()
+            #     )
+            #     if authenticated_count >= self._authenticated_budget:
+            #         raise LookupError("authenticated slot is not ready")
+            #     winner = self._highest_priority_auth_requester(db)
+            #     if winner is None or winner.id != lease.id:
+            #         raise LookupError(
+            #             "authenticated slot is reserved for the "
+            #             "highest-priority requester"
+            #         )
+            #     action = "promote"
+            # else:
+            #     raise LookupError("no authentication transition is pending")
+            # The active branch below permits only a temporal promotion after
+            # the authenticated slot is genuinely free.
+            if lease.auth_key is None and lease.auth_requested:
+                authenticated_count = (
+                    db.query(TwitchUpstreamLease)
+                    .filter(
+                        TwitchUpstreamLease.auth_key.is_not(None),
+                        TwitchUpstreamLease.state.in_(ACTIVE_STATES),
+                    )
+                    .count()
+                )
+                if authenticated_count >= self._authenticated_budget:
+                    raise LookupError("authenticated slot is not ready")
+                winner = self._oldest_auth_requester(db)
+                if winner is None or winner.id != lease.id:
+                    raise LookupError(
+                        "authenticated slot is reserved for the oldest requester"
+                    )
+                action = "promote"
+            else:
+                raise LookupError("no authentication transition is pending")
+            lease.generation += 1
+            lease.purpose = "ROTATION"
+            lease.state = "ROTATING"
+            lease.handoff_action = action
+            lease.heartbeat_at = now
+            lease.expires_at = now + self._lease_ttl
+            lease.updated_at = now
+            result = TwitchAuthTransition(action, self._snapshot(lease))
+            db.commit()
+            return result
+        except BaseException:
+            db.rollback()
+            raise
+        finally:
+            db.close()
+
+    def _update_auth_priority(self, channel_key, generation, priority):
+        if not -1000 <= priority <= 1000:
+            raise ValueError("auth priority must be between -1000 and 1000")
+        now = self._utcnow()
+        db = self._session_factory()
+        try:
+            self._begin_guarded_transaction(db)
+            self._lock_guard(db, now)
+            lease = self._lease_for_generation(db, channel_key, generation)
+            if lease.state not in ACTIVE_STATES:
+                raise PermissionError("lease is not active")
+            lease.auth_priority = priority
+            # Compatibility-only persistence: priority updates deliberately do
+            # not rank contenders, create handoffs, or change an existing owner.
+            # Former concrete update policy, retained fully as inactive source:
+            # owner = (
+            #     db.query(TwitchUpstreamLease)
+            #     .filter(
+            #         TwitchUpstreamLease.auth_key.is_not(None),
+            #         TwitchUpstreamLease.state.in_(ACTIVE_STATES),
+            #     )
+            #     .order_by(TwitchUpstreamLease.id)
+            #     .first()
+            # )
+            # contenders = (
+            #     db.query(TwitchUpstreamLease)
+            #     .filter(
+            #         TwitchUpstreamLease.auth_requested.is_(True),
+            #         TwitchUpstreamLease.state.in_(ACTIVE_STATES),
+            #     )
+            #     .order_by(
+            #         TwitchUpstreamLease.auth_priority.desc(),
+            #         TwitchUpstreamLease.reserved_at,
+            #         TwitchUpstreamLease.recording_id,
+            #         TwitchUpstreamLease.channel_key,
+            #     )
+            #     .all()
+            # )
+            # requested = contenders[0] if contenders else None
+            # if owner and requested:
+            #     if (
+            #         owner.purpose in ("RECORDING", "RECOVERY", "ROTATION")
+            #         and owner.anonymous_available
+            #         and requested.auth_priority > owner.auth_priority
+            #     ):
+            #         owner.handoff_target_channel = requested.channel_key
+            #         owner.handoff_reason = "higher_priority_recording"
+            #         owner.handoff_requested_at = now
+            #         requested.handoff_reason = (
+            #             "awaiting_higher_priority_handoff"
+            #         )
+            #         requested.handoff_requested_at = now
+            #     elif owner.handoff_target_channel == requested.channel_key:
+            #         owner.handoff_target_channel = None
+            #         owner.handoff_reason = None
+            #         owner.handoff_requested_at = None
+            #         requested.handoff_reason = "authenticated_owner_stable"
+            lease.updated_at = now
+            db.commit()
+            return self._snapshot(lease)
+        except BaseException:
+            db.rollback()
+            raise
+        finally:
+            db.close()
+
+    def _release(
+        self,
+        channel_key,
+        generation,
+        reason,
+        expected_process_identity=None,
+        expected_live_session_id=None,
+    ):
         now = self._utcnow()
         db = self._session_factory()
         try:
@@ -564,6 +939,35 @@ class TwitchUpstreamCoordinator:
             if not lease:
                 db.rollback()
                 return False
+            if (
+                expected_process_identity is not None
+                and (
+                    lease.process_pid,
+                    lease.process_group_id,
+                    lease.process_start_fingerprint,
+                )
+                != expected_process_identity
+            ):
+                db.rollback()
+                return False
+            if (
+                expected_live_session_id is not None
+                and lease.live_session_id != expected_live_session_id
+            ):
+                db.rollback()
+                return False
+            stale_requesters = (
+                db.query(TwitchUpstreamLease)
+                .filter(
+                    TwitchUpstreamLease.handoff_target_channel == channel_key,
+                    TwitchUpstreamLease.state.in_(ACTIVE_STATES),
+                )
+                .all()
+            )
+            for requester_owner in stale_requesters:
+                requester_owner.handoff_target_channel = None
+                requester_owner.handoff_reason = None
+                requester_owner.handoff_requested_at = None
             self._mark_released(lease, now, reason)
             db.commit()
             return True
@@ -702,6 +1106,15 @@ class TwitchUpstreamCoordinator:
             TwitchUpstreamCoordinationState.id == 1
         )
         if db.get_bind().dialect.name == "postgresql":
+            # Migrations normally seed this row, but a fresh schema must not
+            # turn concurrent first use into spurious lease conflicts. The
+            # PostgreSQL upsert waits for an in-flight singleton insert, then
+            # the row lock serializes every budget and lease transition.
+            db.execute(
+                postgresql_insert(TwitchUpstreamCoordinationState)
+                .values(id=1, lock_version=0, updated_at=now)
+                .on_conflict_do_nothing(index_elements=["id"])
+            )
             query = query.with_for_update()
         guard = db.execute(query).scalar_one_or_none()
         if guard is None:
@@ -765,6 +1178,41 @@ class TwitchUpstreamCoordinator:
         return lease
 
     @staticmethod
+    def _highest_priority_auth_requester(db):
+        """Retained inactive priority ranking for source compatibility."""
+        return (
+            db.query(TwitchUpstreamLease)
+            .filter(
+                TwitchUpstreamLease.auth_requested.is_(True),
+                TwitchUpstreamLease.state.in_(ACTIVE_STATES),
+            )
+            .order_by(
+                TwitchUpstreamLease.auth_priority.desc(),
+                TwitchUpstreamLease.reserved_at,
+                TwitchUpstreamLease.recording_id,
+                TwitchUpstreamLease.channel_key,
+            )
+            .first()
+        )
+
+    @staticmethod
+    def _oldest_auth_requester(db):
+        """Select the deterministic temporal winner without using priority."""
+        return (
+            db.query(TwitchUpstreamLease)
+            .filter(
+                TwitchUpstreamLease.auth_requested.is_(True),
+                TwitchUpstreamLease.state.in_(ACTIVE_STATES),
+            )
+            .order_by(
+                TwitchUpstreamLease.reserved_at,
+                TwitchUpstreamLease.recording_id,
+                TwitchUpstreamLease.channel_key,
+            )
+            .first()
+        )
+
+    @staticmethod
     def _mark_released(lease, now, reason):
         lease.state = "RELEASED"
         lease.released_at = now
@@ -786,10 +1234,18 @@ class TwitchUpstreamCoordinator:
             process_group_id=lease.process_group_id,
             process_started_at=lease.process_started_at,
             process_start_fingerprint=lease.process_start_fingerprint,
+            auth_priority=lease.auth_priority,
+            anonymous_available=lease.anonymous_available,
+            auth_requested=lease.auth_requested,
+            handoff_target_channel=lease.handoff_target_channel,
+            handoff_action=lease.handoff_action,
+            handoff_reason=lease.handoff_reason,
+            partial_recording_warning=lease.partial_recording_warning,
         )
 
     @staticmethod
     def _conflict(code, reason, channel_key):
+        service_metrics.record_lease_contention()
         raise TwitchUpstreamConflict(code, reason, channel_key)
 
 

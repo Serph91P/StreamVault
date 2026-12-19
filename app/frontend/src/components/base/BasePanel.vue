@@ -65,22 +65,21 @@ const paddingClass = computed(() => (props.padded ? `base-panel-padding-${props.
 
 .base-panel {
   min-width: 0;
-  border: 1px solid var(--border-color);
+  border: 1px solid var(--sv-cmp-panel-border);
   border-radius: var(--radius-lg);
-  background: transparent;
+  background: var(--sv-cmp-panel-background);
 }
 
 .base-panel-glass {
-  // Translucency without backdrop-filter: panels are in-flow content
-  // surfaces; real blur stays reserved for floating layers.
-  background: var(--glass-bg-subtle, var(--background-card));
-  border-color: var(--glass-border, var(--border-color));
+  // Retain the public tone name while using an opaque panel surface.
+  background: var(--sv-cmp-panel-background);
+  border-color: var(--sv-cmp-panel-border);
 }
 
 .base-panel-strong {
-  background: var(--glass-bg, var(--background-card));
-  border-color: var(--glass-border, var(--border-color));
-  box-shadow: var(--glass-shadow-sm, 0 4px 16px rgba(0, 0, 0, 0.18));
+  background: var(--sv-cmp-panel-background);
+  border-color: var(--sv-cmp-panel-border);
+  border-color: var(--sv-sem-border-strong);
 }
 
 .base-panel-padding-none {

@@ -8,8 +8,9 @@ import { useNotificationStore, type NotificationFilter } from '@/stores/notifica
 import type { StoredNotification } from '@/services/notificationStorage'
 import { normalizeNotificationTargetUrl } from '@/types/events'
 
+const props = defineProps<{ compact?: boolean }>()
+
 const emit = defineEmits<{
-  (e: 'notifications-read'): void
   (e: 'close-panel'): void
   (e: 'clear-all'): void
   (e: 'close'): void
@@ -19,11 +20,14 @@ const notificationStore = useNotificationStore()
 const router = useRouter()
 const isLoading = ref(false)
 const errorMessage = ref('')
+const isMutating = ref(false)
 
 const notifications = computed(() => notificationStore.filteredNotifications)
 const totalCount = computed(() => notificationStore.totalCount)
 const unreadCount = computed(() => notificationStore.unreadCount)
-const groupedNotifications = computed(() => notificationStore.groupedNotifications)
+const groupedNotifications = computed(() => props.compact
+  ? notificationStore.groupedNotifications.slice(0, 1).map(group => ({ ...group, notifications: group.notifications.slice(0, 5) }))
+  : notificationStore.groupedNotifications)
 
 const activeFilter = computed<NotificationFilter>({
   get: () => notificationStore.filter,
@@ -34,12 +38,9 @@ const severityCounts = computed(() => notificationStore.severityCounts)
 const sourceOptions = computed(() => notificationStore.sourceOptions)
 const typeOptions = computed(() => notificationStore.typeOptions)
 
-const subtitle = computed(() => {
-  if (unreadCount.value > 0) {
-    return `${unreadCount.value} unread of ${totalCount.value} notification${totalCount.value !== 1 ? 's' : ''}`
-  }
-  return `${totalCount.value} notification${totalCount.value !== 1 ? 's' : ''} in history`
-})
+const subtitle = computed(() =>
+  `${unreadCount.value} unread of ${totalCount.value} notification${totalCount.value !== 1 ? 's' : ''}`
+)
 
 async function openNotificationTarget(notification: StoredNotification): Promise<void> {
   if (!notification.target_url) {
@@ -77,17 +78,31 @@ function removeNotification(id: string): void {
   notificationStore.remove(id)
 }
 
-function markAllRead(event?: Event): void {
+async function markAllRead(event?: Event): Promise<void> {
   event?.preventDefault()
   event?.stopPropagation()
-  notificationStore.markAllRead()
-  emit('notifications-read')
+  if (isMutating.value) return
+  isMutating.value = true
+  errorMessage.value = ''
+  const marked = await notificationStore.markAllRead()
+  isMutating.value = false
+  if (!marked) {
+    errorMessage.value = 'Notifications could not be marked read.'
+  }
 }
 
 async function clearAllNotifications(event?: Event): Promise<void> {
   event?.preventDefault()
   event?.stopPropagation()
-  await notificationStore.clearAll()
+  if (isMutating.value) return
+  isMutating.value = true
+  errorMessage.value = ''
+  const cleared = await notificationStore.clearAll()
+  isMutating.value = false
+  if (!cleared) {
+    errorMessage.value = 'Notifications could not be cleared. Existing local items were preserved.'
+    return
+  }
   emit('clear-all')
   emit('close-panel')
 }
@@ -98,7 +113,10 @@ async function refreshNotifications(): Promise<void> {
 
   try {
     notificationStore.load()
-    await notificationStore.syncBackendState()
+    const synchronized = await notificationStore.syncBackendState()
+    if (!synchronized) {
+      throw new Error('Notification backend state unavailable')
+    }
   } catch (error) {
     errorMessage.value = 'Notifications could not be refreshed. Existing local items are still available.'
     console.error('NotificationFeed: Failed to refresh notifications:', error)
@@ -107,28 +125,25 @@ async function refreshNotifications(): Promise<void> {
   }
 }
 
-function closeFeed(): void {
-  emit('close')
-}
 
 onMounted(() => {
   refreshNotifications()
 })
+
+
 </script>
 
 <template>
   <section class="notification-feed" aria-label="Notification Center">
     <header class="feed-header">
       <div class="header-content">
-        <div class="header-icon" aria-hidden="true">
-          <svg class="bell-svg"><use href="#icon-bell" /></svg>
-        </div>
         <div class="header-text">
-          <p class="eyebrow">Notification Center</p>
-          <h2 class="section-title">Stay on top of StreamVault</h2>
+          <h2 class="section-title">Notifications</h2>
+          <router-link v-if="compact" to="/activity?tab=history" @click="emit('close-panel')">Alle Meldungen</router-link>
           <p class="section-subtitle">{{ subtitle }}</p>
           <p class="channel-explainer">
-            In-app events arrive live over WebSocket. External delivery still uses your configured Apprise and push targets.
+
+            History/read: this browser. Bulk actions: global.
           </p>
         </div>
       </div>
@@ -137,7 +152,8 @@ onMounted(() => {
           v-if="unreadCount > 0"
           type="button"
           class="header-action mark-read-action"
-          aria-label="Mark all notifications read"
+          aria-label="Mark all read"
+          :disabled="isMutating"
           @click="markAllRead"
         >
           Mark all read
@@ -147,15 +163,17 @@ onMounted(() => {
           type="button"
           class="header-action clear-action"
           aria-label="Clear all notifications"
+          :disabled="isMutating"
           @click="clearAllNotifications"
         >
           Clear all
         </button>
         <button
+          v-if="compact"
           type="button"
           class="header-action icon-action"
           aria-label="Close notifications"
-          @click="closeFeed"
+          @click="emit('close')"
         >
           <svg class="close-svg"><use href="#icon-x" /></svg>
         </button>
@@ -163,7 +181,7 @@ onMounted(() => {
     </header>
 
     <NotificationFilters
-      v-if="totalCount > 0"
+      v-if="!compact && totalCount > 0"
       v-model="activeFilter"
       :total-count="totalCount"
       :unread-count="unreadCount"
@@ -254,8 +272,8 @@ onMounted(() => {
   justify-content: space-between;
   gap: var(--spacing-4);
   padding: var(--spacing-5);
-  border-bottom: 1px solid var(--glass-border);
-  background: var(--glass-bg-medium);
+  border-bottom: 1px solid var(--sv-cmp-panel-border);
+  background: var(--sv-cmp-overlay-background);
 }
 
 .header-content {
@@ -367,7 +385,7 @@ onMounted(() => {
 }
 
 .notification-group-header {
-  position: sticky;
+  position: relative;
   top: 0;
   z-index: 2;
   display: flex;
@@ -375,7 +393,7 @@ onMounted(() => {
   justify-content: space-between;
   gap: var(--spacing-3);
   padding: var(--spacing-3) var(--spacing-5) var(--spacing-2);
-  background: linear-gradient(180deg, var(--glass-bg-strong), rgba(15, 23, 42, 0.72));
+  background: var(--sv-cmp-overlay-background);
   color: var(--text-secondary);
 }
 

@@ -361,7 +361,6 @@
 
 // Settings View with Vue.js tab design
 .settings-view {
-  @extend .content-view;
 
   .settings-container {
     background: v.$background-card;
@@ -520,7 +519,7 @@
       label {
         display: block;
         margin-bottom: v.$spacing-xs;
-        color: v.$text-primary;
+        color: var(--text-primary);
         font-weight: 500;
       }
     }

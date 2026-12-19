@@ -11,7 +11,6 @@ import logging
 import subprocess
 import json
 from typing import List, Optional, Dict, Any, Tuple
-from pathlib import Path
 from urllib.parse import urlparse
 
 from app.models import GlobalSettings
@@ -22,6 +21,11 @@ from app.utils.security import (
 
 # Get the logger
 logger = logging.getLogger(__name__)
+
+
+def get_streamlink_log_level() -> str:
+    """Use the existing application debug opt-in, not permanent child debug."""
+    return "debug" if os.getenv("LOG_LEVEL", "INFO").upper() == "DEBUG" else "info"
 
 
 def _select_proxy_url(proxy_settings: Dict[str, str]) -> str:
@@ -216,6 +220,8 @@ def get_streamlink_command(
     log_path: Optional[str] = None,
     supported_codecs: Optional[str] = None,
     oauth_token: Optional[str] = None,
+    anonymous: bool = False,
+    config_directory: str | os.PathLike[str] | None = None,
 ) -> List[str]:
     """
     Generate a Streamlink command for recording a stream.
@@ -223,11 +229,8 @@ def get_streamlink_command(
     This creates a robust Streamlink command following the approach used in lsdvr (TypeScript),
     with all parameters tuned for maximum stability and quality.
 
-    OAuth Token Handling:
-    - Config file (/app/config/streamlink/config.twitch) contains baseline token
-    - Per-recording token (oauth_token parameter) ALWAYS overrides config
-    - TwitchTokenService auto-refreshes token before EVERY recording start
-    - This prevents race conditions where stream starts with expired token
+    Authentication stays process-local. Explicit anonymous mode uses a separate
+    credential-free config and forces H.264.
 
     Args:
         streamer_name: The streamer's username
@@ -238,8 +241,8 @@ def get_streamlink_command(
         log_path: Custom path for streamlink logs (if None, will use default location)
         supported_codecs: Comma-separated list of codecs (e.g. "h264,h265") - Streamlink 8.0.0+
         oauth_token: Twitch OAuth token (auto-refreshed by TwitchTokenService).
-                    If provided, overrides config.twitch token.
-                    Enables: H.265/AV1 codecs, 1440p quality, ad-free (Turbo)
+                     Enables: H.265/AV1 codecs, 1440p quality, ad-free (Turbo)
+        anonymous: Omit authentication and force H.264.
 
     Returns:
         List of command arguments for streamlink
@@ -250,47 +253,38 @@ def get_streamlink_command(
     else:
         ts_output_path = output_path
 
-    # Use the streamlink log path for this recording session if not provided
-    if not log_path:
-        # Lazy import to avoid circular dependencies and import-time side effects
-        from app.services.system.logging_service import logging_service
-
-        log_path = logging_service.get_streamlink_log_path(streamer_name)
-
     # Core streamlink command
     # Note: Most options are in /app/config/streamlink/config.twitch (auto-generated)
     # We MUST specify --config to load our custom config location
     cmd = [
         "streamlink",
         "--config",
-        "/app/config/streamlink/config.twitch",
+        os.path.join(
+            config_directory or "/app/config/streamlink",
+            "config.twitch-anonymous" if anonymous else "config.twitch",
+        ),
         f"twitch.tv/{streamer_name}",
         quality,
         "-o",
         ts_output_path,
-        "--logfile",
-        log_path,
     ]
 
-    # Note: These settings are now in config.twitch (auto-generated from settings):
+    # Note: Static settings are in config.twitch; process-specific values stay on CLI:
     # - --twitch-supported-codecs (codec preferences from database)
-    # - --twitch-disable-ads (ad blocking)
     # - --twitch-api-header (OAuth token - auto-refreshed before recording)
     # - --http-proxy / --https-proxy (proxy settings from database)
-    # - --hls-live-edge, --stream-timeout, etc. (stability settings)
-    # - --loglevel, --logformat (logging config)
 
-    # Only add codec support if explicitly requested (overrides config.twitch)
-    if supported_codecs and supported_codecs.strip():
+    effective_codecs = "h264" if anonymous else supported_codecs
+    if effective_codecs and effective_codecs.strip():
         # Use single argument with = for consistency (though codecs have no spaces)
-        cmd.append(f"--twitch-supported-codecs={supported_codecs.strip()}")
-        logger.debug(f"🎨 Overriding codec preference: {supported_codecs}")
+        cmd.append(f"--twitch-supported-codecs={effective_codecs.strip()}")
+        logger.debug(f"🎨 Overriding codec preference: {effective_codecs}")
 
     # CRITICAL: Always use per-recording OAuth token if provided
     # This ensures the token is fresh
     # (TwitchTokenService auto-refreshes before each recording)
     # Per-recording tokens override config.twitch to prevent stale tokens
-    if oauth_token and oauth_token.strip():
+    if not anonymous and oauth_token and oauth_token.strip():
         # Use single argument with = to prevent Streamlink from
         # parsing it as multiple args
         # CORRECT:   --twitch-api-header=Authorization=OAuth token
@@ -299,10 +293,10 @@ def get_streamlink_command(
         cmd.append(f"--twitch-api-header={token_header}")
         logger.debug("🔑 Using auto-refreshed OAuth token")
         logger.debug("   Enables: H.265/AV1, 1440p, ad-free (Turbo)")
-    else:
+    elif not anonymous:
         logger.warning("⚠️ No OAuth token - limited to 1080p H.264, ads may appear")
 
-    # Add proxy settings if provided (overrides config.twitch)
+    # Add process-specific proxy settings if provided.
     if proxy_settings:
         cmd = _add_proxy_settings(cmd, proxy_settings, force_mode)
 
@@ -323,6 +317,20 @@ def _add_proxy_settings(
     Returns:
         Updated command list with proxy settings
     """
+    filtered_cmd = []
+    skip_value = False
+    for arg in cmd:
+        if skip_value:
+            skip_value = False
+            continue
+        if arg in ("--http-proxy", "--https-proxy"):
+            skip_value = True
+            continue
+        if arg.startswith(("--http-proxy=", "--https-proxy=")):
+            continue
+        filtered_cmd.append(arg)
+    cmd = filtered_cmd
+
     http_proxy = proxy_settings.get("http", "").strip()
     proxy_url = _select_proxy_url(proxy_settings)
     if not proxy_url:
@@ -346,23 +354,21 @@ def _add_proxy_settings(
 
     seg_timeout = "60" if not force_mode else "90"
     stream_timeout = "300" if not force_mode else "360"
-    cmd.extend(
-        [
-            "--stream-segment-timeout",
-            seg_timeout,
-            "--stream-timeout",
-            stream_timeout,
-            "--stream-segmented-queue-deadline",
-            "8",
-            "--stream-segment-attempts",
-            "5",
-            "--ringbuffer-size",
-            "512M",
-            "--hls-segment-stream-data",
-            "--hls-playlist-reload-time",
-            "segment",
-        ]
+    helper_options = (
+        ("--stream-segment-timeout", seg_timeout),
+        ("--stream-timeout", stream_timeout),
+        ("--stream-segmented-queue-deadline", "8"),
+        ("--stream-segment-attempts", "5"),
+        ("--ringbuffer-size", "512M"),
+        ("--hls-segment-stream-data", None),
+        ("--hls-playlist-reload-time", "segment"),
     )
+    for option, value in helper_options:
+        if any(arg == option or arg.startswith(f"{option}=") for arg in cmd):
+            continue
+        cmd.append(option)
+        if value is not None:
+            cmd.append(value)
 
     return cmd
 
@@ -451,10 +457,7 @@ def get_streamlink_vod_command(
         quality,
     ]
 
-    # Add logging level
-    log_dir = Path(output_path).parent
-    log_file = os.path.join(log_dir, f"streamlink_vod_{normalized_video_id}.log")
-    cmd.extend(["--loglevel", "debug", "--logfile", log_file])
+    cmd.extend(["--loglevel", get_streamlink_log_level()])
 
     # Add proxy settings if provided
     if proxy_settings:
@@ -500,18 +503,7 @@ def get_streamlink_clip_command(
         quality,
     ]
 
-    # Add logging level
-    cmd.extend(
-        [
-            "--loglevel",
-            "debug",
-            "--logfile",
-            os.path.join(
-                Path(output_path).parent,
-                f"streamlink_clip_{Path(output_path).stem}.log",
-            ),
-        ]
-    )
+    cmd.extend(["--loglevel", get_streamlink_log_level()])
 
     # Add proxy settings if provided
     if proxy_settings:
