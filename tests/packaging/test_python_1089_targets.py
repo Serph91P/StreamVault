@@ -1,4 +1,4 @@
-"""Exact new dependency targets from #1079–#1087; build tools are not runtime deps."""
+"""Tracked dependency targets from #1089, including later approved updates."""
 
 from importlib.metadata import version
 from pathlib import Path
@@ -10,19 +10,19 @@ import pytest
 ROOT = Path(__file__).resolve().parents[2]
 RUNTIME_AND_TOOL_TARGETS = {
     "pytest-cov": "7.1.0",
-    "fastapi": "0.163.1",
-    "psycopg": "3.3.9",
-    "psycopg-binary": "3.3.9",
-    "pydantic-settings": "2.16.3",
-    "ruff": "0.17.5",
+    "fastapi": "0.167.0",
+    "psycopg": "3.3.10",
+    "psycopg-binary": "3.3.10",
+    "pydantic-settings": "2.16.4",
+    "ruff": "0.17.7",
     "pytest-asyncio": "1.5.0",
-    "annotated-doc": "0.0.6",
+    "annotated-doc": "0.0.7",
     "argon2-cffi-bindings": "26.2.0",
-    "apprise": "2.2.0",
-    "cachetools": "8.0.0",
+    "apprise": "2.4.0",
+    "cachetools": "8.0.5",
     "mypy": "2.4.1",
     "multidict": "7.2.1",
-    "pycryptodome": "4.5.0",
+    "pycryptodome": "4.7.0",
 }
 BUILD_TARGETS = {"setuptools": "84.2.1", "setuptools-scm": "10.3.4"}
 
