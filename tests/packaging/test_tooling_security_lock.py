@@ -39,3 +39,8 @@ def test_security_workflow_audits_locked_tooling_without_waivers():
     assert "uv run --locked --group security pip-audit" in workflow
     assert "-r all-group-requirements.txt" in workflow
     assert "pip-audit-all-groups-results.json" in workflow
+
+
+def test_pillow_is_absent_from_all_locked_dependency_groups():
+    packages = tomllib.loads((ROOT / "uv.lock").read_text())["package"]
+    assert "pillow" not in {package["name"] for package in packages}

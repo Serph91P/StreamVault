@@ -13,9 +13,8 @@ from app.services.images.image_download_service import ImageDownloadService
 
 @pytest.fixture
 async def image_origin():
-    import io
     import random
-    from PIL import Image
+    from tests.image_fixtures import rgb_png
 
     randomizer = random.Random(842)
     pixels = bytes(
@@ -27,9 +26,7 @@ async def image_origin():
             randomizer.randrange(190),
         )
     )
-    buffer = io.BytesIO()
-    Image.frombytes("RGB", (128, 128), pixels).save(buffer, "PNG")
-    thumbnail_bytes = buffer.getvalue()
+    thumbnail_bytes = rgb_png(128, 128, pixels)
     seen = []
 
     async def serve(request):
@@ -192,7 +189,7 @@ async def test_existing_image_http_callers_use_the_managed_transport(
 async def test_twitch_thumbnail_caller_consumes_real_image_and_persists_path(
     tmp_path, image_origin, monkeypatch
 ):
-    from PIL import Image
+    from tests.image_fixtures import inspect_image
     from app.database import Base, DatabaseLifecycle
     from app.models import Stream, Streamer, StreamMetadata
 
@@ -226,8 +223,7 @@ async def test_twitch_thumbnail_caller_consumes_real_image_and_persists_path(
     try:
         target = tmp_path / "capture-thumb.jpg"
         assert await caller.download_thumbnail(1, str(tmp_path)) == target
-        with Image.open(target) as image:
-            assert image.size == (128, 128)
+        assert inspect_image(target) == ("PNG", (128, 128))
         with database.sync_session_factory() as session:
             metadata = session.query(StreamMetadata).filter_by(stream_id=1).one()
             assert metadata.thumbnail_path == str(target)

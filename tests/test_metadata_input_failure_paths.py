@@ -3,7 +3,7 @@
 import subprocess
 
 import pytest
-from PIL import Image
+from tests.image_fixtures import solid_jpeg
 
 from app.models import Stream, StreamMetadata
 from app.utils.async_db_utils import run_in_thread_pool
@@ -59,7 +59,7 @@ async def test_metadata_missing_catalogue_inputs_publish_nothing(
 async def test_native_cached_thumbnail_is_reused_and_remembered(metadata_catalog):
     service, database, directory, video, _ = metadata_catalog
     thumbnail = directory / "original_thumbnail.jpg"
-    Image.new("RGB", (512, 512), "blue").save(thumbnail, "JPEG")
+    thumbnail.write_bytes(solid_jpeg(512, 512, "blue"))
     assert thumbnail.stat().st_size > 1000
     original = thumbnail.read_bytes()
     with database.sync_session_factory() as db:
