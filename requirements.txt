@@ -60,7 +60,7 @@ cryptography==51.0.1
     #   http-ece
     #   py-vapid
     #   streamvault
-fastapi==0.167.0
+fastapi==0.168.4
     # via streamvault
 frozenlist==1.8.0
     # via
@@ -73,7 +73,7 @@ h11==0.16.0
     #   httpcore
     #   uvicorn
     #   wsproto
-http-ece==1.2.2
+http-ece==1.2.3
     # via streamvault
 httpcore==1.0.9
     # via httpx
@@ -98,7 +98,7 @@ markdown==3.11.4
     # via apprise
 markupsafe==3.0.4
     # via mako
-multidict==7.2.1
+multidict==7.3.0
     # via
     #   aiohttp
     #   yarl
@@ -106,7 +106,7 @@ oauthlib==4.0.1
     # via
     #   requests-oauthlib
     #   streamvault
-opentelemetry-api==1.46.1
+opentelemetry-api==1.46.2
     # via fastapi
 outcome==1.3.0.post0
     # via
@@ -134,7 +134,7 @@ pycountry==26.2.16
     # via streamlink
 pycparser==3.12 ; implementation_name != 'PyPy'
     # via cffi
-pycryptodome==4.7.0
+pycryptodome==4.8.0
     # via streamlink
 pydantic==2.14.4
     # via
@@ -153,9 +153,9 @@ python-dotenv==1.2.4
     #   pydantic-settings
     #   streamvault
     #   uvicorn
-python-multipart==0.0.34
+python-multipart==0.0.37
     # via streamvault
-pyyaml==6.0.4
+pyyaml==6.0.5
     # via
     #   apprise
     #   uvicorn
@@ -174,7 +174,7 @@ sqlalchemy==2.1.10
     # via
     #   alembic
     #   streamvault
-starlette==1.10.0
+starlette==1.11.2
     # via fastapi
 streamlink==8.6.3
     # via streamvault
@@ -205,12 +205,12 @@ tzdata==2026.6 ; sys_platform == 'win32'
     # via
     #   apprise
     #   psycopg
-urllib3==2.8.0
+urllib3==2.8.1
     # via
     #   apprise
     #   requests
     #   streamlink
-uvicorn==0.56.0
+uvicorn==0.58.0
     # via streamvault
 uvloop==0.24.0 ; platform_python_implementation != 'PyPy' and sys_platform != 'cygwin' and sys_platform != 'win32'
     # via uvicorn

@@ -92,6 +92,16 @@ jobs:
             --format json \
             --output pip-audit-results.json
 
+      - name: Audit all locked Python dependency groups
+        if: always()
+        run: |
+          uv export --locked --all-groups --no-emit-project --no-hashes \
+            --output-file all-group-requirements.txt
+          uv run --locked --group security pip-audit \
+            --disable-pip --no-deps \
+            -r all-group-requirements.txt \
+            --format json --output pip-audit-all-groups-results.json
+
       - name: Display results
         if: always()
         run: |
@@ -105,6 +115,14 @@ jobs:
         with:
           name: pip-audit-results
           path: pip-audit-results.json
+          retention-days: 30
+
+      - name: Upload all-group audit results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: pip-audit-all-groups-results
+          path: pip-audit-all-groups-results.json
           retention-days: 30
 
   # ──────────────────────────────────────────────
@@ -203,7 +221,7 @@ jobs:
 
       - name: Upload Trivy SARIF to GitHub Security
         if: always() && steps.docker-build.outcome == 'success'
-        uses: github/codeql-action/upload-sarif@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
+        uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
         with:
           sarif_file: 'trivy-results.sarif'
           category: 'trivy-container'
@@ -245,7 +263,7 @@ jobs:
 
       - name: Upload Hadolint SARIF
         if: always()
-        uses: github/codeql-action/upload-sarif@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
+        uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
         with:
           sarif_file: hadolint-results.sarif
           category: 'hadolint'
