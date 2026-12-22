@@ -165,7 +165,6 @@ jobs:
           load: true
           tags: streamvault:test
           cache-from: type=gha
-          cache-to: type=gha,mode=max
 
       - name: Run integration tests
         run: |
