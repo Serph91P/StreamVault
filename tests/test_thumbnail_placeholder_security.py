@@ -1,6 +1,7 @@
 """Placeholder classification should not require the vulnerable Pillow runtime."""
 
 import random
+from unittest.mock import Mock
 
 import pytest
 from tests.image_fixtures import encode_jpeg, rgb_png
@@ -57,3 +58,37 @@ def test_rgb_statistics_count_all_pixels_and_channels():
     )
     assert average == (30, 40, 80)
     assert ratio == pytest.approx(4 / 6)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("size", [0, ThumbnailService._MAX_THUMBNAIL_BYTES + 1])
+async def test_empty_or_oversized_input_never_starts_decoder(monkeypatch, size):
+    decoder = Mock(side_effect=AssertionError("decoder must not start"))
+    monkeypatch.setattr("app.services.media.thumbnail_service.media_process", decoder)
+    assert await ThumbnailService()._is_placeholder_image(b"x" * size) is False
+    decoder.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_missing_plex_source_does_not_create_thumbnails(tmp_path):
+    await ThumbnailService()._create_plex_compatible_thumbnails(
+        str(tmp_path / "capture.mp4"), tmp_path / "missing.jpg"
+    )
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.asyncio
+async def test_plex_copy_preserves_existing_valid_artwork(tmp_path):
+    existing = tmp_path / "poster.jpg"
+    source = tmp_path / "source.jpg"
+    pixels = random.Random(123).randbytes(128 * 128 * 3)
+    existing.write_bytes(encode_jpeg(128, 128, pixels))
+    original = existing.read_bytes()
+    source.write_bytes(
+        encode_jpeg(128, 128, random.Random(124).randbytes(128 * 128 * 3))
+    )
+    await ThumbnailService()._create_plex_compatible_thumbnails(
+        str(tmp_path / "capture.mp4"), source
+    )
+    assert existing.read_bytes() == original
+    assert (tmp_path / "capture-thumb.jpg").read_bytes() == source.read_bytes()

@@ -186,8 +186,14 @@ async def test_legacy_http_download_writes_actual_image_and_persists_source(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("endpoint", ["/denied", "/placeholder"])
 async def test_legacy_http_rejection_preserves_catalogue_and_output(
-    legacy_thumbnail_catalogue, image_applications, image_origin, monkeypatch
+    legacy_thumbnail_catalogue,
+    image_applications,
+    image_origin,
+    monkeypatch,
+    endpoint,
+    caplog,
 ):
     service, database, root, _ = legacy_thumbnail_catalogue
     apps, _, _, _ = image_applications
@@ -200,18 +206,20 @@ async def test_legacy_http_rejection_preserves_catalogue_and_output(
     )
 
     async def source(*_args):
-        return base + "/denied"
+        return base + endpoint
 
     monkeypatch.setattr(service, "get_stream_thumbnail", source)
     (root / "fixture-thumb.jpg").unlink()
     assert await service.download_thumbnail(70, str(root)) is None
     assert not (root / "fixture-thumb.jpg").exists()
+    if endpoint == "/placeholder":
+        assert "is a placeholder image, skipping" in caplog.text
     with database.sync_session_factory() as session:
         assert (
             session.query(StreamMetadata).filter_by(stream_id=70).one().thumbnail_path
             is None
         )
-    assert [path for path, *_ in seen] == ["/denied"]
+    assert [path for path, *_ in seen] == [endpoint]
     assert database.sync_engine.pool.checkedout() == 0
 
 

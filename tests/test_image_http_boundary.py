@@ -42,6 +42,11 @@ async def image_origin():
             raise web.HTTPFound("/image")
         if request.path == "/thumbnail":
             return web.Response(body=thumbnail_bytes, content_type="image/png")
+        if request.path == "/placeholder":
+            return web.Response(
+                body=rgb_png(128, 128, bytes([100, 100, 100]) * (128 * 128)),
+                content_type="image/png",
+            )
         if request.path == "/denied":
             return web.Response(status=503)
         response = web.Response(body=b"fixture-image-bytes", content_type="image/jpeg")
