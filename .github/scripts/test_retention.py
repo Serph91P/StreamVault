@@ -66,6 +66,26 @@ class Policy(unittest.TestCase):
                 with self.assertRaises(RuntimeError):
                     r.pages(lambda path: next(pages), "runs", "workflow_runs")
 
+    def test_short_artifact_page_stops_before_history_or_deletes(self):
+        paths = []
+
+        def request(path, method="GET"):
+            self.assertEqual(method, "GET")
+            paths.append(path)
+            if not path.startswith("actions/artifacts?"):
+                self.fail("unexpected lookup before artifact inventory: " + path)
+            start = (len(paths) - 1) * 100
+            return dict(
+                total_count=770,
+                artifacts=[artifact(i) for i in range(start, min(start + 100, 765))],
+            )
+
+        with self.assertRaisesRegex(
+            RuntimeError, "artifacts page 8: expected 70, got 65"
+        ):
+            r.clean(request, True)
+        self.assertEqual(len(paths), 8)
+
     def test_retry_get_only(self):
         from subprocess import CompletedProcess
 

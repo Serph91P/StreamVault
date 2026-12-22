@@ -111,8 +111,14 @@ def pages(get, resource, field):
         if total is None:
             total = page["total_count"]
         batch = page[field]
-        if page["total_count"] != total or len(batch) != min(100, total - len(rows)):
-            raise RuntimeError("Incomplete or moving inventory")
+        label = f"{resource} page {len(rows) // 100 + 1}"
+        if page["total_count"] != total:
+            raise RuntimeError(f"Moving inventory: {label} total changed")
+        expected = min(100, total - len(rows))
+        if len(batch) != expected:
+            raise RuntimeError(
+                f"Incomplete inventory: {label}: expected {expected}, got {len(batch)}"
+            )
         for item in batch:
             if not positive(item["id"]) or item["id"] in seen:
                 raise RuntimeError("Invalid or duplicate ID")
@@ -139,8 +145,9 @@ def unchanged(get, run):
 
 
 def clean(request, apply=False):
-    runs = pages(request, "runs", "workflow_runs")
+    # Reject short artifact inventories before reading the entire run history.
     artifacts = pages(request, "artifacts", "artifacts")
+    runs = pages(request, "runs", "workflow_runs")
     caches = pages(request, "caches", "actions_caches")
     old = list(candidates(runs, artifacts))
     states = {}
