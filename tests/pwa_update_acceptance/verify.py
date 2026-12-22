@@ -13,6 +13,7 @@ import shutil
 import subprocess
 import sys
 import tarfile
+import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
 LEGACY = "fa7b19fd089ad51ff27d17243a69fda5b248efee"
@@ -91,7 +92,40 @@ def main():
     )
     candidate = export(head, "candidate-source")
     fixed_dist = build(candidate, "fixed")
-    journey(legacy_dist, fixed_dist, "legacy-fixed", "--legacy-source", str(legacy))
+    # The archived factory must use its own historical lock. In this disposable
+    # environment only, legacy dependencies such as Pillow may still be needed.
+    # Never install them into the candidate .venv or include them in its audits.
+    with tempfile.TemporaryDirectory(prefix="streamvault-legacy-pwa-") as temp:
+        legacy_venv = Path(temp) / "venv"
+        legacy_env = os.environ.copy()
+        legacy_env.pop("VIRTUAL_ENV", None)
+        legacy_env["UV_PROJECT_ENVIRONMENT"] = str(legacy_venv)
+        with (output / "legacy-python.log").open("w") as log:
+            subprocess.run(
+                [
+                    "uv",
+                    "sync",
+                    "--locked",
+                    "--no-dev",
+                    "--no-install-project",
+                    "--python",
+                    sys.executable,
+                ],
+                cwd=legacy,
+                env=legacy_env,
+                stdout=log,
+                stderr=log,
+                check=True,
+            )
+        journey(
+            legacy_dist,
+            fixed_dist,
+            "legacy-fixed",
+            "--legacy-source",
+            str(legacy),
+            "--legacy-python",
+            str(legacy_venv / "bin/python"),
+        )
 
     # Supplemental native-401 probe: expose the ORIGINAL ApiClient only in this
     # disposable source export. No registration/auth/HTTP response is replaced.

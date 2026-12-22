@@ -13,6 +13,7 @@ from pathlib import Path
 import secrets
 import socket
 import subprocess
+import sys
 import tempfile
 import time
 
@@ -35,7 +36,21 @@ parser.add_argument(
     type=Path,
     help="Exact original source export for legacy HTTP-cache population",
 )
+parser.add_argument(
+    "--legacy-python",
+    type=Path,
+    help="Interpreter of the separately locked historical factory environment",
+)
 args = parser.parse_args()
+if bool(args.legacy_source) != bool(args.legacy_python):
+    parser.error("--legacy-source and --legacy-python must be supplied together")
+if args.legacy_python and not args.legacy_python.is_file():
+    parser.error("Historical interpreter does not exist")
+if (
+    args.legacy_python
+    and args.legacy_python.parent.resolve() == Path(sys.executable).parent.resolve()
+):
+    parser.error("Historical factory requires a separate Python environment")
 args.output.mkdir(parents=True, exist_ok=True)
 for dist in (args.old, args.new):
     assert (
@@ -86,7 +101,9 @@ with tempfile.TemporaryDirectory(
         PWA_EXPECT_CACHE_LOSS=str(int(args.expect_cache_loss)),
         PWA_NETWORK_CONTROL=str(work / "network-control"),
     )
+    backend_python = sys.executable
     if args.legacy_source:
+        backend_python = str(args.legacy_python.absolute())
         assert not args.full, "Legacy server switching is only for first migration"
         env["PWA_BACKEND_SWITCH"] = str(work / "backend-switch")
         env["PYTHONPATH"] = str(args.legacy_source.resolve()) + os.pathsep + str(HERE)
@@ -96,7 +113,7 @@ with tempfile.TemporaryDirectory(
         def start_backend():
             return subprocess.Popen(
                 [
-                    str(ROOT / ".venv/bin/python"),
+                    backend_python,
                     "-m",
                     "uvicorn",
                     "backend:app",
@@ -167,10 +184,14 @@ with tempfile.TemporaryDirectory(
                             process.terminate()
                             process.wait(timeout=15)
                             generation += 1
+                            use_legacy = requested.endswith("old")
                             source = (
-                                args.legacy_source.resolve()
-                                if requested.endswith("old")
-                                else ROOT
+                                args.legacy_source.resolve() if use_legacy else ROOT
+                            )
+                            backend_python = (
+                                str(args.legacy_python.absolute())
+                                if use_legacy
+                                else sys.executable
                             )
                             env["PYTHONPATH"] = str(source) + os.pathsep + str(HERE)
                             env["DATABASE_URL"] = (
