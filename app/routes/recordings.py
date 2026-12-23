@@ -9,28 +9,24 @@ from sqlalchemy.orm import Session, joinedload
 from sqlalchemy import desc
 import logging
 
-from app.database import get_db, SessionLocal
+from app.database import SessionLocal
+from app.dependencies import get_db, require_scopes
 from app.models import Recording, Streamer, Stream
-from app.services.recording.recording_service import RecordingService
+from app.dependencies import get_recording_manager
 from app.services.system.logging_service import logging_service
 from app.services.communication.websocket_manager import websocket_manager
 
 router = APIRouter(prefix="/recordings", tags=["recordings"])
 logger = logging.getLogger("streamvault")
 
-recording_service = None
-
 
 def get_recording_service():
-    """Lazy initialization of recording service"""
-    global recording_service
-    if recording_service is None:
-        recording_service = RecordingService()
-    return recording_service
+    """Compatibility alias for the process-scoped recording manager."""
+    return get_recording_manager()
 
 
 @router.get("/latest")
-async def get_latest_recording(db: Session = Depends(get_db)):
+def get_latest_recording(db: Session = Depends(get_db)):
     """Get the most recent completed recording for performance optimization"""
     try:
         latest_recording = (
@@ -74,7 +70,7 @@ async def get_latest_recording(db: Session = Depends(get_db)):
 
 
 @router.get("/recent")
-async def get_recent_recordings(
+def get_recent_recordings(
     limit: int = Query(default=10, ge=1, le=50), db: Session = Depends(get_db)
 ):
     """Get recent recordings for performance optimization"""
@@ -118,7 +114,7 @@ async def get_recent_recordings(
         raise HTTPException(status_code=500, detail="Failed to get recent recordings")
 
 
-@router.post("/force-stop")
+@router.post("/force-stop", dependencies=[Depends(require_scopes("recording:write"))])
 async def force_stop_recording(request_data: dict):
     """Force stop a recording for a specific streamer"""
     try:

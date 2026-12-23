@@ -6,7 +6,7 @@
 
 StreamVault records Twitch streams automatically, keeps the recordings organized with metadata and artwork, and provides a modern web app for watching, managing, and sharing your archive.
 
-[![Python](https://img.shields.io/badge/Python-3.12+-3776ab?style=flat-square&logo=python&logoColor=white)](https://python.org)
+[![Python](https://img.shields.io/badge/Python-3.14+-3776ab?style=flat-square&logo=python&logoColor=white)](https://python.org)
 [![FastAPI](https://img.shields.io/badge/FastAPI-FastAPI-009688?style=flat-square&logo=fastapi&logoColor=white)](https://fastapi.tiangolo.com)
 [![Vue](https://img.shields.io/badge/Vue-3.5-4FC08D?style=flat-square&logo=vue.js&logoColor=white)](https://vuejs.org)
 [![Docker](https://img.shields.io/badge/Docker-ready-2496ED?style=flat-square&logo=docker&logoColor=white)](https://docker.com)
@@ -46,7 +46,8 @@ StreamVault records Twitch streams automatically, keeps the recordings organized
 ### Operations
 
 - Docker Compose deployment with PostgreSQL and persistent volumes.
-- Session based authentication and API key support for automation.
+- HttpOnly JWT cookie authentication, legacy-session migration support, and API
+  key support for automation.
 - Notifications through Apprise plus web push notifications.
 - Cleanup policies by age, size, count, and per streamer overrides.
 - GitHub Actions for tests, security scanning, and Docker image builds.
@@ -82,11 +83,25 @@ POSTGRES_DB=streamvault
 TZ=Europe/Berlin
 ```
 
-Generate a webhook secret with:
+Generate the EventSub secret with a random value:
 
 ```bash
 openssl rand -hex 32
 ```
+
+When `AUTH_JWT_SECRET` is omitted, StreamVault automatically generates a unique,
+cryptographically random JWT signing identity after database migrations and
+persists it in `SystemConfig`. Restarts and concurrent instances reuse that same
+identity. A valid explicit `AUTH_JWT_SECRET` of at least 32 characters takes
+precedence when an operator deliberately supplies one; an explicitly empty or
+shorter value is invalid and startup fails closed rather than falling back.
+
+Database unavailability, corrupt persisted material, or evidenced loss of an
+established signing identity also fails closed; StreamVault never silently
+rotates it. Treat the persisted JWT rows and every database backup as credential
+material: restrict database and backup access, preserve them during restores,
+and never export or log the signing value. Never put generated or explicit
+secrets in Git, screenshots, shared shell history, or support logs.
 
 ### 3. Start StreamVault
 
@@ -102,7 +117,7 @@ Open your `BASE_URL` in the browser. The container exposes port `7000` internall
 
 Create an application in the [Twitch developer console](https://dev.twitch.tv/console/apps):
 
-- OAuth redirect URL: `https://your-domain.example/auth/callback`
+- OAuth redirect URL: `https://your-domain.example/api/twitch/callback`
 - Category: Application Integration
 
 ### Browser token for higher quality recordings
@@ -137,6 +152,7 @@ Repository docs:
 - [User guide](docs/USER_GUIDE.md)
 - [Browser token setup](docs/BROWSER_TOKEN_SETUP.md)
 - [Development guide](docs/DEVELOPMENT.md)
+- [Backend modernization operations guide](docs/BACKEND_MODERNIZATION.md)
 - [Wiki source](docs/wiki/Home.md)
 
 Wiki pages prepared in this repository:
@@ -153,8 +169,8 @@ Wiki pages prepared in this repository:
 
 Interactive API documentation is available from a running instance:
 
-- Swagger UI: `/docs`
-- OpenAPI schema: `/openapi.json`
+- Swagger UI: `/api/docs`
+- OpenAPI schema: `/api/openapi.json`
 
 Common API groups include:
 
@@ -166,7 +182,7 @@ Common API groups include:
 | Live playback | `/api/live/start/{streamer}`, `/api/live/{session_id}/playlist.m3u8` |
 | Settings | `/api/settings` |
 | Twitch auth | `/api/twitch-auth` |
-| Admin and health | `/health`, `/api/admin/test/health` |
+| Admin and health | `/api/health`, `/api/health/live`, `/api/health/ready` |
 
 ## Development
 
@@ -176,7 +192,7 @@ Backend:
 python -m venv venv
 source venv/bin/activate
 pip install -r requirements.txt
-uvicorn app.main:app --reload --host 0.0.0.0 --port 8000
+uvicorn app.main:app --reload --host 0.0.0.0 --port 7000
 ```
 
 Frontend:

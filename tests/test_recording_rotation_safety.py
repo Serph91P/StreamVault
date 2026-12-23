@@ -30,6 +30,8 @@ class FakeProcess:
         terminate_error: BaseException | None = None,
         release_on_terminate: bool = True,
         release_on_kill: bool = True,
+        stdout: bytes = b"",
+        stderr: bytes = b"harmless local failure",
     ) -> None:
         self.returncode = returncode
         self.terminate_error = terminate_error
@@ -41,6 +43,8 @@ class FakeProcess:
         self.communicate_calls = 0
         self.wait_started = asyncio.Event()
         self.release = asyncio.Event()
+        self.stdout = stdout
+        self.stderr = stderr
         if returncode is not None:
             self.release.set()
 
@@ -67,7 +71,7 @@ class FakeProcess:
 
     async def communicate(self) -> tuple[bytes, bytes]:
         self.communicate_calls += 1
-        return b"", b"harmless local failure"
+        return self.stdout, self.stderr
 
 
 def make_manager(process: FakeProcess, stream_id: int = 7) -> ProcessManager:
@@ -141,21 +145,22 @@ def install_immediate_exit_start(
         def __init__(self, db):
             pass
 
-        async def get_valid_access_token(self):
-            return None
+        async def resolve_recording_token(self):
+            return SimpleNamespace(token=None, source=None, stored_version=None)
 
     async def create_subprocess(*args, **kwargs):
         return failed_process
 
     original_create_task = asyncio.create_task
 
-    def create_task(coroutine):
+    def create_task(coroutine, **kwargs):
         if coroutine.cr_code.co_name == "_monitor_long_stream":
             monitor_coroutines.append(coroutine)
             coroutine.close()
             return SimpleNamespace()
-        return original_create_task(coroutine)
+        return original_create_task(coroutine, **kwargs)
 
+    manager.config_manager = SimpleNamespace(_session_factory=FakeSession)
     monkeypatch.setattr("app.database.SessionLocal", FakeSession)
     monkeypatch.setattr(
         "app.services.system.twitch_token_service.TwitchTokenService",
@@ -215,6 +220,125 @@ async def test_rotation_terminates_and_waits_before_starting_replacement() -> No
     assert old_process.wait_calls == 1
     assert old_process.kill_calls == 0
     assert len(started) == 1
+
+
+@pytest.mark.asyncio
+async def test_auth_demotion_is_fenced_reaped_then_started_anonymously() -> None:
+    old_process = FakeProcess()
+    old_process.pid = 501
+    replacement = FakeProcess()
+    replacement.pid = 502
+    manager = make_manager(old_process)
+    segment_info = make_segment_info()
+    segment_info.update(
+        upstream_channel_key="owner-channel",
+        upstream_generation=1,
+        upstream_process_group_id=501,
+        upstream_process_start_fingerprint="birth-501",
+        auth_fallback_to_anonymous=False,
+    )
+    manager.long_stream_processes["stream_7"] = segment_info
+    events = []
+
+    class Coordinator:
+        async def assert_stop_authorized(self, **values):
+            events.append(("fenced", values["generation"]))
+
+        async def handoff_rotation(self, **values):
+            events.append(("handoff", values["auth_key"]))
+            return SimpleNamespace(
+                generation=values["generation"],
+                process_group_id=values["process_group_id"],
+                process_start_fingerprint="birth-502",
+            )
+
+    async def terminate(*_args, **_kwargs):
+        events.append(("reaped", old_process.pid))
+        old_process.returncode = -15
+        return True
+
+    async def start(_stream, _path, _quality, info):
+        events.append(("started", info["auth_fallback_to_anonymous"]))
+        manager.active_processes["stream_7"] = replacement
+        return replacement
+
+    manager.upstream_coordinator = Coordinator()
+    manager._terminate_process_group = terminate
+    manager._start_segment = start
+    transition = SimpleNamespace(
+        action="demote",
+        reservation=SimpleNamespace(generation=2),
+    )
+
+    assert await manager._rotate_segment(
+        SimpleNamespace(id=7),
+        segment_info,
+        "best",
+        auth_transition=transition,
+    )
+    assert events == [
+        ("fenced", 2),
+        ("reaped", 501),
+        ("started", True),
+        ("handoff", None),
+    ]
+    assert manager.active_processes["stream_7"] is replacement
+    assert segment_info["upstream_generation"] == 2
+
+
+@pytest.mark.asyncio
+async def test_auth_transition_rollback_records_bounded_failure_reason() -> None:
+    previous = FakeProcess(returncode=0)
+    previous.pid = 510
+    rollback = FakeProcess()
+    rollback.pid = 511
+    manager = make_manager(previous)
+    segment_info = make_segment_info()
+    segment_info.update(
+        upstream_channel_key="owner-channel",
+        upstream_generation=2,
+        upstream_process_group_id=510,
+        upstream_process_start_fingerprint="birth-510",
+        auth_fallback_to_anonymous=False,
+    )
+    calls = []
+
+    class Coordinator:
+        async def inspect_process_identity(self, process_pid):
+            return ProcessIdentity(
+                process_pid,
+                process_pid,
+                datetime.now(timezone.utc),
+                f"birth-{process_pid}",
+            )
+
+        async def handoff_rotation(self, **values):
+            calls.append(values)
+            return SimpleNamespace(
+                generation=values["generation"],
+                process_group_id=values["process_group_id"],
+                process_start_fingerprint=f"birth-{values['process_pid']}",
+                handoff_reason=values["transition_failure_reason"],
+            )
+
+    async def start(_stream, _path, _quality, _info):
+        manager.active_processes["stream_7"] = rollback
+        return rollback
+
+    manager.upstream_coordinator = Coordinator()
+    manager._start_segment = start
+
+    assert await manager._rollback_failed_auth_transition(
+        SimpleNamespace(id=7),
+        "best",
+        "stream_7",
+        previous,
+        segment_info,
+        False,
+    )
+    assert calls[0]["transition_failure_reason"] == "auth_handoff_failed"
+    assert segment_info["auth_handoff_reason"] == "auth_handoff_failed"
+    assert manager.active_processes["stream_7"] is rollback
 
 
 @pytest.mark.asyncio
@@ -401,6 +525,97 @@ async def test_monitor_finalization_and_rotation_cannot_both_win() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("finalization_outcome", ["success", "error", "cancelled"])
+async def test_segmented_monitor_drains_logs_and_releases_exact_secret_context(
+    finalization_outcome: str,
+) -> None:
+    class PipeBoundProcess(FakeProcess):
+        async def wait(self) -> int:
+            raise AssertionError("wait() cannot drain full child pipes")
+
+    process = PipeBoundProcess(
+        returncode=0,
+        stdout=b"local stdout",
+        stderr=b"Authorization=OAuth fixture-auth-value-807",
+    )
+    process.pid = 401
+    replacement = FakeProcess()
+    manager = make_manager(process)
+    segment_info = make_segment_info()
+    replacement_segment_info = {"attempt": "replacement"}
+    manager.long_stream_processes["stream_7"] = segment_info
+    manager._streamlink_output_secrets = {
+        process: ("fixture-auth-value-807",),
+        replacement: ("replacement-secret",),
+    }
+    logged = []
+    releases = []
+
+    class LoggingService:
+        def log_streamlink_output(self, *args, **kwargs):
+            logged.append((args, kwargs))
+
+    class Coordinator:
+        async def release(self, **values):
+            releases.append(values)
+
+    async def finalize(info):
+        assert info is segment_info
+        manager.active_processes["stream_7"] = replacement
+        manager.long_stream_processes["stream_7"] = replacement_segment_info
+        if finalization_outcome == "error":
+            raise RuntimeError("injected finalization failure")
+        if finalization_outcome == "cancelled":
+            raise asyncio.CancelledError
+
+    segment_info.update(
+        {"upstream_channel_key": "stable-channel", "upstream_generation": 4}
+    )
+    manager.logging_service = LoggingService()
+    manager.upstream_coordinator = Coordinator()
+    manager._finalize_segmented_recording = finalize
+
+    if finalization_outcome == "cancelled":
+        with pytest.raises(asyncio.CancelledError):
+            await manager.monitor_process(process)
+        result = None
+    else:
+        result = await manager.monitor_process(process)
+
+    assert (
+        result == {"success": 0, "error": -1, "cancelled": None}[finalization_outcome]
+    )
+    assert process.wait_calls == 0
+    assert process.communicate_calls == 1
+    assert logged == [
+        (
+            (
+                "stream_7",
+                b"local stdout",
+                b"Authorization=OAuth fixture-auth-value-807",
+                0,
+            ),
+            {"known_secrets": ("fixture-auth-value-807",)},
+        )
+    ]
+    assert process not in manager._streamlink_output_secrets
+    assert manager._streamlink_output_secrets[replacement] == ("replacement-secret",)
+    assert manager.active_processes["stream_7"] is replacement
+    assert manager.long_stream_processes["stream_7"] is replacement_segment_info
+    assert releases == (
+        [
+            {
+                "channel_key": "stable-channel",
+                "generation": 4,
+                "reason": "recording_process_exited",
+            }
+        ]
+        if finalization_outcome == "success"
+        else []
+    )
+
+
+@pytest.mark.asyncio
 async def test_rotation_cancellation_tracks_or_reaps_created_replacement(
     monkeypatch,
 ) -> None:
@@ -466,8 +681,8 @@ async def test_rotation_cancellation_tracks_or_reaps_created_replacement(
         def __init__(self, db):
             pass
 
-        async def get_valid_access_token(self):
-            return None
+        async def resolve_recording_token(self):
+            return SimpleNamespace(token=None, source=None, stored_version=None)
 
     async def create_subprocess(*args, **kwargs):
         child_created.set()
@@ -669,6 +884,91 @@ async def test_rotation_failed_handoff_reaps_only_authorized_replacement() -> No
 
 
 @pytest.mark.asyncio
+async def test_failed_auth_rollback_reaps_the_rollback_child_before_release() -> None:
+    old_process = FakeProcess(returncode=0)
+    old_process.pid = 501
+    replacement = FakeProcess()
+    replacement.pid = 502
+    rollback = FakeProcess()
+    rollback.pid = 503
+    manager = make_manager(old_process)
+    segment_info = make_segment_info()
+    segment_info.update(
+        {
+            "upstream_channel_key": "auth-owner",
+            "upstream_generation": 1,
+            "upstream_process_group_id": 501,
+            "upstream_process_start_fingerprint": "birth-501",
+            "auth_fallback_to_anonymous": False,
+        }
+    )
+    calls = []
+    started = [replacement, rollback]
+
+    class Coordinator:
+        async def assert_stop_authorized(self, **values):
+            calls.append(("authorize", values["process_pid"]))
+            if values["process_pid"] == rollback.pid:
+                raise PermissionError("rollback is not the persisted owner yet")
+
+        async def handoff_rotation(self, **values):
+            calls.append(("handoff", values["process_pid"]))
+            raise RuntimeError("persisted handoff unavailable")
+
+        async def inspect_process_identity(self, process_pid):
+            return ProcessIdentity(
+                process_pid,
+                process_pid,
+                datetime.now(timezone.utc),
+                f"birth-{process_pid}",
+            )
+
+        async def assert_rotation_replacement_cleanup_authorized(self, **values):
+            calls.append(("cleanup-authorized", values["process_pid"]))
+
+        async def release(self, **values):
+            calls.append(("release", values["generation"]))
+            return True
+
+    async def start_segment(stream, segment_path, quality, info):
+        process = started.pop(0)
+        manager.active_processes[f"stream_{stream.id}"] = process
+        return process
+
+    terminated = []
+
+    async def terminate_process_group(
+        process, process_group_id, timeout, process_start_fingerprint=None
+    ):
+        terminated.append(process.pid)
+        process.returncode = -15
+        process.release.set()
+        await process.wait()
+        return True
+
+    manager.upstream_coordinator = Coordinator()
+    manager._start_segment = start_segment
+    manager._terminate_process_group = terminate_process_group
+    transition = SimpleNamespace(
+        action="demote",
+        reservation=SimpleNamespace(generation=2),
+    )
+
+    assert (
+        await manager._rotate_segment(
+            SimpleNamespace(id=7),
+            segment_info,
+            "best",
+            auth_transition=transition,
+        )
+        is False
+    )
+    assert terminated == [replacement.pid, rollback.pid]
+    assert manager.active_processes == {}
+    assert calls[-2:] == [("cleanup-authorized", rollback.pid), ("release", 2)]
+
+
+@pytest.mark.asyncio
 async def test_start_recording_cleans_up_immediately_exited_child(
     monkeypatch,
     tmp_path,
@@ -690,6 +990,136 @@ async def test_start_recording_cleans_up_immediately_exited_child(
     assert failed_process.communicate_calls == 1
     assert (manager.active_processes, manager.long_stream_processes) == ({}, {})
     assert monitor_coroutines == []
+
+
+@pytest.mark.asyncio
+async def test_segment_start_and_rotation_own_one_exact_completion_drain_task(
+    monkeypatch,
+    tmp_path,
+) -> None:
+    class PipeBoundProcess(FakeProcess):
+        def __init__(self, pid: int) -> None:
+            super().__init__()
+            self.pid = pid
+            self.drain_started = asyncio.Event()
+
+        async def communicate(self) -> tuple[bytes, bytes]:
+            self.communicate_calls += 1
+            self.drain_started.set()
+            await self.release.wait()
+            return self.stdout, self.stderr
+
+    process = PipeBoundProcess(1234)
+    manager, stream, monitor_coroutines = install_immediate_exit_start(
+        monkeypatch,
+        process,
+    )
+
+    async def finalize(_segment_info):
+        return None
+
+    manager._finalize_segmented_recording = finalize
+
+    started_process = await manager.start_recording_process(
+        stream,
+        str(tmp_path / "recording.ts"),
+        "best",
+    )
+    await asyncio.wait_for(process.drain_started.wait(), timeout=0.1)
+
+    completion_task = manager._segment_completion_tasks[process]
+    assert started_process is process
+    assert completion_task is manager._track_segment_completion(process)
+    assert len(manager._segment_completion_tasks) == 1
+    assert process.communicate_calls == 1
+    assert monitor_coroutines
+
+    replacement = PipeBoundProcess(1235)
+
+    async def create_replacement(*args, **kwargs):
+        return replacement
+
+    process_manager_module = importlib.import_module(
+        "app.services.recording.process_manager"
+    )
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", create_replacement)
+    monkeypatch.setattr(
+        process_manager_module,
+        "get_streamlink_command",
+        lambda **kwargs: [
+            "streamlink",
+            "--twitch-api-header=Authorization=OAuth replacement-secret-807",
+        ],
+    )
+
+    segment_info = manager.long_stream_processes["stream_7"]
+    assert await manager._rotate_segment(stream, segment_info, "best") is True
+    await asyncio.wait_for(replacement.drain_started.wait(), timeout=0.1)
+    assert await completion_task == -15
+    await asyncio.sleep(0)
+
+    assert process not in manager._segment_completion_tasks
+    assert process not in manager._streamlink_output_secrets
+    replacement_task = manager._segment_completion_tasks[replacement]
+    assert replacement_task is manager._track_segment_completion(replacement)
+    assert len(manager._segment_completion_tasks) == 1
+    assert replacement.communicate_calls == 1
+    assert manager._streamlink_output_secrets[replacement] == (
+        "replacement-secret-807",
+    )
+
+    replacement.returncode = 0
+    replacement.release.set()
+    assert await replacement_task == 0
+    await asyncio.sleep(0)
+
+    assert replacement not in manager._segment_completion_tasks
+    assert replacement not in manager._streamlink_output_secrets
+
+
+@pytest.mark.asyncio
+async def test_immediate_exit_uses_child_bound_sanitization_context(
+    monkeypatch, tmp_path, caplog
+) -> None:
+    failed_process = FakeProcess(
+        returncode=1,
+        stderr=b"Authorization=OAuth fixture-auth-value-807",
+    )
+    failed_process.pid = 1234
+    manager, stream, _monitor_coroutines = install_immediate_exit_start(
+        monkeypatch, failed_process
+    )
+    calls = []
+
+    class LoggingService:
+        def get_streamlink_log_path(self, streamer_name):
+            return str(tmp_path / "streamlink-child.log")
+
+        def log_streamlink_output(self, *args, **kwargs):
+            calls.append((args, kwargs))
+
+    manager.logging_service = LoggingService()
+    process_manager_module = importlib.import_module(
+        "app.services.recording.process_manager"
+    )
+    monkeypatch.setattr(
+        process_manager_module,
+        "get_streamlink_command",
+        lambda **kwargs: [
+            "streamlink",
+            "--twitch-api-header=Authorization=OAuth fixture-auth-value-807",
+        ],
+    )
+
+    with pytest.raises(ProcessError):
+        await manager.start_recording_process(
+            stream, str(tmp_path / "recording.ts"), "best"
+        )
+
+    assert calls
+    assert calls[0][1]["known_secrets"] == ("fixture-auth-value-807",)
+    assert "fixture-auth-value-807" not in caplog.text
+    assert failed_process not in manager._streamlink_output_secrets
 
 
 @pytest.mark.asyncio
@@ -885,8 +1315,8 @@ async def test_rotation_real_coordinator_hands_off_replacement(
         def __init__(self, db):
             pass
 
-        async def get_valid_access_token(self):
-            return None
+        async def resolve_recording_token(self):
+            return SimpleNamespace(token=None, source=None, stored_version=None)
 
     class FakeNotificationService:
         async def send_recording_notification(self, **kwargs):
@@ -998,9 +1428,10 @@ async def test_recording_immediate_exit_releases_reserved_generation(
             recording_id=12,
         )
 
-    assert [name for name, _values in calls] == ["reserve", "activate", "release"]
+    assert [name for name, _values in calls] == ["reserve", "release"]
     assert calls[0][1]["channel_key"] == "stable-recording-channel"
     assert calls[0][1]["recording_id"] == 12
+    assert calls[0][1]["auth_key"] is None
     assert manager.active_processes == {}
 
 
@@ -1078,8 +1509,8 @@ async def test_recording_activation_failure_reaps_exact_child_before_durable_rel
         def __init__(self, db):
             pass
 
-        async def get_valid_access_token(self):
-            return None
+        async def resolve_recording_token(self):
+            return SimpleNamespace(token=None, source=None, stored_version=None)
 
     async def create_subprocess(*args, **kwargs):
         return process
@@ -1099,6 +1530,7 @@ async def test_recording_activation_failure_reaps_exact_child_before_durable_rel
         return await original_release(**values)
 
     coordinator.release = release_after_reap
+    manager.config_manager = SimpleNamespace(_session_factory=FakeSession)
     monkeypatch.setattr("app.database.SessionLocal", FakeSession)
     monkeypatch.setattr(
         "app.services.system.twitch_token_service.TwitchTokenService",
@@ -1444,3 +1876,53 @@ async def test_recording_stop_revalidates_persisted_identity_before_sigkill(
     assert signaled == [(401, process_manager_module.signal.SIGTERM)]
     assert releases == []
     assert manager.active_processes["stream_7"] is process
+
+
+@pytest.mark.asyncio
+async def test_recording_stop_authorizes_unactivated_startup_child_locally() -> None:
+    process = FakeProcess()
+    process.pid = 701
+    manager = make_manager(process)
+    segment_info = make_segment_info()
+    segment_info.update(
+        {
+            "upstream_channel_key": "startup-channel",
+            "upstream_generation": 3,
+            "upstream_process_group_id": 701,
+            "upstream_process_start_fingerprint": "birth-701",
+            "upstream_activated": False,
+        }
+    )
+    manager.long_stream_processes["stream_7"] = segment_info
+    released = []
+
+    class Coordinator:
+        async def assert_stop_authorized(self, **_values):
+            raise AssertionError("unactivated reservation has no durable PID yet")
+
+        async def release(self, **values):
+            released.append(values)
+            return True
+
+    async def terminate_process_group(*_args, **_kwargs):
+        process.returncode = -15
+        process.release.set()
+        return True
+
+    async def finalize(_segment_info):
+        return None
+
+    manager.upstream_coordinator = Coordinator()
+    manager._terminate_process_group = terminate_process_group
+    manager._finalize_segmented_recording = finalize
+
+    assert await manager.terminate_process("stream_7") is True
+    assert manager.active_processes == {}
+    assert manager.long_stream_processes == {}
+    assert released == [
+        {
+            "channel_key": "startup-channel",
+            "generation": 3,
+            "reason": "recording_stopped",
+        }
+    ]

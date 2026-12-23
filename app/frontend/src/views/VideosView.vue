@@ -1,9 +1,8 @@
 <template>
   <div class="page-view videos-view">
     <PageHeader
-      title="Videos"
+      title="Aufzeichnungen"
       icon="video"
-      subtitle="Browse and manage all recorded streams"
     >
       <template #actions>
         <BaseButton
@@ -26,32 +25,6 @@
       </template>
     </PageHeader>
 
-    <!-- Library stats strip (the marketing copy that used to sit next to it
-         explained the page to itself; the numbers are the useful part) -->
-    <section v-if="!isLoading && !fetchError && videos.length > 0" class="videos-brief" aria-label="Video library summary">
-      <dl class="brief-stats">
-        <div class="brief-stat total">
-          <dt>Recordings</dt>
-          <dd>{{ videos.length }}</dd>
-        </div>
-        <div class="brief-stat">
-          <dt>Hours</dt>
-          <dd>{{ totalHoursDisplay || '0m' }}</dd>
-        </div>
-        <div class="brief-stat">
-          <dt>Size</dt>
-          <dd>{{ totalSizeDisplay || '0 B' }}</dd>
-        </div>
-        <div v-if="failedCount > 0" class="brief-stat failed">
-          <dt>Failed</dt>
-          <dd>{{ failedCount }}</dd>
-        </div>
-        <div v-if="processingCount > 0" class="brief-stat processing">
-          <dt>Processing</dt>
-          <dd>{{ processingCount }}</dd>
-        </div>
-      </dl>
-    </section>
 
     <!-- Search and Filters -->
     <div class="controls-bar">
@@ -65,50 +38,53 @@
           type="text"
           placeholder="Search videos by title or streamer..."
           class="search-input"
+          aria-label="Search videos"
         />
-        <button
+        <BaseIconButton
           v-if="searchQuery"
           @click="searchQuery = ''"
           class="clear-btn"
-          aria-label="Clear video search"
+          label="Clear video search"
           title="Clear video search"
         >
           <svg class="icon">
             <use href="#icon-x" />
           </svg>
-        </button>
+        </BaseIconButton>
       </div>
 
       <!-- View Toggle -->
       <div class="view-toggle">
-        <button
+        <BaseIconButton
           @click="viewMode = 'grid'"
           :class="{ active: viewMode === 'grid' }"
           class="toggle-btn"
-          aria-label="Show videos as grid"
+          label="Show videos as grid"
+          :aria-pressed="viewMode === 'grid'"
           title="Show videos as grid"
           v-ripple
         >
           <svg class="icon">
             <use href="#icon-grid" />
           </svg>
-        </button>
-        <button
+        </BaseIconButton>
+        <BaseIconButton
           @click="viewMode = 'list'"
           :class="{ active: viewMode === 'list' }"
           class="toggle-btn"
-          aria-label="Show videos as list"
+          label="Show videos as list"
+          :aria-pressed="viewMode === 'list'"
           title="Show videos as list"
           v-ripple
         >
           <svg class="icon">
             <use href="#icon-list" />
           </svg>
-        </button>
+        </BaseIconButton>
       </div>
 
       <!-- Filters Button -->
-      <button @click="showFilters = !showFilters" class="filters-btn" v-ripple>
+      <button @click="showFilters = !showFilters" class="filters-btn" :aria-expanded="showFilters" aria-controls="video-filters" v-ripple>
         <svg class="icon">
           <use href="#icon-filter" />
         </svg>
@@ -136,7 +112,7 @@
     <!-- Filter Panel (grid-rows collapse: animating max-height re-layouts
          every frame and stutters; 0fr->1fr interpolates smoothly) -->
     <div class="filter-collapse" :class="{ open: showFilters }" :inert="!showFilters">
-      <div class="filter-panel">
+      <div id="video-filters" class="filter-panel">
         <!-- Streamer Filter -->
         <div class="filter-group">
           <label class="filter-label">Streamer</label>
@@ -171,6 +147,22 @@
           </select>
         </div>
 
+        <div class="filter-group">
+          <label class="filter-label">Category</label>
+          <select v-model="filterCategory" class="filter-select" aria-label="Filter videos by category">
+            <option value="">All Categories</option>
+            <option v-for="category in summary.categories" :key="category" :value="category">{{ category }}</option>
+          </select>
+        </div>
+        <div class="filter-group">
+          <label class="filter-label">Recording status</label>
+          <select v-model="filterRecording" class="filter-select" aria-label="Filter videos by recording status">
+            <option value="">All Recordings</option>
+            <option value="true">Active</option>
+            <option value="false">Finished</option>
+          </select>
+        </div>
+
         <!-- Clear Filters -->
         <button @click="clearFilters" class="clear-filters-btn" v-ripple>
           <svg class="icon">
@@ -183,18 +175,36 @@
 
     <!-- Filter Chips -->
     <div v-if="!isLoading && !fetchError && activeFiltersCount > 0" class="filter-chips">
-      <span v-if="filterStreamer" class="chip" @click="filterStreamer = ''">
+      <button
+        v-if="filterStreamer"
+        type="button"
+        class="chip"
+        :aria-label="`Remove ${filterStreamer} filter`"
+        @click="filterStreamer = ''"
+      >
         {{ filterStreamer }}
         <svg class="icon"><use href="#icon-x" /></svg>
-      </span>
-      <span v-if="filterDate !== 'all'" class="chip" @click="filterDate = 'all'">
+      </button>
+      <button
+        v-if="filterDate !== 'all'"
+        type="button"
+        class="chip"
+        :aria-label="`Remove ${filterDateLabel} filter`"
+        @click="filterDate = 'all'"
+      >
         {{ filterDateLabel }}
         <svg class="icon"><use href="#icon-x" /></svg>
-      </span>
-      <span v-if="filterDuration" class="chip" @click="filterDuration = ''">
+      </button>
+      <button
+        v-if="filterDuration"
+        type="button"
+        class="chip"
+        :aria-label="`Remove ${durationLabel} filter`"
+        @click="filterDuration = ''"
+      >
         {{ durationLabel }}
         <svg class="icon"><use href="#icon-x" /></svg>
-      </span>
+      </button>
     </div>
 
     <!-- Results Count + Summary -->
@@ -202,8 +212,8 @@
       <span>
         Showing {{ filteredAndSortedVideos.length }}
         {{ filteredAndSortedVideos.length === 1 ? 'video' : 'videos' }}
-        <template v-if="videos.length > 0 && filteredAndSortedVideos.length < videos.length">
-          of {{ videos.length }}
+        <template v-if="total > 0 && filteredAndSortedVideos.length < total">
+          of {{ total }}
         </template>
         <template v-if="hasActiveSearchOrFilters">
           <template v-if="searchQuery"> matching "{{ searchQuery }}"</template>
@@ -213,7 +223,14 @@
       <span v-if="selectedVideos.length > 0" class="selected-count">
         {{ selectedVideos.length }} selected
       </span>
+      <span v-if="selectMode">Selection is limited to this page.</span>
     </div>
+
+    <p v-if="!isLoading && catalogIndex && (catalogIndex.pending || catalogIndex.error || catalogIndex.missing)" role="status">
+      Library snapshot: {{ catalogIndex.pending }} pending, {{ catalogIndex.error }} indexing errors,
+      {{ catalogIndex.missing }} missing files. Counts describe indexed media.
+      <BaseButton size="sm" :disabled="isDeleting" @click="fetchVideos">Refresh library</BaseButton>
+    </p>
 
     <!-- Error State -->
     <EmptyState
@@ -239,7 +256,7 @@
     <!-- Empty State -->
     <EmptyState
       v-else-if="filteredAndSortedVideos.length === 0"
-      :title="hasActiveSearchOrFilters ? 'No Results Found' : 'No Videos Yet'"
+      :title="catalogIndex?.pending ? 'Indexing Library' : hasActiveSearchOrFilters ? 'No Results Found' : 'No Videos Yet'"
       :description="hasActiveSearchOrFilters ? emptyResultsDescription : 'Start recording streamers to see their VODs here.'"
       icon="video"
       :action-label="hasActiveSearchOrFilters ? 'Clear Search and Filters' : undefined"
@@ -271,12 +288,29 @@
         <VideoCard
           :video="video"
           :view-mode="viewMode"
+          :origin="getVideoOrigin()"
           :disable-navigation="selectMode"
           @play="playVideo"
           @select="toggleSelection(video.id)"
         />
       </div>
     </div>
+
+    <nav v-if="!fetchError && (page > 1 || hasMore)" aria-label="Video library pages" class="results-info">
+      <BaseButton aria-label="Previous video page" :disabled="isLoading || isDeleting || page <= 1" @click="setPage(page - 1)">Previous</BaseButton>
+      <span aria-live="polite">Page {{ page }}</span>
+      <BaseButton aria-label="Next video page" :disabled="isLoading || isDeleting || !hasMore" @click="setPage(page + 1)">Next</BaseButton>
+    </nav>
+
+    <section v-if="!isLoading && !fetchError && summary.total > 0" class="videos-brief" aria-label="Video library summary">
+      <dl class="brief-stats">
+        <div class="brief-stat total"><dt>Recordings</dt><dd>{{ summary.total }}</dd></div>
+        <div class="brief-stat"><dt>Hours</dt><dd>{{ totalHoursDisplay || '0m' }}</dd></div>
+        <div class="brief-stat"><dt>Size</dt><dd>{{ totalSizeDisplay || '0 B' }}</dd></div>
+        <div v-if="failedCount > 0" class="brief-stat failed"><dt>Failed</dt><dd>{{ failedCount }}</dd></div>
+        <div v-if="processingCount > 0" class="brief-stat processing"><dt>Processing</dt><dd>{{ processingCount }}</dd></div>
+      </dl>
+    </section>
 
     <BaseModal
       v-model="showDeleteConfirm"
@@ -294,7 +328,7 @@
         <button type="button" class="btn-action btn-secondary" :disabled="isDeleting" @click="showDeleteConfirm = false">
           No, keep videos
         </button>
-        <button type="button" class="btn-action btn-danger" :disabled="isDeleting" @click="confirmBatchDelete">
+        <button type="button" class="btn-action btn-danger" :disabled="isDeleting || isLoading || !!fetchError || selectedVideos.length === 0" @click="confirmBatchDelete">
           <svg v-if="!isDeleting" class="icon">
             <use href="#icon-trash" />
           </svg>
@@ -306,47 +340,42 @@
 </template>
 
 <script setup lang="ts">
-import { ref, computed, onMounted, watch } from 'vue'
+import { ref, computed, onMounted, onBeforeUnmount, watch } from 'vue'
+import type { CatalogVideo as Video, VideoCatalogPage, VideoCatalogQuery } from '@/types/video'
 import { appStorage } from '@/services/storage'
-import { useRouter } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
+import { prepareVideoReturn, restoreVideoReturnScroll } from '@/composables/useNavigation'
 import { videoApi } from '@/services/api'
 import BaseButton from '@/components/base/BaseButton.vue'
+import BaseIconButton from '@/components/base/BaseIconButton.vue'
 import LoadingSkeleton from '@/components/LoadingSkeleton.vue'
 import EmptyState from '@/components/EmptyState.vue'
 import VideoCard from '@/components/cards/VideoCard.vue'
 import BaseModal from '@/components/base/BaseModal.vue'
 import PageHeader from '@/components/base/PageHeader.vue'
 
-interface Video {
-  id: number
-  title?: string | null
-  thumbnail_url?: string
-  duration?: number
-  file_size?: number
-  view_count?: number
-  viewer_count?: number
-  created_at?: string
-  recorded_at?: string
-  stream_date?: string
-  streamer_name?: string
-  streamer_id?: number
-  category_name?: string
-  file_path?: string
-  status?: 'recording' | 'processing' | 'ready' | 'failed' | string
-  is_recording?: boolean
-}
-
 const router = useRouter()
+const route = useRoute()
 
 // State
 const isLoading = ref(true)
 const fetchError = ref('')
 const videos = ref<Video[]>([])
-const searchQuery = ref('')
+const stringQuery = (key: string, fallback = '') => typeof route.query[key] === 'string' ? route.query[key] : fallback
+const searchQuery = ref(stringQuery('q'))
+const page = ref(Math.max(1, Number.parseInt(stringQuery('page', '1'), 10) || 1))
+const pageSize = 50
+const total = ref(0)
+const hasMore = ref(false)
+const summary = ref<VideoCatalogPage['summary']>({ total: 0, file_size: 0, duration: 0, streamers: [], categories: [] })
+const catalogIndex = ref<VideoCatalogPage['index'] | null>(null)
+let generation = 0
+let request: AbortController | null = null
+let searchTimer: ReturnType<typeof setTimeout> | undefined
 // Grid/list choice survives reloads
-const viewMode = ref<'grid' | 'list'>(appStorage.getViewMode('videos') ?? 'grid')
+const viewMode = ref<'grid' | 'list'>(stringQuery('view', appStorage.getViewMode('videos') ?? 'grid') === 'list' ? 'list' : 'grid')
 watch(viewMode, (mode) => appStorage.setViewMode('videos', mode))
-const sortBy = ref('newest')
+const sortBy = ref(stringQuery('sort', 'newest'))
 const sortOptions = [
   { value: 'newest', label: 'Newest First' },
   { value: 'oldest', label: 'Oldest First' },
@@ -354,7 +383,8 @@ const sortOptions = [
   { value: 'duration-asc', label: 'Shortest Duration' },
   { value: 'size-desc', label: 'Largest Size' },
   { value: 'size-asc', label: 'Smallest Size' },
-  { value: 'title', label: 'Title A-Z' }
+  { value: 'title', label: 'Title A-Z' },
+  { value: 'streamer', label: 'Streamer A-Z' }
 ]
 const currentSortLabel = computed(() =>
   sortOptions.find((option) => option.value === sortBy.value)?.label ?? 'Newest First'
@@ -362,9 +392,11 @@ const currentSortLabel = computed(() =>
 const showFilters = ref(false)
 
 // Filters
-const filterStreamer = ref('')
-const filterDate = ref('all')
-const filterDuration = ref('')
+const filterStreamer = ref(stringQuery('streamer'))
+const filterDate = ref(stringQuery('date', 'all'))
+const filterDuration = ref(stringQuery('duration'))
+const filterCategory = ref(stringQuery('category'))
+const filterRecording = ref(stringQuery('recording'))
 
 // Selection
 const selectMode = ref(false)
@@ -374,13 +406,7 @@ const isDeleting = ref(false)
 const deleteError = ref('')
 
 // Available filter options
-const availableStreamers = computed(() => {
-  const streamers = videos.value
-    .map(v => v.streamer_name)
-    .filter((name, index, arr) => name && arr.indexOf(name) === index)
-    .sort()
-  return streamers
-})
+const availableStreamers = computed(() => summary.value.streamers.map(streamer => streamer.name).sort())
 
 // Active filters count
 const activeFiltersCount = computed(() => {
@@ -388,11 +414,13 @@ const activeFiltersCount = computed(() => {
   if (filterStreamer.value) count++
   if (filterDate.value !== 'all') count++
   if (filterDuration.value) count++
+  if (filterCategory.value) count++
+  if (filterRecording.value) count++
   return count
 })
 
 // Summary metrics
-const totalDuration = computed(() => videos.value.reduce((sum, v) => sum + (v.duration || 0), 0))
+const totalDuration = computed(() => summary.value.duration)
 const totalHoursDisplay = computed(() => {
   const hours = totalDuration.value / 3600
   if (hours >= 1) return `${Math.round(hours * 10) / 10}h`
@@ -400,7 +428,7 @@ const totalHoursDisplay = computed(() => {
   return `${minutes}m`
 })
 const totalSizeDisplay = computed(() => {
-  const bytes = videos.value.reduce((sum, v) => sum + (v.file_size || 0), 0)
+  const bytes = summary.value.file_size
   if (bytes >= 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024 * 1024)).toFixed(1)} GB`
   if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
   if (bytes > 0) return `${(bytes / 1024).toFixed(0)} KB`
@@ -428,126 +456,146 @@ const durationLabel = computed(() => {
   return labels[filterDuration.value] || filterDuration.value
 })
 const hasActiveSearchOrFilters = computed(() => Boolean(searchQuery.value || activeFiltersCount.value > 0))
+// The player receives an explicit, same-app return URL. Query state is enough to
+// rebuild this view after it is remounted; scroll is captured by VideoCard at click time.
+const getVideoOrigin = () => {
+  return router.resolve({ name: 'videos', query: {
+    q: searchQuery.value,
+    streamer: filterStreamer.value,
+    date: filterDate.value,
+    duration: filterDuration.value,
+    sort: sortBy.value,
+    view: viewMode.value,
+    page: String(page.value),
+    category: filterCategory.value,
+    recording: filterRecording.value,
+  } }).fullPath
+}
+// Keep Vue Router's current location in sync, not only window.history: its next
+// push otherwise rewrites the origin entry with the stale entry-time query.
+watch([searchQuery, filterStreamer, filterDate, filterDuration, filterCategory, filterRecording, sortBy, viewMode, page], () => {
+  router.replace(getVideoOrigin())
+})
 const emptyResultsDescription = computed(() => (
   searchQuery.value
     ? `No videos match '${searchQuery.value}'. Try adjusting your search or filters.`
     : 'No videos match the selected filters. Try clearing one or more filters.'
 ))
 
-// Filtered and sorted videos
-const filteredAndSortedVideos = computed(() => {
-  let filtered = [...videos.value]
+// Filtering/order are SQL-side; never reinterpret only the current page.
+const filteredAndSortedVideos = computed(() => videos.value)
 
-  // Search filter
-  if (searchQuery.value) {
-    const query = searchQuery.value.toLowerCase()
-    filtered = filtered.filter(v =>
-      v.title?.toLowerCase().includes(query) ||
-      v.streamer_name?.toLowerCase().includes(query)
-    )
+function catalogQuery(): VideoCatalogQuery {
+  const sorting = sortBy.value
+  const sort: VideoCatalogQuery['sort'] = sorting.startsWith('size') ? 'size' : sorting.startsWith('duration') ? 'duration' : sorting === 'title' || sorting === 'streamer' ? sorting : 'date'
+  const params: VideoCatalogQuery = {
+    page: page.value, page_size: pageSize, sort,
+    order: sorting === 'oldest' || sorting.endsWith('asc') || sorting === 'title' || sorting === 'streamer' ? 'asc' : 'desc',
+    q: searchQuery.value || undefined, streamer: filterStreamer.value || undefined,
+    category: filterCategory.value || undefined,
+    recording: filterRecording.value ? filterRecording.value === 'true' : undefined,
+    duration: (filterDuration.value || undefined) as VideoCatalogQuery['duration'],
   }
-
-  // Streamer filter
-  if (filterStreamer.value) {
-    filtered = filtered.filter(v => v.streamer_name === filterStreamer.value)
-  }
-
-  // Date filter
   if (filterDate.value !== 'all') {
-    const now = new Date()
-    const filterTime = new Date()
-
-    switch (filterDate.value) {
-      case 'today':
-        filterTime.setHours(0, 0, 0, 0)
-        break
-      case 'week':
-        filterTime.setDate(now.getDate() - 7)
-        break
-      case 'month':
-        filterTime.setMonth(now.getMonth() - 1)
-        break
-    }
-
-    filtered = filtered.filter(v => {
-      const date = new Date(v.recorded_at || v.stream_date || v.created_at || '')
-      return date >= filterTime
-    })
+    const boundary = new Date()
+    if (filterDate.value === 'today') boundary.setHours(0, 0, 0, 0)
+    else if (filterDate.value === 'week') boundary.setDate(boundary.getDate() - 7)
+    else if (filterDate.value === 'month') boundary.setMonth(boundary.getMonth() - 1)
+    params.created_from = boundary.toISOString()
   }
+  return params
+}
 
-  // Duration filter
-  if (filterDuration.value) {
-    filtered = filtered.filter(v => {
-      const duration = v.duration || 0
-      switch (filterDuration.value) {
-        case 'short':
-          return duration < 3600
-        case 'medium':
-          return duration >= 3600 && duration <= 10800
-        case 'long':
-          return duration > 10800
-        default:
-          return true
-      }
-    })
-  }
-
-  // Sorting
-  const sorted = [...filtered]
-  switch (sortBy.value) {
-    case 'newest':
-      sorted.sort((a, b) => {
-        const getDate = (v: Video) => new Date(v.recorded_at || v.stream_date || v.created_at || '').getTime()
-        return getDate(b) - getDate(a)
-      })
-      break
-    case 'oldest':
-      sorted.sort((a, b) => {
-        const getDate = (v: Video) => new Date(v.recorded_at || v.stream_date || v.created_at || '').getTime()
-        return getDate(a) - getDate(b)
-      })
-      break
-    case 'duration-desc':
-      sorted.sort((a, b) => (b.duration || 0) - (a.duration || 0))
-      break
-    case 'duration-asc':
-      sorted.sort((a, b) => (a.duration || 0) - (b.duration || 0))
-      break
-    case 'size-desc':
-      sorted.sort((a, b) => (b.file_size || 0) - (a.file_size || 0))
-      break
-    case 'size-asc':
-      sorted.sort((a, b) => (a.file_size || 0) - (b.file_size || 0))
-      break
-    case 'title':
-      sorted.sort((a, b) => (a.title || '').localeCompare(b.title || ''))
-      break
-  }
-
-  return sorted
-})
 
 // Fetch videos
 async function fetchVideos() {
+  const current = ++generation
+  request?.abort()
+  const controller = request = new AbortController()
   isLoading.value = true
   fetchError.value = ''
   try {
-    const response = await videoApi.getAll()
-
-    // Backend returns array directly (not wrapped in { data: [] })
-    videos.value = Array.isArray(response) ? response : (response.data || [])
+    const params = catalogQuery()
+    let response: VideoCatalogPage | undefined
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        response = await videoApi.getPage(params, controller.signal)
+        if (current !== generation || controller.signal.aborted) return
+      } catch (error: any) {
+        if (current !== generation || controller.signal.aborted) return
+        if (error?.status !== 409 || attempt > 0) throw error
+        page.value = params.page = 1
+        continue
+      }
+      if (attempt === 0 && response.items.length === 0 && response.total > 0 && page.value > 1) {
+        page.value = params.page = 1
+        continue
+      }
+      break
+    }
+    if (current !== generation || controller.signal.aborted) return
+    if (!response || !Array.isArray(response.items)) throw new Error('Invalid catalog response.')
+    videos.value = response.items
+    total.value = response.total
+    hasMore.value = response.has_more
+    summary.value = response.summary
+    catalogIndex.value = response.index
+    if (selectedVideos.value.length) {
+      const selected = [...selectedVideos.value]
+      const checks = await Promise.allSettled(selected.map(id => videoApi.getMetadata(id)))
+      if (current !== generation || controller.signal.aborted) return
+      selectedVideos.value = selected.filter((_, index) => {
+        const check = checks[index]!
+        return check.status === 'fulfilled' || (check.reason as { status?: number })?.status !== 404
+      })
+      if (checks.some(check => check.status === 'rejected' && (check.reason as { status?: number })?.status !== 404)) {
+        throw new Error('Could not verify selected videos. Reload before retrying deletion.')
+      }
+    }
   } catch (error: any) {
+    if (current !== generation || controller.signal.aborted) return
     console.error('[VideosView] Failed to fetch videos:', error)
     fetchError.value = error?.message || 'An unexpected error occurred while loading videos.'
-    videos.value = []
   } finally {
-    isLoading.value = false
+    if (current === generation) {
+      isLoading.value = false
+      await restoreVideoReturnScroll()
+    }
   }
 }
+
+function setPage(value: number) {
+  page.value = Math.max(1, value)
+  selectedVideos.value = []
+  fetchVideos()
+}
+
+watch(searchQuery, () => {
+  clearTimeout(searchTimer)
+  request?.abort()
+  generation++
+  selectedVideos.value = []
+  page.value = 1
+  isLoading.value = true
+  searchTimer = setTimeout(fetchVideos, 300)
+})
+watch([filterStreamer, filterDate, filterDuration, filterCategory, filterRecording, sortBy], () => {
+  clearTimeout(searchTimer)
+  page.value = 1
+  selectedVideos.value = []
+  fetchVideos()
+})
+onBeforeUnmount(() => {
+  clearTimeout(searchTimer)
+  request?.abort()
+  generation++
+})
 
 // Actions
 function playVideo(video: Video) {
   if (!video.streamer_id || !video.id || video.status === 'failed') return
+
+  prepareVideoReturn(getVideoOrigin())
 
   // Navigate to video player with correct route parameters
   // Route expects: /streamer/:streamerId/stream/:streamId/watch
@@ -556,10 +604,6 @@ function playVideo(video: Video) {
     params: {
       streamerId: video.streamer_id,
       streamId: video.id  // video.id is actually the stream_id
-    },
-    query: {
-      title: video.title || `Stream ${video.id}`,
-      streamerName: video.streamer_name
     }
   })
 }
@@ -577,24 +621,16 @@ function isSelected(id: number) {
   return selectedVideos.value.includes(id)
 }
 
-function toggleSelection(id: number) {
-  const index = selectedVideos.value.indexOf(id)
-  if (index > -1) {
-    selectedVideos.value.splice(index, 1)
-  } else {
-    selectedVideos.value.push(id)
-  }
+function setSelected(id: number, selected: boolean) {
+  if (selected === isSelected(id)) return
+  if (selected) selectedVideos.value.push(id)
+  else selectedVideos.value = selectedVideos.value.filter(videoId => videoId !== id)
 }
 
-function handleSelectionChange(id: number, event: Event) {
-  const checked = (event.target as HTMLInputElement).checked
-  const isAlreadySelected = selectedVideos.value.includes(id)
+const toggleSelection = (id: number) => setSelected(id, !isSelected(id))
 
-  if (checked && !isAlreadySelected) {
-    selectedVideos.value.push(id)
-  } else if (!checked && isAlreadySelected) {
-    selectedVideos.value = selectedVideos.value.filter(videoId => videoId !== id)
-  }
+function handleSelectionChange(id: number, event: Event) {
+  setSelected(id, (event.target as HTMLInputElement).checked)
 }
 
 function handleBatchDelete() {
@@ -604,18 +640,27 @@ function handleBatchDelete() {
 }
 
 async function confirmBatchDelete() {
-  if (selectedVideos.value.length === 0 || isDeleting.value) return
+  if (selectedVideos.value.length === 0 || isDeleting.value || isLoading.value || fetchError.value) return
 
   const idsToDelete = [...selectedVideos.value]
   isDeleting.value = true
   deleteError.value = ''
 
   try {
-    await videoApi.deleteMultiple(idsToDelete)
-    videos.value = videos.value.filter(video => !idsToDelete.includes(video.id))
-    selectedVideos.value = []
-    selectMode.value = false
-    showDeleteConfirm.value = false
+    const outcomes = await videoApi.deleteMultiple(idsToDelete)
+    const failed = outcomes.filter(outcome => outcome.status === 'rejected')
+    selectedVideos.value = failed.map(outcome => outcome.id)
+    // A rejected response can still follow a committed delete; only the catalog confirms survivors.
+    await fetchVideos()
+    if (failed.length || fetchError.value) {
+      const reason = failed[0]?.reason
+      deleteError.value = `${outcomes.length - failed.length} deleted; ${failed.length} failed. ${reason instanceof Error ? reason.message : ''} ${fetchError.value
+        ? 'Library refresh failed. Close and reload before retrying.'
+        : selectedVideos.value.length ? 'Only remaining failed videos are selected for retry.' : 'No failed videos remain.'}`
+    } else {
+      selectMode.value = false
+      showDeleteConfirm.value = false
+    }
   } catch (error: any) {
     console.error('[VideosView] Failed to delete selected videos:', error)
     deleteError.value = error?.message || 'Failed to delete selected videos. Please try again.'
@@ -628,6 +673,8 @@ function clearFilters() {
   filterStreamer.value = ''
   filterDate.value = 'all'
   filterDuration.value = ''
+  filterCategory.value = ''
+  filterRecording.value = ''
 }
 
 function clearSearchAndFilters() {
@@ -655,22 +702,20 @@ onMounted(() => {
 }
 
 .brief-stats {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: var(--spacing-3);
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--spacing-4) var(--spacing-6);
   margin: 0;
+  padding-bottom: var(--spacing-4);
+  border-bottom: 1px solid var(--sv-sem-border-default);
 }
 
 .brief-stat {
-  min-width: 120px;
-  padding: var(--spacing-4);
-  background: rgba(var(--background-card-rgb), 0.72);
-  border: 1px solid rgba(var(--border-color-rgb), 0.8);
-  border-radius: var(--radius-xl);
+  min-width: 88px;
 
   dt {
     margin: 0;
-    color: var(--text-tertiary);
+    color: var(--text-secondary);
     font-size: var(--text-xs);
     font-weight: v.$font-semibold;
     text-transform: uppercase;
@@ -680,13 +725,9 @@ onMounted(() => {
   dd {
     margin: var(--spacing-1) 0 0;
     color: var(--text-primary);
-    font-size: var(--text-2xl);
+    font-size: var(--text-lg);
     font-weight: v.$font-bold;
     line-height: 1;
-  }
-
-  &.total dd {
-    color: var(--primary-color);
   }
 
   &.failed dd {
@@ -698,81 +739,21 @@ onMounted(() => {
   }
 }
 
-.btn-action {
-  display: inline-flex;
-  align-items: center;
-  gap: var(--spacing-2);
-  padding: var(--spacing-3) var(--spacing-4);
-  border-radius: var(--radius-lg);
-  font-size: var(--text-sm);
-  font-weight: v.$font-semibold;
-  border: none;
-  cursor: pointer;
-  transition: all v.$duration-200 v.$ease-out;
-
-  .icon {
-    width: 18px;
-    height: 18px;
-    stroke: currentColor;
-    fill: none;
-  }
-
-  &.btn-primary {
-    background: v.$primary-700;
-    color: white;
-
-    &:hover {
-      background: v.$primary-800;
-      box-shadow: var(--shadow-md);
-    }
-  }
-
-  &.btn-secondary {
-    background: var(--background-card);
-    color: var(--text-primary);
-    border: 1px solid var(--border-color);
-
-    &:hover {
-      background: rgba(var(--primary-500-rgb), 0.1);
-      border-color: var(--primary-color);
-      color: var(--primary-color);
-
-      [data-theme="light"] & {
-        background: var(--primary-50);
-        color: var(--primary-700);
-      }
-    }
-  }
-
-  &.btn-danger {
-    background: v.$danger-700;
-    color: white;
-
-    &:hover {
-      background: var(--danger-600);
-      box-shadow: var(--shadow-md);
-    }
-  }
-}
-
 // Controls Bar
 .controls-bar {
   display: flex;
   gap: var(--spacing-3);
   margin-bottom: var(--spacing-4);
-  padding: var(--spacing-3);
+  padding-bottom: var(--spacing-3);
   flex-wrap: wrap;
   align-items: center;
-  background: var(--background-card);
-  border: 1px solid var(--border-color);
-  border-radius: var(--radius-xl);
-  box-shadow: var(--shadow-sm);
+  border-bottom: 1px solid var(--sv-sem-border-default);
 }
 
 .search-box {
   position: relative;
   flex: 1;
-  min-width: 280px;
+  min-width: min(280px, 100%);
 
   .icon {
     position: absolute;
@@ -787,18 +768,18 @@ onMounted(() => {
 
   .search-input {
     width: 100%;
-    min-height: 46px;
+    min-height: 48px;
     padding: 0 var(--spacing-10);
     background: var(--background-card);
     border: 1px solid var(--border-color);
-    border-radius: var(--radius-lg);
+    border-radius: var(--radius-md);
     color: var(--text-primary);
     font-size: var(--text-sm);
     transition: all v.$duration-200 v.$ease-out;
 
     &:focus {
       outline: none;
-      border-color: var(--primary-color);
+      border-color: var(--sv-sem-action-foreground);
       box-shadow: 0 0 0 3px rgba(var(--primary-500-rgb), 0.1);
     }
 
@@ -812,8 +793,6 @@ onMounted(() => {
     right: var(--spacing-2);
     top: 50%;
     transform: translateY(-50%);
-    width: 28px;
-    height: 28px;
     display: flex;
     align-items: center;
     justify-content: center;
@@ -821,7 +800,9 @@ onMounted(() => {
     border: none;
     border-radius: var(--radius-md);
     cursor: pointer;
-    transition: all v.$duration-200 v.$ease-out;
+    transition:
+      background-color v.$duration-200 v.$ease-out,
+      color v.$duration-200 v.$ease-out;
 
     .icon {
       width: 16px;
@@ -844,16 +825,13 @@ onMounted(() => {
   display: flex;
   gap: var(--spacing-1);
   background: var(--background-card);
-  border-radius: var(--radius-lg);
-  padding: var(--spacing-1);
+  border-radius: var(--radius-md);
+  padding: 1px;
   border: 1px solid var(--border-color);
-  min-height: 44px;
+  min-height: 48px;
 }
 
 .toggle-btn {
-  width: 40px;
-  min-width: 40px;
-  min-height: 36px;
   padding: var(--spacing-2);
   background: transparent;
   border: none;
@@ -861,7 +839,9 @@ onMounted(() => {
   // Nested radius = container radius minus its padding, so the inner pill
   // follows the container corner instead of looking rounder than it
   border-radius: calc(var(--radius-lg) - var(--spacing-1));
-  transition: all v.$duration-200 v.$ease-out;
+  transition:
+    background-color v.$duration-200 v.$ease-out,
+    color v.$duration-200 v.$ease-out;
 
   .icon {
     width: 20px;
@@ -871,10 +851,10 @@ onMounted(() => {
   }
 
   &.active {
-    background: v.$primary-700;
+    background: var(--sv-sem-surface-selected);
 
     .icon {
-      stroke: white;
+      stroke: var(--sv-sem-text-primary);
     }
   }
 
@@ -888,11 +868,11 @@ onMounted(() => {
   display: inline-flex;
   align-items: center;
   gap: var(--spacing-2);
-  min-height: 46px;
+  min-height: 48px;
   padding: 0 var(--spacing-4);
   background: var(--background-card);
   border: 1px solid var(--border-color);
-  border-radius: var(--radius-lg);
+  border-radius: var(--radius-md);
   color: var(--text-primary);
   font-size: var(--text-sm);
   font-weight: v.$font-medium;
@@ -907,8 +887,8 @@ onMounted(() => {
   }
 
   &:hover {
-    border-color: var(--primary-color);
-    color: var(--primary-color);
+    border-color: var(--sv-sem-action-foreground);
+    color: var(--sv-sem-action-foreground);
   }
 
   .filter-badge {
@@ -934,10 +914,10 @@ onMounted(() => {
   // Neutralize the global `label { margin-bottom }` form style - it pushed
   // this control 4px above its flex-centered neighbors
   margin: 0;
-  min-height: 46px;
+  min-height: 48px;
   padding: 0 var(--spacing-8) 0 var(--spacing-3);
   border: 1px solid var(--border-color);
-  border-radius: var(--radius-lg);
+  border-radius: var(--radius-md);
   background: var(--background-card);
   cursor: pointer;
   overflow: hidden;
@@ -1000,7 +980,7 @@ onMounted(() => {
 }
 
 .sort-control-wrap:focus-within {
-  border-color: var(--primary-color);
+  border-color: var(--sv-sem-action-foreground);
   box-shadow: 0 0 0 3px rgba(var(--primary-500-rgb), 0.1);
 }
 
@@ -1008,10 +988,8 @@ onMounted(() => {
 .filter-panel {
   display: flex;
   gap: var(--spacing-4);
-  padding: var(--spacing-5);
-  background: var(--background-card);
-  border: 1px solid var(--border-color);
-  border-radius: var(--radius-lg);
+  padding: var(--spacing-3) 0;
+  border-bottom: 1px solid var(--sv-sem-border-default);
   margin-bottom: var(--spacing-5);
   flex-wrap: wrap;
 }
@@ -1039,9 +1017,10 @@ onMounted(() => {
   font-size: var(--text-sm);
   cursor: pointer;
   transition: all v.$duration-200 v.$ease-out;
+  min-height: 44px;
 
   &:hover {
-    border-color: var(--primary-color);
+    border-color: var(--sv-sem-action-foreground);
   }
 
   &:focus {
@@ -1064,6 +1043,7 @@ onMounted(() => {
   cursor: pointer;
   transition: all v.$duration-200 v.$ease-out;
   align-self: flex-end;
+  min-height: 44px;
 
   .icon {
     width: 16px;
@@ -1090,14 +1070,22 @@ onMounted(() => {
     align-items: center;
     gap: var(--spacing-1);
     padding: var(--spacing-1) var(--spacing-3);
-    background: rgba(var(--primary-500-rgb), 0.12);
-    border: 1px solid rgba(var(--primary-500-rgb), 0.25);
-    border-radius: var(--radius-full);
+    background: var(--sv-sem-surface-raised);
+    border: 1px solid var(--sv-sem-border-default);
+    border-radius: var(--radius-md);
     font-size: var(--text-xs);
     font-weight: v.$font-medium;
     color: var(--text-primary);
     cursor: pointer;
-    transition: all v.$duration-200 v.$ease-out;
+    min-height: var(--control-target-min);
+    font-family: inherit;
+    transition:
+      color v.$duration-200 v.$ease-out,
+      background-color v.$duration-200 v.$ease-out,
+      border-color v.$duration-200 v.$ease-out;
+    max-width: 100%;
+    white-space: normal;
+    overflow-wrap: anywhere;
 
     .icon {
       width: 14px;
@@ -1111,6 +1099,11 @@ onMounted(() => {
       border-color: rgba(var(--danger-500-rgb), 0.35);
       color: var(--danger-color);
     }
+
+    &:focus-visible {
+      outline: var(--focus-ring);
+      outline-offset: 2px;
+    }
   }
 }
 
@@ -1120,19 +1113,15 @@ onMounted(() => {
   align-items: center;
   justify-content: space-between;
   gap: var(--spacing-3);
-  width: fit-content;
-  max-width: 100%;
-  margin: 0 0 var(--spacing-4) auto;
-  padding: var(--spacing-2) var(--spacing-3);
-  background: rgba(var(--background-card-rgb, 20, 22, 29), 0.72);
-  border: 1px solid var(--border-color);
-  border-radius: var(--radius-full);
-  font-size: var(--text-xs);
+  flex-wrap: wrap;
+  min-height: 44px;
+  margin: 0 0 var(--spacing-3);
+  font-size: var(--text-sm);
   color: var(--text-secondary);
 
   .selected-count {
     padding: var(--spacing-1) var(--spacing-2);
-    background: rgba(var(--primary-700-rgb), 0.16);
+    background: var(--sv-sem-surface-selected);
     color: var(--text-primary);
     border-radius: var(--radius-md);
     font-weight: v.$font-semibold;
@@ -1165,10 +1154,6 @@ onMounted(() => {
     outline: 2px solid rgba(var(--primary-500-rgb), 0.75);
     outline-offset: 3px;
     border-radius: var(--radius-xl);
-
-    :deep(.video-card) {
-      box-shadow: 0 0 0 1px rgba(var(--primary-500-rgb), 0.3), 0 12px 32px rgba(var(--primary-500-rgb), 0.18);
-    }
   }
 }
 
@@ -1182,18 +1167,15 @@ onMounted(() => {
   display: flex;
   align-items: center;
   justify-content: center;
-  background: rgba(15, 23, 42, 0.58);
-  backdrop-filter: blur(var(--glass-blur-md));
-  -webkit-backdrop-filter: blur(var(--glass-blur-md));
+  background: var(--sv-sem-surface-raised);
+  color: var(--sv-sem-text-primary);
   border: none;
   border-radius: var(--radius-full);
   cursor: pointer;
   transition: all v.$duration-200 v.$ease-out;
-  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.22);
 
   &:hover {
-    background: rgba(15, 23, 42, 0.78);
-    transform: scale(1.05);
+    background: var(--sv-sem-surface-selected);
   }
 
   input[type="checkbox"] {
@@ -1212,10 +1194,10 @@ onMounted(() => {
     display: flex;
     align-items: center;
     justify-content: center;
-    border: 2px solid rgba(255, 255, 255, 0.85);
+    border: 2px solid var(--sv-sem-text-secondary);
     border-radius: var(--radius-md);
-    background: rgba(255, 255, 255, 0.1);
-    color: white;
+    background: var(--sv-sem-surface-panel);
+    color: var(--sv-sem-text-primary);
     transition: all v.$duration-200 v.$ease-out;
   }
 
@@ -1230,8 +1212,9 @@ onMounted(() => {
   }
 
   input[type="checkbox"]:checked + .checkbox-box {
-    border-color: var(--primary-color);
-    background: var(--primary-color);
+    border-color: var(--sv-sem-action-foreground);
+    background: var(--sv-sem-action-primary);
+    color: var(--sv-sem-text-inverse);
   }
 
   input[type="checkbox"]:checked + .checkbox-box .checkbox-check {
@@ -1240,7 +1223,7 @@ onMounted(() => {
   }
 
   input[type="checkbox"]:focus-visible + .checkbox-box {
-    outline: 2px solid white;
+    outline: 2px solid var(--sv-sem-action-focus);
     outline-offset: 3px;
   }
 
@@ -1305,10 +1288,6 @@ onMounted(() => {
 
 // Responsive - Use SCSS mixins for breakpoints
 @include m.respond-below('lg') {  // < 1024px
-  .brief-stats {
-    grid-template-columns: repeat(4, minmax(0, 1fr));
-  }
-
   .controls-bar {
     flex-wrap: wrap;
     align-items: center;
@@ -1331,10 +1310,6 @@ onMounted(() => {
     margin-bottom: var(--spacing-4);
   }
 
-  .brief-stats {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-
   .brief-stat {
     min-width: 0;
   }
@@ -1346,7 +1321,7 @@ onMounted(() => {
   }
 
   .filter-panel {
-    padding: var(--spacing-4);
+    padding: var(--spacing-3) 0;
     gap: var(--spacing-3);
   }
 
@@ -1363,20 +1338,55 @@ onMounted(() => {
 
   // Search and view controls
   .search-box {
+    .search-input { font-size: 16px; }
+
     order: -1;  // Move search to top on mobile
     width: 100%;
-    margin-bottom: var(--spacing-3);
+    margin-bottom: 0;
   }
 
-  .view-toggle,
-  .filters-btn,
-  .sort-control-wrap {
-    flex: 1;  // Equal width controls
+  .controls-bar {
+    display: grid;
+    grid-template-columns: 100px auto minmax(0, 1fr);
+    gap: var(--spacing-2);
+  }
+
+  .search-box {
+    grid-column: 1 / -1;
+    min-width: 0;
+  }
+
+  .view-toggle {
+    gap: 0;
+
+    .toggle-btn {
+      flex: 0 0 48px;
+      width: 48px;
+      min-height: 48px;
+    }
+  }
+
+  .filters-btn {
     justify-content: center;
+    padding-inline: var(--spacing-2);
   }
 
-  .view-toggle .toggle-btn {
-    flex: 1;
+  .sort-control-wrap {
+    min-width: 0;
+    min-height: 48px;
+    justify-content: flex-start;
+  }
+
+  .sort-label,
+  .sort-icon {
+    display: none;
+  }
+
+  .sort-value {
+    min-width: 0;
+    white-space: normal;
+    overflow-wrap: anywhere;
+    line-height: 1.3;
   }
 
   .filter-panel {
@@ -1399,6 +1409,15 @@ onMounted(() => {
   .results-info {
     align-items: stretch;
     flex-direction: column;
+  }
+}
+@include m.respond-below('xs') {
+  .controls-bar {
+    grid-template-columns: 100px minmax(0, 1fr);
+  }
+
+  .sort-control-wrap {
+    grid-column: 1 / -1;
   }
 }
 </style>

@@ -15,44 +15,139 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # Measure the complete base suite outside the head suite's job budget.
+  backend-base-coverage:
+    name: Backend Base Coverage
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python 3.14
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: '3.14'
+          cache: 'pip'
+
+      - name: Install locked test runner
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install uv==0.11.6
+
+      - name: Install media test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg
+
+      - name: Measure actual base repository coverage
+        shell: bash
+        env:
+          COVERAGE_BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          base_dir=$(mktemp -d "$RUNNER_TEMP/streamvault-coverage-base.XXXXXX")
+          git archive "$COVERAGE_BASE_SHA" | tar -x -C "$base_dir"
+          cd "$base_dir"
+          if [[ -e pyproject.toml || -L pyproject.toml || -e uv.lock || -L uv.lock ]]; then
+            if [[ ! -f pyproject.toml || ! -f uv.lock ]]; then
+              echo 'Base coverage requires both pyproject.toml and uv.lock for a uv project.' >&2
+              exit 1
+            fi
+            uv sync --locked --all-groups
+          elif [[ -f requirements.txt ]]; then
+            uv venv --python "$(command -v python)" .venv
+            uv pip install --python .venv/bin/python -r requirements.txt pytest pytest-asyncio pytest-cov httpx
+            # Match the branch and subprocess coverage enabled by the modern config.
+            export COVERAGE_RCFILE="$base_dir/.legacy-base.coveragerc"
+            printf '[run]\nbranch = true\npatch = subprocess\n' > "$COVERAGE_RCFILE"
+          else
+            echo 'Base coverage requires pyproject.toml and uv.lock, or legacy requirements.txt.' >&2
+            exit 1
+          fi
+          export PATH="$base_dir/.venv/bin:$PATH"
+          .venv/bin/python -m pytest tests/ -q --cov=app \
+            --cov-report=json:"$GITHUB_WORKSPACE/base-coverage.json" \
+            --cov-report= --tb=short
+
+      - name: Save base coverage
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: backend-base-coverage
+          path: base-coverage.json
+          if-no-files-found: error
+          retention-days: 1
+
   # ──────────────────────────────────────────────
   # Backend Tests (Python)
   # ──────────────────────────────────────────────
   backend-tests:
     name: Backend Tests
+    needs: [backend-base-coverage]
+    if: always()
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 25
 
     steps:
-      - uses: actions/checkout@v7
+      - name: Require successful base measurement
+        if: needs.backend-base-coverage.result != 'success'
+        run: |
+          echo "The complete base coverage measurement must succeed."
+          exit 1
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
 
       - name: Set up Python 3.14
-        uses: actions/setup-python@v7
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: '3.14'
           cache: 'pip'
 
-      - name: Install dependencies
+      - name: Install locked test dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install -r requirements.txt
-          pip install pytest pytest-asyncio pytest-cov httpx
+          python -m pip install uv==0.11.6
+          uv lock --check
+          uv sync --locked --all-groups --reinstall-package streamvault
+
+      - name: Install media test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg
 
       - name: Run backend tests with coverage
         run: |
-          pytest tests/ -v \
+          uv run pytest tests/ -v \
             --cov=app \
             --cov-report=xml:coverage.xml \
+            --cov-report=json:coverage.json \
             --cov-report=html:htmlcov \
             --cov-report=term-missing \
             --tb=short
 
-      - name: Check migrations
-        run: python -m app.migrations_init
+      - name: Read measured base coverage
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: backend-base-coverage
+
+      - name: Enforce whole new and rewritten module coverage and no repository regression
+        run: >
+          uv run python tests/check_backend_coverage.py
+          --coverage coverage.json
+          --baseline base-coverage.json
+          --inventory docs/architecture/backend-rewrite-inventory.json
+
+      - name: Check migration orchestration
+        run: >
+          uv run pytest -v --tb=short
+          tests/test_migration_foundation.py
+          tests/test_migration_service_orchestration.py
 
       - name: Upload coverage to Codecov
         if: always() && hashFiles('coverage.xml') != ''
-        uses: codecov/codecov-action@v7
+        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7
         with:
           files: ./coverage.xml
           flags: backend
@@ -62,7 +157,7 @@ jobs:
 
       - name: Archive coverage report
         if: always() && hashFiles('htmlcov/index.html') != ''
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: backend-coverage-report
           path: htmlcov/
@@ -73,16 +168,28 @@ jobs:
   # ──────────────────────────────────────────────
   frontend-build:
     name: Frontend Build & Lint
+    needs: [frontend-core, frontend-browser]
+    if: always()
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 1
+    steps:
+      - name: Require both frontend workers to succeed
+        run: |
+          test "${{ needs.frontend-core.result }}" = success
+          test "${{ needs.frontend-browser.result }}" = success
+
+  frontend-core:
+    name: Frontend Core & Real Regressions
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
 
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Set up Node.js 24
-        uses: actions/setup-node@v7
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
-          node-version: '24'
+          node-version: '^24.24.0'
           cache: 'npm'
           cache-dependency-path: app/frontend/package-lock.json
 
@@ -90,23 +197,320 @@ jobs:
         working-directory: app/frontend
         run: npm ci --prefer-offline
 
-      - name: Lint TypeScript/Vue code
+      - name: Check TypeScript/Vue code lint
         working-directory: app/frontend
-        run: npm run lint
+        run: npm run lint:check
 
       - name: Lint design tokens (no hardcoded hex/breakpoints/transitions)
         working-directory: app/frontend
-        run: npm run lint:tokens
+        run: |
+          npm run lint:tokens
+          npm run check:foundation
 
       - name: Type check TypeScript code
         working-directory: app/frontend
         run: npm run type-check
 
+      - name: Run frontend unit tests and negative foundation gates
+        working-directory: app/frontend
+        run: |
+          npm run test:unit
+          npm run test:foundation-gates
+
+      - name: Install Playwright browsers
+        working-directory: app/frontend
+        run: npx playwright install --with-deps chromium
+
       - name: Build frontend (production)
         working-directory: app/frontend
         run: |
           rm -rf dist || true
-          npm run build
+          node scripts/build-artifact-provenance.mjs build --mode real
+
+      - name: Run real-build admin queue lifecycle regression
+        working-directory: app/frontend
+        run: npx playwright test --config tests/fixtures/background-queue-lifecycle.config.ts
+
+      - name: Run real-build WebSocket transition test
+        working-directory: app/frontend
+        run: STREAMVAULT_REUSE_VERIFIED_REAL_BUILD=true npx playwright test --config tests/e2e/websocket-setup-transition.playwright.config.ts
+
+      - name: Run real-build player route identity regressions
+        working-directory: app/frontend
+        run: npx playwright test --config tests/fixtures/issue950-player.config.ts
+
+      - name: Run real-build login return-navigation regressions
+        working-directory: app/frontend
+        run: npx playwright test --config tests/fixtures/auth-return-navigation.config.ts
+
+      - name: Run real-build system page header regressions
+        working-directory: app/frontend
+        run: STREAMVAULT_REUSE_VERIFIED_REAL_BUILD=true npx playwright test --config tests/fixtures/issue906-headers.config.ts
+
+      - name: Run real-build subscription failure and retry regressions
+        working-directory: app/frontend
+        run: STREAMVAULT_REUSE_VERIFIED_REAL_BUILD=true npx playwright test --config tests/fixtures/issue1006-subscriptions.config.ts
+
+      - name: Run real-build long-recording mobile player regressions
+        working-directory: app/frontend
+        run: npx playwright test --config tests/fixtures/issue894-player.config.ts
+
+      - name: Run real-build Pixel control and chapter regressions
+        working-directory: app/frontend
+        run: npx playwright test --config tests/fixtures/issue896-player.config.ts
+
+      - name: Run real-build native streamer carousel regressions
+        working-directory: app/frontend
+        run: npx playwright test --config tests/fixtures/issue903-streamers.config.ts
+
+      - name: Check deterministic frontend build output
+        working-directory: app/frontend
+        run: |
+          npm run test:build-output
+          npm run test:output-budgets
+
+      - name: Preserve frontend core failure evidence
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: frontend-core-failures-${{ github.run_attempt }}
+          path: |
+            app/frontend/test-results/
+            app/frontend/foundation-test-results/
+          if-no-files-found: ignore
+          retention-days: 3
+
+  frontend-browser:
+    name: Frontend Browser Regressions
+    needs: [pwa-update-regressions]
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Set up Node.js 24
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: '^24.24.0'
+          cache: 'npm'
+          cache-dependency-path: app/frontend/package-lock.json
+      - name: Install dependencies
+        working-directory: app/frontend
+        run: npm ci --prefer-offline
+      - name: Prefer the Ubuntu archive on affected EC2 runners
+        shell: bash
+        run: &playwright-apt-mirror |
+          list=/etc/apt/apt-mirrors.txt
+          ec2='^[[:blank:]]*https?://us-east-2\.ec2\.archive\.ubuntu\.com/ubuntu/?([[:blank:]]|$)'
+          if [[ ! -f "$list" ]]; then
+            echo 'No runner APT mirror list; leaving runner configuration unchanged.'
+            exit 0
+          fi
+          mirrors=$(<"$list")
+          if ! grep -Eq "$ec2" <<< "$mirrors"; then
+            echo 'No affected EC2 APT mirror; leaving runner configuration unchanged.'
+            exit 0
+          fi
+
+          # APT mirror metadata is tab-delimited, and lower priorities win.
+          # Only edit the known runner layout; leave both existing fallbacks intact.
+          expected=$(printf 'http://us-east-2.ec2.archive.ubuntu.com/ubuntu/\tpriority:1\nhttps://archive.ubuntu.com/ubuntu/\tpriority:2\nhttps://security.ubuntu.com/ubuntu/\tpriority:3\n')
+          if [[ $(grep -Ev '^[[:blank:]]*(#|$)' <<< "$mirrors") != "$expected" ]]; then
+            echo 'Unexpected EC2 APT mirror list; refusing to modify it.' >&2
+            exit 1
+          fi
+          sudo sed -i -E "\@$ec2@d" "$list"
+          echo 'Removed the affected EC2 APT entry; https://archive.ubuntu.com/ubuntu/ is now first, with security.ubuntu.com as fallback.'
+      - name: Install Playwright browsers
+        working-directory: app/frontend
+        run: npx playwright install --with-deps
+      - name: Build verified mock frontend
+        working-directory: app/frontend
+        run: node scripts/build-artifact-provenance.mjs build --mode mock
+
+      - name: Run frontend browser tests
+        working-directory: app/frontend
+        run: |
+          STREAMVAULT_REUSE_VERIFIED_MOCK_BUILD=true npx playwright test
+          STREAMVAULT_REUSE_VERIFIED_MOCK_BUILD=true npm run test:foundation-capture-integration
+
+      - name: Preserve frontend browser failure evidence
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: frontend-browser-failures-${{ github.run_attempt }}
+          path: |
+            app/frontend/test-results/
+            app/frontend/foundation-test-results/
+          if-no-files-found: ignore
+          retention-days: 3
+
+  pwa-update-regressions:
+    name: PWA Original Factory Upgrades
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: '^24.24.0'
+          cache: npm
+          cache-dependency-path: app/frontend/package-lock.json
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: '3.14'
+          cache: pip
+      - name: Install locked factory and browser dependencies
+        run: |
+          python -m pip install uv==0.11.6
+          uv sync --locked --all-groups
+          npm ci --prefer-offline --prefix app/frontend
+          cd app/frontend
+          npx playwright install --with-deps chromium
+      - name: Verify real legacy migration and multi-tab update races
+        env:
+          TMPDIR: ${{ runner.temp }}
+          PYTHON_DOTENV_DISABLED: '1'
+        run: |
+          node --test tests/pwa_update_acceptance/control.test.mjs
+          .venv/bin/python tests/pwa_update_acceptance/verify.py --output "$RUNNER_TEMP/pwa-upgrades"
+      - name: Preserve original factory worker evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: pwa-upgrade-evidence-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/pwa-upgrades/sources.json
+            ${{ runner.temp }}/pwa-upgrades/*.log
+            ${{ runner.temp }}/pwa-upgrades/legacy-fixed/
+            ${{ runner.temp }}/pwa-upgrades/fixed-fixed/
+          if-no-files-found: error
+          retention-days: 3
+
+  # Keep artwork coverage isolated without changing the shared job's limits.
+  chapter-artwork-regressions:
+    name: Chapter Artwork Regressions
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Set up Node.js 24
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: '^24.24.0'
+          cache: 'npm'
+          cache-dependency-path: app/frontend/package-lock.json
+      - name: Install dependencies and Chromium
+        working-directory: app/frontend
+        run: |
+          npm ci --prefer-offline
+          npx playwright install --with-deps chromium
+      - name: Run REAL-build chapter artwork regressions
+        working-directory: app/frontend
+        run: npx playwright test --config tests/fixtures/issue902-artwork.config.ts
+      - name: Preserve chapter artwork failure evidence
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: chapter-artwork-failures-${{ github.run_attempt }}
+          path: app/frontend/test-results/
+          if-no-files-found: ignore
+          retention-days: 3
+
+  notification-scroll-regressions:
+    name: Notification Scroll Regressions
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Set up Node.js 24
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: '^24.24.0'
+          cache: 'npm'
+          cache-dependency-path: app/frontend/package-lock.json
+      - name: Prefer the Ubuntu archive on affected EC2 runners
+        shell: bash
+        run: *playwright-apt-mirror
+      - name: Install dependencies and Chromium
+        working-directory: app/frontend
+        run: |
+          npm ci --prefer-offline
+          npx playwright install --with-deps chromium
+      - name: Verify real-build notification scrolling
+        working-directory: app/frontend
+        run: npx playwright test --config tests/fixtures/issue904-notifications.config.ts
+      - name: Preserve notification browser failure evidence
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: notification-scroll-failures-${{ github.run_attempt }}
+          path: app/frontend/test-results/issue904-notifications/
+          if-no-files-found: ignore
+          retention-days: 3
+
+  # Keep new Settings regressions isolated from the shared browser job's budget.
+  # Both genuine build modes and desktop/mobile contexts remain blocking.
+  settings-loader-regressions:
+    name: Settings Loader Regressions
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Set up Node.js 24
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: '^24.24.0'
+          cache: 'npm'
+          cache-dependency-path: app/frontend/package-lock.json
+      - name: Install dependencies and Chromium
+        working-directory: app/frontend
+        run: |
+          npm ci --prefer-offline
+          npx playwright install --with-deps chromium
+      - name: Run real-build Settings loader regressions
+        working-directory: app/frontend
+        run: STREAMVAULT_SETTINGS_TEST_MODE=real npx playwright test --config tests/fixtures/settings-loader.config.ts
+      - name: Run mock-build Settings loader regressions
+        working-directory: app/frontend
+        run: STREAMVAULT_SETTINGS_TEST_MODE=mock npx playwright test --config tests/fixtures/settings-loader.config.ts
+
+  cleanup-policy-regressions:
+    name: Cleanup Policy Persistence Regressions
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: '3.14'
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: '^24.24.0'
+          cache: 'npm'
+          cache-dependency-path: app/frontend/package-lock.json
+      - name: Install locked dependencies and Chromium
+        run: |
+          python -m pip install uv==0.11.6
+          uv sync --locked --all-groups
+          npm ci --prefix app/frontend --prefer-offline
+          cd app/frontend && npx playwright install --with-deps chromium
+      - name: Build REAL frontend
+        working-directory: app/frontend
+        run: node scripts/build-artifact-provenance.mjs build --mode real
+      - name: Exercise failure, retry and database readback without cleanup
+        env:
+          TMPDIR: ${{ runner.temp }}
+        run: uv run python tests/cleanup_policy_acceptance/run.py --output "$RUNNER_TEMP/cleanup-policy-evidence"
+      - name: Preserve policy persistence evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: cleanup-policy-persistence
+          path: ${{ runner.temp }}/cleanup-policy-evidence/
+          if-no-files-found: ignore
+          retention-days: 3
 
   # ──────────────────────────────────────────────
   # Python Lint & Type Check
@@ -117,28 +521,33 @@ jobs:
     timeout-minutes: 10
 
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Set up Python 3.14
-        uses: actions/setup-python@v7
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: '3.14'
           cache: 'pip'
 
-      - name: Install dependencies
+      - name: Install locked typing dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install -r requirements.txt
-          pip install ruff mypy
+          python -m pip install uv==0.11.6
+          uv lock --check
+          uv sync --locked --all-groups --reinstall-package streamvault
 
       - name: Lint Python code
-        run: ruff check app/
+        run: uv run ruff check app/
 
       - name: Check Python formatting
-        run: ruff format --check app/
+        # Keep the untouched legacy application on its existing formatter
+        # contract until its own modernization phase; packaging code targets 3.14.
+        run: uv run ruff format --check --target-version py313 app/
 
       - name: Type check Python code
-        run: mypy app/ --ignore-missing-imports || true
+        # The modernized surface is a bounded real gate. Legacy modules remain
+        # outside this target until their SQLAlchemy typing migration lands.
+        run: uv run mypy
 
   # ──────────────────────────────────────────────
   # Integration Tests (Docker)
@@ -150,13 +559,17 @@ jobs:
     timeout-minutes: 25
 
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v4
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+
+      - name: Capture immutable image identity
+        id: image-identity
+        run: printf 'build-date=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
 
       - name: Build Docker image
-        uses: docker/build-push-action@v7
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
         with:
           context: .
           file: docker/Dockerfile
@@ -164,54 +577,22 @@ jobs:
           push: false
           load: true
           tags: streamvault:test
+          build-args: |
+            VERSION=0.0.0-dev.ci
+            BRANCH=${{ github.head_ref || github.ref_name }}
+            COMMIT_SHA=${{ github.event.pull_request.head.sha || github.sha }}
+            BUILD_DATE=${{ steps.image-identity.outputs.build-date }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+          no-cache-filters: base,runtime
 
-      - name: Run integration tests
-        run: |
-          # Run container in background
-          docker run -d --name streamvault-test \
-            -p 7000:7000 \
-            -e DATABASE_URL=sqlite:///./test.db \
-            -e TWITCH_APP_ID=ci_test_placeholder \
-            -e TWITCH_APP_SECRET=ci_test_placeholder \
-            -e BASE_URL=http://localhost:7000 \
-            streamvault:test
-
-          # Wait for container to be healthy with retries
-          echo "Waiting for container to be ready..."
-          for i in {1..30}; do
-            if curl -sf http://localhost:7000/api/health/live > /dev/null 2>&1; then
-              echo "✅ StreamVault is ready!"
-              break
-            fi
-            echo "Attempt $i/30 - waiting..."
-            sleep 2
-          done
-
-          # Show container logs for debugging
-          echo "=== Container logs ==="
-          docker logs streamvault-test 2>&1 | tail -50
-          echo "======================"
-
-          # Test health endpoint
-          echo "🔍 Testing health endpoint..."
-          curl -f http://localhost:7000/api/health/live || echo "⚠️ Health endpoint not responding"
-
-          # Test frontend serves correctly
-          echo "🔍 Testing frontend..."
-          curl -sf http://localhost:7000/ > /dev/null && echo "✅ Frontend is serving" || echo "⚠️ Frontend not serving"
-
-          # Clean up
-          docker stop streamvault-test
-          docker rm streamvault-test
-
-      - name: Clean up
-        if: always()
-        run: |
-          docker stop streamvault-test 2>/dev/null || true
-          docker rm streamvault-test 2>/dev/null || true
-          docker rmi streamvault:test 2>/dev/null || true
+      - name: Test fresh PostgreSQL migrations, restart, and HTTP surface
+        run: bash tests/run_fresh_postgres_proxy_migrations.sh streamvault:test
+        env:
+          STREAMVAULT_EXPECTED_VERSION: 0.0.0-dev.ci
+          STREAMVAULT_EXPECTED_BRANCH: ${{ github.head_ref || github.ref_name }}
+          STREAMVAULT_EXPECTED_COMMIT_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          STREAMVAULT_EXPECTED_BUILD_DATE: ${{ steps.image-identity.outputs.build-date }}
 
   # ──────────────────────────────────────────────
   # Quick Security Scan (inline, for fast feedback)
@@ -225,16 +606,16 @@ jobs:
       contents: read
 
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Set up Python 3.14
-        uses: actions/setup-python@v7
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: '3.14'
           cache: 'pip'
 
       - name: Run Trivy filesystem scanner
-        uses: aquasecurity/trivy-action@master
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         env:
           TRIVY_DB_REPOSITORY: 'ghcr.io/aquasecurity/trivy-db:2'
           TRIVY_JAVA_DB_REPOSITORY: 'ghcr.io/aquasecurity/trivy-java-db:1'
@@ -244,29 +625,38 @@ jobs:
           format: 'sarif'
           output: 'trivy-results.sarif'
           severity: 'CRITICAL,HIGH'
-          exit-code: '0'
-        continue-on-error: true
+          exit-code: '1'
 
       - name: Upload Trivy scan results
-        uses: github/codeql-action/upload-sarif@v4.37.8
+        uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
         if: always() && hashFiles('trivy-results.sarif') != ''
         with:
           sarif_file: 'trivy-results.sarif'
           category: 'trivy-filesystem'
         continue-on-error: true
 
+      - name: Retain Trivy SARIF for diagnosis
+        if: always() && hashFiles('trivy-results.sarif') != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: trivy-filesystem-results
+          path: trivy-results.sarif
+          retention-days: 30
+
       - name: Python dependency security check
         run: |
           python -m pip install --upgrade pip
-          pip install safety bandit
+          python -m pip install uv==0.11.6
+          uv lock --check
+          uv sync --locked --all-groups --reinstall-package streamvault
 
-          echo "🔍 Running safety check on dependencies..."
-          safety check -r requirements.txt || true
+          echo "Running dependency audit..."
+          uv run pip-audit -r requirements.txt
 
-          echo "🔍 Running bandit static analysis..."
-          bandit -r app/ -ll --exclude app/__pycache__,app/frontend || true
+          echo "Running bandit static analysis..."
+          uv run bandit -r app/ -ll -iii --exclude app/__pycache__,app/frontend
 
       - name: Node dependency audit
         working-directory: app/frontend
         run: |
-          npm audit --audit-level high || true
+          bash ../../scripts/ci/npm-audit-with-retry.sh

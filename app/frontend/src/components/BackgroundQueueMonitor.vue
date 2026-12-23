@@ -2,12 +2,13 @@
   <div class="background-queue-monitor">
     <!-- Queue Status Indicator -->
     <button
+      v-if="!inline"
       type="button"
       class="queue-status-indicator"
-      :aria-label="`Open background queue, ${combinedActiveTasks.length} active ${combinedActiveTasks.length === 1 ? 'job' : 'jobs'}`"
+      :aria-label="combinedDataAvailable ? `Open background queue, Queue ${combinedActiveTasks.length} active ${combinedActiveTasks.length === 1 ? 'job' : 'jobs'}` : 'Open background queue, status unavailable'"
       aria-haspopup="dialog"
       :aria-expanded="showPanel"
-      aria-controls="background-queue-panel"
+      :aria-controls="panelId"
       @click.stop="togglePanel"
     >
       <svg class="queue-icon" aria-hidden="true">
@@ -15,44 +16,65 @@
       </svg>
 
       <div class="queue-info">
-        <span class="queue-label">Queue</span>
-        <span class="queue-count">{{ combinedActiveTasks.length }}</span>
+        <span class="queue-label">{{ 'Queue ' }}</span>
+        <span class="queue-count">{{ combinedDataAvailable ? combinedActiveTasks.length : '?' }}</span>
       </div>
+      <span v-if="snapshotsStale">Outdated</span>
 
       <!-- Progress Bar -->
-      <div v-if="hasActiveTasks" class="progress-bar">
+      <div v-if="combinedDataAvailable && hasActiveTasks" class="progress-bar">
         <div class="progress-fill" :style="{ width: `${totalProgress}%` }"></div>
       </div>
     </button>
 
     <!-- Teleport to body so panel isn't trapped inside scoped component -->
-    <Teleport to="body">
+    <Teleport to="body" :disabled="inline">
     <!-- Backdrop for panel -->
     <Transition name="fade">
-      <div v-if="showPanel" class="glass-popup-backdrop" @click="togglePanel"></div>
+      <div v-if="showPanel" ref="backdrop" class="glass-popup-backdrop" @click="togglePanel"></div>
     </Transition>
 
     <!-- Expandable Panel -->
     <Transition name="slide-down">
       <div
-        v-if="showPanel"
-        id="background-queue-panel"
-        class="glass-popup-panel queue-panel"
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby="background-queue-title"
-        tabindex="-1"
+        v-if="inline || showPanel"
+        :id="panelId"
+        ref="panelRef"
+        :class="inline ? 'queue-activity' : 'glass-popup-panel queue-panel'"
+        :role="inline ? 'region' : 'dialog'"
+        :aria-modal="inline ? undefined : true"
+        :aria-labelledby="titleId"
+        :tabindex="inline ? undefined : -1"
         @click.stop
-        @keydown.esc="closePanel"
       >
-      <div class="glass-popup-header">
-        <h3 id="background-queue-title">Background Queue</h3>
-        <button @click="closePanel" class="glass-btn-icon" aria-label="Close background queue">
+      <div :class="inline ? 'queue-section-header' : 'glass-popup-header'">
+        <h2 :id="titleId">Background Queue</h2>
+        <router-link v-if="!inline" to="/activity" @click="closePanel()">Vollständige Aktivität</router-link>
+        <button v-if="!inline" @click="closePanel()" class="glass-btn-icon" aria-label="Close background queue">
           <svg><use href="#icon-x" /></svg>
         </button>
       </div>
 
-      <div class="glass-popup-content panel-content">
+      <div class="panel-content" :class="{ 'glass-popup-content': !inline }">
+        <p v-if="snapshotsStale" role="status">Recording status may be outdated while current server data is unavailable.</p>
+        <div v-if="isLoading" class="queue-state" role="status" aria-live="polite">
+          <span class="queue-state-spinner" aria-hidden="true"></span>
+          <span>Loading background jobs…</span>
+        </div>
+        <div v-else-if="!dataAvailable" class="queue-state queue-state-error" role="alert">
+          <span>Background queue updates are unavailable.</span>
+          <span v-if="error">{{ error }}</span>
+          <button type="button" class="glass-btn-text" @click="forceRefreshFromAPI">Retry</button>
+        </div>
+
+        <template v-else>
+        <div v-if="connectionStatus !== 'connected'" class="queue-state" role="status" aria-live="polite">
+          <span>Live updates unavailable. Showing loaded queue data.</span>
+          <button type="button" class="glass-btn-text" @click="forceRefreshFromAPI">Retry</button>
+        </div>
+        <div v-if="error" class="queue-state queue-state-error" role="alert">
+          <span>{{ error }}</span>
+        </div>
         <!-- Queue Statistics -->
         <div class="stats-section">
           <div class="stat-item">
@@ -75,9 +97,9 @@
 
         <!-- Active Tasks -->
     <div v-if="hasActiveTasks" class="active-tasks-section">
-          <h4>Active Tasks</h4>
+          <h3>Active Tasks</h3>
           <div class="task-list">
-      <div v-for="task in combinedActiveTasks" :key="task.id" class="task-item status-border status-border-primary">
+      <div v-for="task in (inline ? combinedActiveTasks : combinedActiveTasks.slice(0, 3))" :key="task.id" class="task-item status-border status-border-primary">
               <div class="task-header">
                 <span class="task-type">{{ formatTaskType(task.task_type, task) }}</span>
                 <span class="task-streamer">{{ getStreamerName(task) }}</span>
@@ -109,9 +131,9 @@
 
         <!-- Recent Tasks -->
         <div v-if="recentTasks.length > 0" class="recent-tasks-section">
-          <h4>Recent Tasks</h4>
+          <h3>Recent Tasks</h3>
           <div class="task-list">
-            <div v-for="task in recentTasks.slice(0, 10)" :key="task.id" class="task-item status-border" :class="getStatusBorderClass(task.status)">
+            <div v-for="task in (inline ? recentTasks : recentTasks.slice(0, 3))" :key="task.id" class="task-item status-border" :class="getStatusBorderClass(task.status)">
               <div class="task-header">
                 <span class="task-type">{{ formatTaskType(task.task_type, task) }}</span>
                 <span class="task-streamer">{{ getStreamerName(task) }}</span>
@@ -135,6 +157,7 @@
         <div v-if="!hasActiveTasks && recentTasks.length === 0" class="no-tasks">
           <p>No background tasks running</p>
         </div>
+        </template>
       </div>
     </div>
     </Transition>
@@ -143,9 +166,12 @@
 </template>
 
 <script setup lang="ts">
-import { ref, computed } from 'vue'
+import { computed, ref, useId } from 'vue'
 import { useBackgroundQueue } from '@/composables/useBackgroundQueue'
 import { useSystemAndRecordingStatus } from '@/composables/useSystemAndRecordingStatus'
+import { useModal } from '@/composables/useModal'
+
+const props = defineProps<{ inline?: boolean }>()
 
 // Constants
 // INCREASED: 24 hours to support long streams (marathons, etc.)
@@ -159,15 +185,26 @@ const {
   recentTasks,
   isLoading,
   connectionStatus,
+  dataAvailable,
+  error,
   forceRefreshFromAPI,
-  cancelStreamTasks: _cancelStreamTasks
 } = useBackgroundQueue()
 
 // Also track active recordings (they may not appear as queue tasks)
-const { activeRecordings } = useSystemAndRecordingStatus()
+const { activeRecordings, snapshotsStale } = useSystemAndRecordingStatus()
+const combinedDataAvailable = computed(() => dataAvailable.value && !snapshotsStale.value)
 
 // UI State
-const showPanel = ref(false)
+const panelRef = ref<HTMLElement | null>(null)
+const backdrop = ref<HTMLElement | null>(null)
+const instanceId = useId().replace(/:/g, '')
+const panelId = `background-queue-panel-${instanceId}`
+const titleId = `background-queue-title-${instanceId}`
+// The full activity is an ordinary region, never a second modal owner.
+const modal = props.inline ? undefined : useModal(panelRef, { backdrop })
+const showPanel = modal?.isOpen ?? ref(false)
+const openPanel = () => modal?.open()
+const closePanel = () => modal?.close()
 
 // Additional computed properties
 // Helper to decide if a task should be treated as "active" in the UI
@@ -203,7 +240,7 @@ const combinedActiveTasks = computed(() => {
       const recordingAge = Date.now() - new Date(rec.started_at).getTime()
       const maxAge = STALE_RECORDING_THRESHOLD_HOURS * 60 * 60 * 1000 // Convert hours to milliseconds
       if (recordingAge > maxAge) {
-        console.debug(`Filtering out stale recording ${rec.id} (age: ${Math.round(recordingAge / 3600000)}h)`)
+        if (import.meta.env.DEV) console.debug(`Filtering out stale recording ${rec.id} (age: ${Math.round(recordingAge / 3600000)}h)`)
         continue
       }
     }
@@ -235,38 +272,21 @@ const combinedActiveTasks = computed(() => {
 })
 
 const hasActiveTasks = computed(() => combinedActiveTasks.value.length > 0)
-const isConnected = computed(() => connectionStatus === 'connected')
+
 
 const totalProgress = computed(() => {
-  if (!hasActiveTasks.value) return 0
-
   const valid = combinedActiveTasks.value.filter(t => typeof t.progress === 'number')
-  if (valid.length === 0) return 0
-  const total = valid.reduce((sum, task) => sum + (task.progress || 0), 0)
-  return Math.round(total / valid.length)
+  return valid.length
+    ? Math.round(valid.reduce((sum, task) => sum + (task.progress || 0), 0) / valid.length)
+    : 0
 })
 
-const _statusIconClass = computed(() => {
-  if (isLoading.value) return 'status-loading'
-  if (!isConnected.value) return 'status-error'
-  if (queueStats.value.failed_tasks > 0) return 'status-error'
-  if (hasActiveTasks.value) return 'status-active'
-  return 'status-idle'
-})
-
-const closePanel = () => {
-  showPanel.value = false
-  document.body.style.overflow = ''
-}
 
 const togglePanel = () => {
-  showPanel.value = !showPanel.value
-
-  // Lock/unlock body scroll when panel is open on mobile
-  document.body.style.overflow = showPanel.value ? 'hidden' : ''
-
-  // Refresh data when panel is opened
   if (showPanel.value) {
+    closePanel()
+  } else {
+    openPanel()
     forceRefreshFromAPI() // Force refresh via API fallback
   }
 }
@@ -316,14 +336,7 @@ const getStreamerName = (task: any) => {
 }
 
 const getStatusClass = (status: string) => {
-  const classes: Record<string, string> = {
-    'pending': 'status-pending',
-    'running': 'status-running',
-    'completed': 'status-completed',
-    'failed': 'status-failed',
-    'retrying': 'status-retrying'
-  }
-  return classes[status] || 'status-unknown'
+  return `status-${['pending', 'running', 'completed', 'failed', 'retrying'].includes(status) ? status : 'unknown'}`
 }
 
 // Map status to border class
@@ -338,8 +351,7 @@ const formatTime = (timestamp?: string) => {
   if (!timestamp) return ''
 
   const date = new Date(timestamp)
-  const now = new Date()
-  const diff = now.getTime() - date.getTime()
+  const diff = Date.now() - date.getTime()
 
   if (diff < 60000) return 'just now'
   if (diff < 3600000) return `${Math.round(diff / 60000)}m ago`
@@ -360,18 +372,30 @@ defineExpose({ togglePanel, taskCount: combinedActiveTasks })
   position: relative;
 }
 
+.queue-activity {
+  padding: var(--spacing-4);
+  margin-bottom: var(--spacing-6);
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-lg);
+  background: var(--sv-cmp-panel-background);
+  overflow-wrap: anywhere;
+}
+
+.queue-section-header h2 {
+  margin: 0 0 var(--spacing-4);
+  font-size: var(--text-xl);
+}
+
 .queue-status-indicator {
   display: flex;
   align-items: center;
   gap: var(--spacing-2);
   padding: var(--spacing-2);
-  background: transparent;
+  background: var(--sv-cmp-panel-background);
   border-radius: var(--radius-full);
   cursor: pointer;
   transition: all var(--duration-200) var(--ease-out);
-  backdrop-filter: blur(var(--glass-blur-sm));
-  -webkit-backdrop-filter: blur(var(--glass-blur-sm));
-  border: 1px solid transparent;
+  border: 1px solid var(--sv-cmp-panel-border);
   min-height: 44px;
   min-width: 44px;
   color: var(--text-secondary);
@@ -379,8 +403,8 @@ defineExpose({ togglePanel, taskCount: combinedActiveTasks })
 }
 
 .queue-status-indicator:hover {
-  background: var(--glass-bg-subtle);
-  border-color: var(--glass-border);
+  background: var(--sv-sem-surface-raised);
+  border-color: var(--sv-sem-border-strong);
   color: var(--text-primary);
 }
 
@@ -462,6 +486,42 @@ defineExpose({ togglePanel, taskCount: combinedActiveTasks })
   // Additional content styling beyond shared .glass-popup-content
 }
 
+.queue-state {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--spacing-3);
+  min-height: 44px;
+  color: var(--text-secondary);
+}
+
+.queue-state-error {
+  color: var(--danger-color);
+
+  button {
+    flex-shrink: 0;
+    white-space: nowrap;
+  }
+}
+
+.queue-state-spinner {
+  width: 16px;
+  height: 16px;
+  flex: 0 0 auto;
+  border: 2px solid var(--border-color);
+  border-top-color: var(--primary-color);
+  border-radius: 50%;
+  animation: queue-spin 0.8s linear infinite;
+}
+
+@keyframes queue-spin {
+  to { transform: rotate(360deg); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .queue-state-spinner { animation: none; }
+}
+
 .stats-section {
   display: grid;
   grid-template-columns: repeat(2, 1fr);
@@ -529,8 +589,8 @@ defineExpose({ togglePanel, taskCount: combinedActiveTasks })
   }
 }
 
-.active-tasks-section h4,
-.recent-tasks-section h4 {
+.active-tasks-section h3,
+.recent-tasks-section h3 {
   margin: 0 0 16px 0;
   color: var(--text-primary);
   font-size: 16px;
@@ -540,12 +600,12 @@ defineExpose({ togglePanel, taskCount: combinedActiveTasks })
   gap: 8px;
 }
 
-.active-tasks-section h4::before {
+.active-tasks-section h3::before {
   content: "⚡";
   color: var(--info-color);
 }
 
-.recent-tasks-section h4::before {
+.recent-tasks-section h3::before {
   content: "📝";
   color: var(--text-secondary);
 }

@@ -29,20 +29,47 @@ import uuid
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Dict, Optional, Set
+from tempfile import TemporaryDirectory
+from typing import TYPE_CHECKING, Dict, Optional, Set, TypedDict
+from collections.abc import Callable
+from sqlalchemy.orm import Session
+from app.config.settings import Settings
 
 from app.database import SessionLocal
-from app.services.proxy.proxy_health_service import proxy_health_service
+from app.models import GlobalSettings
+from app.services.proxy.proxy_health_service import (
+    ProxyHealthService,
+    proxy_health_service,
+)
 from app.services.system.twitch_token_service import TwitchTokenService
+from app.services.system.supervisor import TaskSupervisor, _TrackedProcess
 from app.services.twitch_upstream_coordinator import (
     AUTHENTICATED_TWITCH_ACCOUNT,
     TwitchUpstreamConflict,
+    TwitchUpstreamCoordinator,
+    ProcessIdentity,
     twitch_upstream_coordinator,
 )
-from app.utils.security import sanitize_proxy_url_for_logging
+from app.utils.process_output import BoundedStreamlinkOutput
+from app.utils.security import (
+    get_streamlink_command_secret_values,
+    sanitize_proxy_url_for_logging,
+)
 from app.utils.streamlink_utils import _add_proxy_settings
+from app.utils.async_db_utils import run_in_thread_pool
 
 logger = logging.getLogger("streamvault")
+
+if TYPE_CHECKING:
+
+    class LiveStopAuthorization(TypedDict):
+        channel_key: str | None
+        generation: int
+        process_pid: int
+        process_group_id: int | None
+        process_start_fingerprint: str | None
+        expected_purpose: str
+        requesting_owner_user_id: int | None
 
 
 @dataclass(frozen=True)
@@ -95,8 +122,9 @@ class LiveStreamSession:
         self.created_at = datetime.utcnow()
         self.last_accessed = datetime.utcnow()
         self.is_active = True
+        self._stop_lock = asyncio.Lock()
 
-    def touch(self):
+    def touch(self) -> None:
         """Update last accessed timestamp"""
         self.last_accessed = datetime.utcnow()
 
@@ -106,7 +134,11 @@ class LiveStreamSession:
 
     def validate_playback_token(self, token: Optional[str]) -> bool:
         """Validate the bearer token used by native HLS/video requests."""
-        return bool(token) and secrets.compare_digest(token, self.playback_token)
+        return (
+            bool(token)
+            and token is not None
+            and secrets.compare_digest(token, self.playback_token)
+        )
 
     def is_expired(self, timeout_seconds: int = 60) -> bool:
         """Check if session has timed out due to inactivity"""
@@ -130,43 +162,99 @@ class LiveStreamingService:
     # Playlist window size (number of segments)
     HLS_LIST_SIZE = 10
 
-    def __init__(self, coordinator=None, output_root=None):
+    def __init__(
+        self,
+        coordinator: TwitchUpstreamCoordinator | None = None,
+        output_root: str | Path | None = None,
+        supervisor: TaskSupervisor | None = None,
+        *,
+        session_factory: Callable[[], Session] | None = None,
+        settings: Settings | None = None,
+        token_service: TwitchTokenService | None = None,
+        proxy_service: ProxyHealthService | None = None,
+        config_path: str = "/app/config/streamlink/config.twitch",
+    ):
         self.sessions: Dict[str, LiveStreamSession] = {}
         self.user_sessions: Dict[str, Set[str]] = {}  # user_id -> set of session_ids
-        self._cleanup_task: Optional[asyncio.Task] = None
+        self._cleanup_task: Optional[asyncio.Task[None]] = None
         self._lock = asyncio.Lock()
         self._coordinator = coordinator or twitch_upstream_coordinator
-        self._output_root = Path(output_root or "/tmp/streamvault-live")
-        self._pending_starts: Dict[tuple, asyncio.Future] = {}
+        self._output_root: Path | None = Path(output_root) if output_root else None
+        self._temporary_output: TemporaryDirectory[str] | None = None
+        self._pending_starts: Dict[
+            tuple[str, int | None, str | None], asyncio.Future[LiveStreamStartResult]
+        ] = {}
+        self._streamlink_output_secrets: dict[
+            asyncio.subprocess.Process, tuple[str, ...]
+        ] = {}
+        self._supervisor = supervisor or TaskSupervisor("live-streaming")
+        self._session_factory = session_factory
+        self._settings = settings
+        self._token_service = token_service
+        self._owns_token_service = False
+        self._proxy_service = proxy_service
+        self._config_path = config_path
 
-    async def start(self):
+    async def start(self) -> None:
         """Start the background cleanup task"""
+        if self._supervisor.closed:
+            self._supervisor = TaskSupervisor("live-streaming")
+        await self._get_output_root()
         if self._cleanup_task is None or self._cleanup_task.done():
-            self._cleanup_task = asyncio.create_task(self._cleanup_loop())
+            self._cleanup_task = self._supervisor.create_task(
+                "cleanup-loop", self._cleanup_loop()
+            )
             logger.info("Live streaming cleanup task started")
 
-    async def stop(self):
+    async def stop(self) -> None:
         """Stop all active streams and cleanup task"""
-        if self._cleanup_task and not self._cleanup_task.done():
-            self._cleanup_task.cancel()
-            try:
-                await self._cleanup_task
-            except asyncio.CancelledError:
-                pass
-
         # Stop all active sessions
         async with self._lock:
-            session_ids = list(self.sessions.keys())
+            sessions = tuple(self.sessions.items())
 
-        for session_id in session_ids:
+        for session_id, session in sessions:
             try:
-                await self.stop_stream(session_id)
-            except PermissionError:
+                await self._stop_monitored_session(
+                    session_id, session, leader_exited=False
+                )
+            except TwitchUpstreamStopForbidden:
                 logger.warning(
                     "[LIVE] Session %s was fenced during shutdown", session_id
                 )
+                session.is_active = False
+                await self._stop_monitored_session(
+                    session_id, session, leader_exited=False
+                )
+
+        await self._supervisor.shutdown()
+        if self._owns_token_service and self._token_service is not None:
+            await self._token_service.close()
+            self._token_service = None
+        async with self._lock:
+            await run_in_thread_pool(self._cleanup_output_root)
 
         logger.info("Live streaming service stopped")
+
+    def _initialize_output_root(self) -> Path:
+        if self._output_root is None:
+            self._temporary_output = TemporaryDirectory(prefix="streamvault-live-")
+            self._output_root = Path(self._temporary_output.name)
+        return self._output_root
+
+    async def _get_output_root(self) -> Path:
+        async with self._lock:
+            if self._supervisor.closed:
+                raise RuntimeError("Live streaming service is stopped")
+            if self._output_root is not None:
+                return self._output_root
+            # Publish ownership inside the drained worker, even if startup is cancelled.
+            return await run_in_thread_pool(self._initialize_output_root)
+
+    def _cleanup_output_root(self) -> None:
+        if self._temporary_output is not None:
+            self._temporary_output.cleanup()
+            self._temporary_output = None
+            self._output_root = None
 
     async def start_stream(
         self,
@@ -253,6 +341,8 @@ class LiveStreamingService:
             raise RuntimeError(
                 f"FFmpeg not found at '{ffmpeg_bin}'. Live streaming unavailable."
             )
+        output_root = await self._get_output_root()
+        temporary_output = self._temporary_output
 
         # Generate unique session ID
         session_id = str(uuid.uuid4())[:8]
@@ -266,7 +356,11 @@ class LiveStreamingService:
             live_session_id=session_id,
         )
         if reservation.live_session_id != session_id:
-            existing = self.sessions.get(reservation.live_session_id)
+            existing = (
+                self.sessions.get(reservation.live_session_id)
+                if reservation.live_session_id is not None
+                else None
+            )
             if existing and existing.is_active:
                 return LiveStreamStartResult(existing.session_id, True)
             raise TwitchUpstreamConflict(
@@ -276,15 +370,26 @@ class LiveStreamingService:
             )
 
         # Create output directory for HLS segments
-        output_dir = self._output_root / session_id
+        output_dir = output_root / session_id
 
         streamlink_process = None
         streamlink_identity = None
         ffmpeg_process = None
         ffmpeg_identity = None
         active_lease = None
-        try:
+        directory_created = False
+
+        def create_output_directory() -> None:
+            nonlocal directory_created
             output_dir.mkdir(parents=True, exist_ok=True)
+            directory_created = True
+
+        try:
+            async with self._lock:
+                # Reservation may have awaited beyond shutdown and root cleanup.
+                if self._supervisor.closed:
+                    raise RuntimeError("Live streaming service is stopped")
+                await run_in_thread_pool(create_output_directory)
             # Get fresh OAuth token and proxy settings
             streamlink_cmd = await self._build_streamlink_command(
                 streamer_name,
@@ -318,22 +423,71 @@ class LiveStreamingService:
             except asyncio.CancelledError:
                 ffmpeg_identity = await identity_task
                 raise
+            self._supervisor.track_process(
+                f"{session_id}:ffmpeg",
+                ffmpeg_process,
+                reaper=lambda timeout: self._reap_process(
+                    ffmpeg_process,
+                    process_group_id=ffmpeg_identity.process_group_id,
+                    process_start_fingerprint=ffmpeg_identity.fingerprint,
+                    timeout=timeout,
+                ),
+            )
 
             # Start Streamlink with stdout captured
-            streamlink_process = await asyncio.create_subprocess_exec(
+            spawned_streamlink_process = await asyncio.create_subprocess_exec(
                 *streamlink_cmd,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
                 start_new_session=True,
             )
+            streamlink_process = spawned_streamlink_process
+            self._streamlink_output_secrets[streamlink_process] = (
+                get_streamlink_command_secret_values(streamlink_cmd)
+            )
             identity_task = asyncio.create_task(
                 self._coordinator.inspect_process_identity(streamlink_process.pid)
             )
             try:
-                streamlink_identity = await asyncio.shield(identity_task)
+                inspected_streamlink_identity = await asyncio.shield(identity_task)
             except asyncio.CancelledError:
                 streamlink_identity = await identity_task
                 raise
+            streamlink_identity = inspected_streamlink_identity
+
+            async def reap_owned_streamlink(
+                timeout: float,
+                process: asyncio.subprocess.Process = spawned_streamlink_process,
+                identity: ProcessIdentity = inspected_streamlink_identity,
+            ) -> bool:
+                if process.returncode is None:
+                    try:
+                        await self._coordinator.assert_local_process_cleanup_authorized(
+                            channel_key=channel_key,
+                            generation=reservation.generation,
+                            process_pid=process.pid,
+                            process_group_id=identity.process_group_id,
+                            process_start_fingerprint=identity.fingerprint,
+                            expected_purpose="LIVE",
+                            requesting_owner_user_id=int(user_id)
+                            if user_id is not None
+                            else None,
+                            expected_live_session_id=session_id,
+                        )
+                    except Exception:
+                        return False
+                return await self._reap_process(
+                    process,
+                    process_group_id=identity.process_group_id,
+                    process_start_fingerprint=identity.fingerprint,
+                    timeout=timeout,
+                )
+
+            self._supervisor.track_process(
+                f"{session_id}:streamlink",
+                streamlink_process,
+                reaper=reap_owned_streamlink,
+            )
             activation = asyncio.create_task(
                 self._coordinator.activate(
                     channel_key=channel_key,
@@ -351,16 +505,19 @@ class LiveStreamingService:
                 raise
 
             # Start background stderr loggers so we can diagnose failures
-            asyncio.create_task(
-                self._log_stderr(streamlink_process, f"streamlink-{session_id}")
+            self._supervisor.create_task(
+                f"{session_id}:streamlink-stderr",
+                self._log_stderr(streamlink_process, f"streamlink-{session_id}"),
             )
-            asyncio.create_task(
-                self._log_stderr(ffmpeg_process, f"ffmpeg-{session_id}")
+            self._supervisor.create_task(
+                f"{session_id}:ffmpeg-stderr",
+                self._log_stderr(ffmpeg_process, f"ffmpeg-{session_id}"),
             )
 
             # Start piping data from streamlink stdout -> ffmpeg stdin
-            asyncio.create_task(
-                self._pipe_streamlink_to_ffmpeg(streamlink_process, ffmpeg_process)
+            self._supervisor.create_task(
+                f"{session_id}:media-pipe",
+                self._pipe_streamlink_to_ffmpeg(streamlink_process, ffmpeg_process),
             )
 
             # Wait for the HLS playlist to appear (with timeout)
@@ -420,14 +577,20 @@ class LiveStreamingService:
                     self.user_sessions[user_id].add(session_id)
 
             # Start background monitoring
-            asyncio.create_task(self._monitor_session(session_id))
+            self._supervisor.create_task(
+                f"{session_id}:monitor", self._monitor_session(session_id)
+            )
 
             logger.info(f"[LIVE] Session {session_id} started successfully")
             return LiveStreamStartResult(session_id, False)
 
         except BaseException:
             authorized = active_lease is None
-            if active_lease is not None:
+            if (
+                active_lease is not None
+                and streamlink_process is not None
+                and streamlink_identity is not None
+            ):
                 try:
                     await self._coordinator.assert_stop_authorized(
                         channel_key=channel_key,
@@ -457,7 +620,9 @@ class LiveStreamingService:
                         getattr(
                             active_lease,
                             "process_group_id",
-                            streamlink_identity.process_group_id,
+                            streamlink_identity.process_group_id
+                            if streamlink_identity is not None
+                            else None,
                         )
                         if active_lease is not None
                         else getattr(streamlink_identity, "process_group_id", None)
@@ -466,7 +631,9 @@ class LiveStreamingService:
                         getattr(
                             active_lease,
                             "process_start_fingerprint",
-                            streamlink_identity.fingerprint,
+                            streamlink_identity.fingerprint
+                            if streamlink_identity is not None
+                            else None,
                         )
                         if active_lease is not None
                         else getattr(streamlink_identity, "fingerprint", None)
@@ -483,13 +650,27 @@ class LiveStreamingService:
                     ffmpeg_identity.fingerprint if ffmpeg_identity is not None else None
                 ),
             )
+            if streamlink_reaped:
+                await self._supervisor.release_process(f"{session_id}:streamlink")
+            if ffmpeg_reaped:
+                await self._supervisor.release_process(f"{session_id}:ffmpeg")
             if streamlink_reaped and ffmpeg_reaped:
                 await self._coordinator.release(
                     channel_key=channel_key,
                     generation=reservation.generation,
                     reason="live_start_failed",
                 )
-            shutil.rmtree(output_dir, ignore_errors=True)
+            if streamlink_process is not None:
+                self._streamlink_output_secrets.pop(streamlink_process, None)
+            if directory_created:
+                async with self._lock:
+                    if (
+                        temporary_output is None
+                        or self._temporary_output is temporary_output
+                    ):
+                        await run_in_thread_pool(
+                            shutil.rmtree, output_dir, ignore_errors=True
+                        )
             raise
 
     async def _stop_existing_user_streams(
@@ -514,12 +695,18 @@ class LiveStreamingService:
             )
             await self.stop_stream(session_id)
 
-    async def _wait_for_playlist(self, playlist_path: Path, timeout: int = 15) -> bool:
+    async def _wait_for_playlist(
+        self, playlist_path: Path, timeout: float = 15
+    ) -> bool:
         """Poll until the HLS playlist file exists or timeout is reached."""
+
+        def ready() -> bool:
+            return playlist_path.exists() and playlist_path.stat().st_size > 0
+
         logger.info(f"[LIVE] Waiting for HLS playlist to appear: {playlist_path}")
         deadline = asyncio.get_event_loop().time() + timeout
         while asyncio.get_event_loop().time() < deadline:
-            if playlist_path.exists() and playlist_path.stat().st_size > 0:
+            if await run_in_thread_pool(ready):
                 elapsed = timeout - (deadline - asyncio.get_event_loop().time())
                 logger.info(f"[LIVE] HLS playlist ready after {elapsed:.1f}s")
                 return True
@@ -533,21 +720,22 @@ class LiveStreamingService:
         self,
         process: asyncio.subprocess.Process,
         name: str,
-    ):
+    ) -> None:
         """Read stderr from a subprocess and log it for diagnostics."""
-        if not process.stderr:
-            return
         try:
-            while True:
-                line = await process.stderr.readline()
-                if not line:
-                    break
-                # Drain stderr without copying upstream URLs, headers, or credentials
-                # into application diagnostics.
+            safe_output = await BoundedStreamlinkOutput.drain_reader(
+                process.stderr, self._streamlink_output_secrets.get(process, ())
+            )
+            if safe_output:
+                logger.debug(
+                    "[LIVE][%s] %s", name, safe_output.decode(errors="replace")
+                )
         except Exception as error:
             logger.debug(
                 "[LIVE][%s] stderr logger ended (%s)", name, type(error).__name__
             )
+        finally:
+            self._streamlink_output_secrets.pop(process, None)
 
     async def stop_stream(
         self, session_id: str, requesting_user_id: Optional[str] = None
@@ -587,26 +775,72 @@ class LiveStreamingService:
     ) -> bool:
         async with self._lock:
             session = self.sessions.get(session_id)
-            if not session or not session.is_active:
+            if not session:
                 return False
             if monitored_session is not None and session is not monitored_session:
                 return False
             if requesting_user_id is not None and session.user_id != requesting_user_id:
                 raise TwitchUpstreamStopForbidden("not_lease_owner")
-            session.is_active = False
+        async with session._stop_lock:
+            async with self._lock:
+                if self.sessions.get(session_id) is not session:
+                    return False
+            cleanup = asyncio.create_task(
+                self._finish_session_stop(
+                    session_id,
+                    session,
+                    requesting_user_id,
+                    monitored_session,
+                    leader_exited,
+                    self._supervisor,
+                    {
+                        f"{session_id}:{suffix}": self._supervisor.get_task(
+                            f"{session_id}:{suffix}"
+                        )
+                        for suffix in (
+                            "media-pipe",
+                            "streamlink-stderr",
+                            "ffmpeg-stderr",
+                        )
+                    },
+                    {
+                        f"{session_id}:{suffix}": self._supervisor.get_process(
+                            f"{session_id}:{suffix}"
+                        )
+                        for suffix in ("streamlink", "ffmpeg")
+                    },
+                )
+            )
+            try:
+                return await asyncio.shield(cleanup)
+            except asyncio.CancelledError:
+                await cleanup
+                raise
+
+    async def _finish_session_stop(
+        self,
+        session_id: str,
+        session: LiveStreamSession,
+        requesting_user_id: str | None,
+        monitored_session: LiveStreamSession | None,
+        leader_exited: bool,
+        supervisor: TaskSupervisor,
+        tasks: dict[str, asyncio.Task[None] | None],
+        processes: dict[str, _TrackedProcess | None],
+    ) -> bool:
+        was_active = session.is_active
+        session.is_active = False
+        streamlink_authorized = True
 
         try:
             if session.lease_generation is not None:
-                owner_user_id = (
-                    int(
-                        requesting_user_id
-                        if requesting_user_id is not None
-                        else session.user_id
-                    )
-                    if (requesting_user_id is not None or session.user_id is not None)
-                    else None
+                owner = (
+                    requesting_user_id
+                    if requesting_user_id is not None
+                    else session.user_id
                 )
-                authorization = {
+                owner_user_id = int(owner) if owner is not None else None
+                authorization: LiveStopAuthorization = {
                     "channel_key": session.channel_key,
                     "generation": session.lease_generation,
                     "process_pid": session.streamlink_process.pid,
@@ -615,7 +849,12 @@ class LiveStreamingService:
                     "expected_purpose": "LIVE",
                     "requesting_owner_user_id": owner_user_id,
                 }
-                if leader_exited:
+                if not was_active:
+                    await self._coordinator.assert_local_process_cleanup_authorized(
+                        **authorization,
+                        expected_live_session_id=session_id,
+                    )
+                elif leader_exited:
                     if (
                         monitored_session is None
                         or session.streamlink_process.returncode is None
@@ -628,62 +867,120 @@ class LiveStreamingService:
                 else:
                     await self._coordinator.assert_stop_authorized(**authorization)
         except PermissionError as error:
-            session.is_active = True
-            raise TwitchUpstreamStopForbidden("not_lease_owner") from error
+            if was_active:
+                session.is_active = True
+                raise TwitchUpstreamStopForbidden("not_lease_owner") from error
+            streamlink_authorized = False
+        except Exception:
+            if was_active:
+                session.is_active = True
+                raise
+            streamlink_authorized = False
         except BaseException:
-            session.is_active = True
+            session.is_active = was_active
             raise
 
         logger.info(f"[LIVE] Stopping session {session_id} ({session.streamer_name})")
 
-        streamlink_reaped = await self._reap_process(
+        streamlink_reaped = (
+            streamlink_authorized or session.streamlink_process.returncode is not None
+        ) and await self._reap_process(
             session.streamlink_process,
             process_group_id=session.process_group_id,
             process_start_fingerprint=session.process_start_fingerprint,
+            session=session,
         )
         ffmpeg_reaped = await self._reap_process(
             session.ffmpeg_process,
             process_group_id=session.ffmpeg_process_group_id,
             process_start_fingerprint=session.ffmpeg_process_start_fingerprint,
+            session=session,
         )
-        if not streamlink_reaped or not ffmpeg_reaped:
-            session.is_active = True
+        for name, task in tasks.items():
+            if task is not None:
+                await supervisor.cancel_task(name, expected_task=task)
+        # Only the fenced upstream may be detached without a successful reap.
+        for name, tracked in processes.items():
+            is_upstream = name.endswith(":streamlink")
+            reaped = streamlink_reaped if is_upstream else ffmpeg_reaped
+            if tracked is not None and (reaped or (is_upstream and not was_active)):
+                supervisor.detach_process(name, expected=tracked)
+        if not ffmpeg_reaped or (was_active and not streamlink_reaped):
+            session.is_active = was_active
             raise TwitchUpstreamStopForbidden("process_identity_changed")
 
-        if session.lease_generation is not None:
-            await self._coordinator.release(
-                channel_key=session.channel_key,
-                generation=session.lease_generation,
-                reason="live_stopped",
-            )
+        if (
+            session.lease_generation is not None
+            and streamlink_authorized
+            and streamlink_reaped
+            and ffmpeg_reaped
+        ):
+            if was_active:
+                await self._coordinator.release(
+                    channel_key=session.channel_key,
+                    generation=session.lease_generation,
+                    reason="live_stopped",
+                )
+            else:
+                await self._coordinator.release(
+                    channel_key=session.channel_key,
+                    generation=session.lease_generation,
+                    reason="live_stopped",
+                    expected_process_identity=(
+                        session.streamlink_process.pid,
+                        session.process_group_id,
+                        session.process_start_fingerprint,
+                    ),
+                    expected_live_session_id=session_id,
+                )
 
-        # Cleanup files
-        try:
-            if session.output_dir.exists():
-                shutil.rmtree(session.output_dir, ignore_errors=True)
-                logger.debug(f"[LIVE] Cleaned up output directory for {session_id}")
-        except Exception as e:
-            logger.error(f"[LIVE] Error cleaning up session {session_id}: {e}")
-
-        # Remove from tracking
+        # Cleanup files and maps atomically with respect to replacement publication.
         async with self._lock:
-            if session_id in self.sessions:
+            try:
+                output_shared = any(
+                    other is not session and other.output_dir == session.output_dir
+                    for other in self.sessions.values()
+                )
+                if not output_shared and session.output_dir.exists():
+                    shutil.rmtree(session.output_dir, ignore_errors=True)
+                    logger.debug(f"[LIVE] Cleaned up output directory for {session_id}")
+            except Exception as e:
+                logger.error(f"[LIVE] Error cleaning up session {session_id}: {e}")
+
+            current = self.sessions.get(session_id)
+            if current is session:
                 del self.sessions[session_id]
-            if session.user_id and session.user_id in self.user_sessions:
-                self.user_sessions[session.user_id].discard(session_id)
+            if session.user_id and (
+                current is None
+                or current is session
+                or current.user_id != session.user_id
+            ):
+                self.user_sessions.get(session.user_id, set()).discard(session_id)
 
         logger.info(f"[LIVE] Session {session_id} stopped and cleaned up")
         return True
 
     async def _reap_process(
         self,
-        process,
+        process: asyncio.subprocess.Process | None,
         *,
-        process_group_id=None,
-        process_start_fingerprint=None,
+        process_group_id: int | None = None,
+        process_start_fingerprint: str | None = None,
+        timeout: float = 5.0,
+        session: LiveStreamSession | None = None,
     ) -> bool:
-        if not process or process.returncode is not None:
+        if not process:
             return True
+        if process.returncode is not None:
+            return True
+
+        def protected_by_peer() -> bool:
+            return session is not None and any(
+                other is not session
+                and process.pid
+                in (other.streamlink_process.pid, other.ffmpeg_process.pid)
+                for other in self.sessions.values()
+            )
 
         if process_group_id is None or not process_start_fingerprint:
             return False
@@ -695,15 +992,19 @@ class LiveStreamingService:
             return False
 
         try:
+            if protected_by_peer():
+                return False
             os.killpg(process_group_id, signal.SIGTERM)
             try:
-                await asyncio.wait_for(process.wait(), timeout=5.0)
+                await asyncio.wait_for(process.wait(), timeout=timeout)
             except asyncio.TimeoutError:
                 if not await self._process_identity_matches(
                     process.pid,
                     process_group_id,
                     process_start_fingerprint,
                 ):
+                    return False
+                if protected_by_peer():
                     return False
                 os.killpg(process_group_id, signal.SIGKILL)
                 await process.wait()
@@ -720,9 +1021,9 @@ class LiveStreamingService:
 
     async def _process_identity_matches(
         self,
-        process_pid,
-        process_group_id,
-        process_start_fingerprint,
+        process_pid: int,
+        process_group_id: int,
+        process_start_fingerprint: str,
     ) -> bool:
         try:
             identity = await self._coordinator.inspect_process_identity(process_pid)
@@ -742,7 +1043,7 @@ class LiveStreamingService:
             return session
         return None
 
-    def get_session_status(self, session_id: str) -> Optional[dict]:
+    def get_session_status(self, session_id: str) -> dict[str, str | bool] | None:
         """Get current status of a streaming session"""
         session = self.sessions.get(session_id)
         if not session:
@@ -778,13 +1079,13 @@ class LiveStreamingService:
         quality: str,
         supported_codecs: str = "h264",
         enhanced_quality: bool = False,
-    ) -> list:
+    ) -> list[str]:
         """Build Streamlink command for live streaming (no file output)"""
         normalized_codecs = self._normalize_supported_codecs(supported_codecs)
         cmd = [
             "streamlink",
             "--config",
-            "/app/config/streamlink/config.twitch",
+            self._config_path,
             f"twitch.tv/{streamer_name}",
             quality,
             "--stdout",  # Output to stdout instead of file
@@ -793,31 +1094,54 @@ class LiveStreamingService:
             f"--twitch-supported-codecs={normalized_codecs}",
         ]
 
-        with SessionLocal() as db:
-            if enhanced_quality:
-                token_service = TwitchTokenService(db)
-                oauth_token = await token_service.get_valid_access_token()
-                if oauth_token:
-                    token_header = f"Authorization=OAuth {oauth_token.strip()}"
-                    cmd.append(f"--twitch-api-header={token_header}")
-                    logger.debug("[LIVE] Using OAuth token for enhanced stream")
+        if enhanced_quality:
+            if self._token_service is None:
+                async with self._lock:
+                    if self._token_service is None:
+                        self._token_service = await run_in_thread_pool(
+                            TwitchTokenService,
+                            session_factory=self._session_factory,
+                            settings=self._settings,
+                        )
+                        self._owns_token_service = True
+            oauth_token = await self._token_service.get_valid_access_token()
+            if oauth_token:
+                cmd.append(
+                    f"--twitch-api-header=Authorization=OAuth {oauth_token.strip()}"
+                )
+                logger.debug("[LIVE] Using OAuth token for enhanced stream")
 
-            # Get proxy settings from health service
-            try:
-                proxy_url = await proxy_health_service.get_best_proxy()
-                if proxy_url:
-                    proxy_settings = {"http": proxy_url, "https": proxy_url}
-                    cmd = _add_proxy_settings(cmd, proxy_settings, force_mode=False)
-                    logger.debug(
-                        "[LIVE] Using proxy: %s",
-                        sanitize_proxy_url_for_logging(proxy_url),
+        # Never keep a database transaction across proxy-provider HTTP.
+        proxy_url = None
+        try:
+            proxy_url = await (
+                self._proxy_service or proxy_health_service
+            ).get_best_proxy()
+        except Exception:
+            logger.warning("[LIVE] Could not get proxy")
+        if not proxy_url:
+
+            def load_proxy() -> str | None:
+                with (self._session_factory or SessionLocal)() as db:
+                    row = db.query(GlobalSettings).first()
+                    if row is None:
+                        return None
+                    return (
+                        (row.http_proxy or "").strip()
+                        or (row.https_proxy or "").strip()
+                        or None
                     )
-            except Exception:
-                logger.warning("[LIVE] Could not get proxy")
+
+            proxy_url = await run_in_thread_pool(load_proxy)
+        if proxy_url:
+            cmd = _add_proxy_settings(cmd, {"http": proxy_url}, force_mode=False)
+            logger.debug(
+                "[LIVE] Using proxy: %s", sanitize_proxy_url_for_logging(proxy_url)
+            )
 
         return cmd
 
-    def _build_ffmpeg_command(self, output_dir: Path) -> list:
+    def _build_ffmpeg_command(self, output_dir: Path) -> list[str]:
         """Build FFmpeg command for HLS generation from stdin"""
         ffmpeg_bin = os.environ.get("FFMPEG_PATH") or "ffmpeg"
 
@@ -849,7 +1173,7 @@ class LiveStreamingService:
         self,
         streamlink_process: asyncio.subprocess.Process,
         ffmpeg_process: asyncio.subprocess.Process,
-    ):
+    ) -> None:
         """Pipe data from Streamlink stdout to FFmpeg stdin"""
         try:
             if streamlink_process.stdout and ffmpeg_process.stdin:
@@ -862,8 +1186,11 @@ class LiveStreamingService:
                 ffmpeg_process.stdin.close()
         except Exception as error:
             logger.error("[LIVE] Stream pipe ended (%s)", type(error).__name__)
+        finally:
+            if ffmpeg_process.stdin:
+                ffmpeg_process.stdin.close()
 
-    async def _monitor_session(self, session_id: str):
+    async def _monitor_session(self, session_id: str) -> None:
         """Monitor a session and auto-cleanup if processes die"""
         try:
             session = self.sessions.get(session_id)
@@ -879,6 +1206,12 @@ class LiveStreamingService:
                     )
                     if not heartbeat_ok:
                         session.is_active = False
+                        await self._stop_monitored_session(
+                            session_id,
+                            session,
+                            leader_exited=session.streamlink_process.returncode
+                            is not None,
+                        )
                         break
                 # Check if processes are still running
                 streamlink_done = session.streamlink_process.returncode is not None
@@ -898,11 +1231,13 @@ class LiveStreamingService:
 
                 await asyncio.sleep(2)
 
+        except TwitchUpstreamStopForbidden:
+            logger.warning("[LIVE] Local session cleanup fenced: %s", session_id)
         except Exception as e:
             logger.error(f"[LIVE] Error monitoring session {session_id}: {e}")
             await self.stop_stream(session_id)
 
-    async def _cleanup_loop(self):
+    async def _cleanup_loop(self) -> None:
         """Background task to cleanup expired/inactive sessions"""
         while True:
             try:

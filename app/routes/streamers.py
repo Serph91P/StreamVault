@@ -4,15 +4,20 @@ import os
 from fastapi import APIRouter, Depends, HTTPException, Body
 from fastapi.responses import JSONResponse
 from app.services.streamer_service import StreamerService
-from app.services.unified_image_service import unified_image_service
 from app.services.communication.websocket_manager import (
     websocket_manager,
     emit_toast,
     emit_event,
 )
 from app.events.handler_registry import EventHandlerRegistry
-from app.dependencies import get_streamer_service, get_event_registry
-from app.database import get_db
+from app.dependencies import (
+    require_scopes,
+    require_admin_user,
+    get_streamer_service,
+    get_application_event_registry as get_event_registry,
+    get_image_service,
+)
+from app.dependencies import get_db
 from app.models import (
     Stream,
     Streamer,
@@ -27,8 +32,11 @@ from sqlalchemy.orm import Session, joinedload
 import logging
 from pathlib import Path
 import json
+from pydantic import TypeAdapter, ValidationError
+from app.schemas.recording import MaxStreams
 import re
 from app.utils import async_file
+from app.utils.async_db_utils import run_in_thread_pool
 
 logger = logging.getLogger("streamvault")
 
@@ -240,6 +248,7 @@ def collect_stream_files_for_deletion(
 @router.get("")
 async def get_streamers(
     streamer_service: StreamerService = Depends(get_streamer_service),
+    image_service=Depends(get_image_service),
 ):
     """Get all streamers with their current status
 
@@ -256,6 +265,7 @@ async def get_streamers(
                 "twitch_id": streamer.twitch_id,
                 "username": streamer.username,
                 "display_name": streamer.username,  # Fallback to username if no display_name
+                "description": streamer.description,
                 "is_live": streamer.is_live,
                 "is_recording": streamer.is_recording,
                 "recording_enabled": streamer.recording_enabled,
@@ -270,8 +280,10 @@ async def get_streamers(
                 "last_updated": streamer.last_updated.isoformat()
                 if streamer.last_updated
                 else None,
-                "profile_image_url": unified_image_service.get_profile_image_url(
-                    streamer.id, streamer.profile_image_url
+                "profile_image_url": await run_in_thread_pool(
+                    image_service.get_profile_image_url,
+                    streamer.id,
+                    streamer.profile_image_url,
                 ),
                 "original_profile_image_url": streamer.original_profile_image_url,
                 # Last stream info (shown when offline)
@@ -296,7 +308,9 @@ async def get_streamers(
     return {"streamers": streamers_data}
 
 
-@router.delete("/subscriptions", status_code=200)
+@router.delete(
+    "/subscriptions", status_code=200, dependencies=[Depends(require_admin_user)]
+)
 async def delete_all_subscriptions(
     event_registry: EventHandlerRegistry = Depends(get_event_registry),
 ):
@@ -349,7 +363,7 @@ async def delete_all_subscriptions(
         )
 
 
-@router.post("/resubscribe-all")
+@router.post("/resubscribe-all", dependencies=[Depends(require_admin_user)])
 async def resubscribe_all(
     event_registry: EventHandlerRegistry = Depends(get_event_registry),
     streamer_service: StreamerService = Depends(get_streamer_service),
@@ -506,12 +520,13 @@ async def check_streamer_live_status(
         raise HTTPException(status_code=500, detail="Internal server error")
 
 
-@router.post("/{username}")
+@router.post("/{username}", dependencies=[Depends(require_scopes("recording:write"))])
 async def add_streamer(
     username: str,
     data: Dict[str, Any] = Body(...),
     streamer_service: StreamerService = Depends(get_streamer_service),
     db: Session = Depends(get_db),
+    image_service=Depends(get_image_service),
 ):
     """Add a new streamer with optional recording settings"""
     try:
@@ -570,7 +585,7 @@ async def add_streamer(
             "id": new_streamer.id,
             "username": new_streamer.username,
             "twitch_id": new_streamer.twitch_id,
-            "profile_image_url": unified_image_service.get_profile_image_url(
+            "profile_image_url": image_service.get_profile_image_url(
                 new_streamer.id, new_streamer.profile_image_url
             ),
             "is_live": new_streamer.is_live,
@@ -608,7 +623,9 @@ async def add_streamer(
         raise HTTPException(status_code=500, detail="Internal server error")
 
 
-@router.delete("/{streamer_id}")
+@router.delete(
+    "/{streamer_id}", dependencies=[Depends(require_scopes("recording:write"))]
+)
 async def delete_streamer(
     streamer_id: int,
     delete_recordings: bool = False,
@@ -856,10 +873,11 @@ async def delete_streamer(
 
 
 @router.get("/streamer/{streamer_id}")
-async def get_streamer(
+def get_streamer(
     streamer_id: str,
     streamer_service: StreamerService = Depends(get_streamer_service),
     db: Session = Depends(get_db),
+    image_service=Depends(get_image_service),
 ):
     """Get detailed information about a specific streamer"""
     # Get streamer from database first (exclude test data)
@@ -875,7 +893,7 @@ async def get_streamer(
         raise HTTPException(status_code=404, detail="Streamer not found")
 
     # Get cached profile image URL
-    profile_image_url = unified_image_service.get_profile_image_url(
+    profile_image_url = image_service.get_profile_image_url(
         streamer.id, streamer.profile_image_url
     )
 
@@ -900,7 +918,7 @@ async def get_streamer(
         "username": streamer.username,
         "display_name": streamer.username,  # Fallback to username
         "is_live": streamer.is_live,
-        "is_recording": streamer.is_recording,  # FIXED: Use property that queries Recording table
+        "is_recording": streamer.is_recording,  # Loaded recording-status snapshot.
         # FIXED: Use StreamerRecordingSettings, not auto_record
         "recording_enabled": recording_settings.enabled if recording_settings else True,
         "recording_quality": recording_settings.quality if recording_settings else None,
@@ -950,15 +968,18 @@ async def get_streamer(
         "category_name": streamer.category_name if streamer.is_live else None,
         "profile_image_url": profile_image_url,
         "original_profile_image_url": streamer.profile_image_url,
-        "description": None,  # TODO: Store description in DB if needed
+        "description": streamer.description,
         "last_updated": streamer.last_updated.isoformat()
         if streamer.last_updated
         else None,
     }
 
 
-@router.put("/streamer/{streamer_id}/settings")
-async def update_streamer_settings(
+@router.put(
+    "/streamer/{streamer_id}/settings",
+    dependencies=[Depends(require_scopes("recording:write"))],
+)
+def update_streamer_settings(
     streamer_id: int,
     settings: Dict[str, Any] = Body(...),
     db: Session = Depends(get_db),
@@ -989,6 +1010,7 @@ async def update_streamer_settings(
                 streamer_id=streamer_id, enabled=True, quality="best"
             )
             db.add(recording_settings)
+            db.flush()
 
         # Update settings from request body
         # Supports BOTH:
@@ -1010,7 +1032,7 @@ async def update_streamer_settings(
         if recording_block is not None:
             if "enabled" in recording_block:
                 recording_settings.enabled = bool(recording_block["enabled"])
-            if "quality" in recording_block and recording_block["quality"]:
+            if "quality" in recording_block:
                 recording_settings.quality = recording_block["quality"]
             if "custom_filename" in recording_block:
                 recording_settings.custom_filename = (
@@ -1026,10 +1048,8 @@ async def update_streamer_settings(
                 )
 
         # Schema also sends top-level "quality" (stream quality picker)
-        if (
-            "quality" in settings
-            and isinstance(settings.get("quality"), str)
-            and settings["quality"]
+        if "quality" in settings and (
+            settings["quality"] is None or isinstance(settings["quality"], str)
         ):
             recording_settings.quality = settings["quality"]
 
@@ -1049,9 +1069,9 @@ async def update_streamer_settings(
             )
 
         if "maxStreams" in settings:
-            recording_settings.max_streams = (
-                int(settings["maxStreams"]) if settings["maxStreams"] else None
-            )
+            recording_settings.max_streams = TypeAdapter(
+                MaxStreams | None
+            ).validate_python(settings["maxStreams"])
             logger.info(
                 f"Updated max streams for {streamer.username}: {recording_settings.max_streams}"
             )
@@ -1108,6 +1128,12 @@ async def update_streamer_settings(
             },
         }
 
+    except ValidationError as error:
+        db.rollback()
+        raise HTTPException(
+            status_code=422,
+            detail="maxStreams must be a non-negative integer within the supported range, or null",
+        ) from error
     except HTTPException:
         raise
     except Exception as e:
@@ -1150,7 +1176,9 @@ async def list_subscriptions(
         raise HTTPException(status_code=500, detail="Internal server error")
 
 
-@router.delete("/subscriptions/{subscription_id}")
+@router.delete(
+    "/subscriptions/{subscription_id}", dependencies=[Depends(require_admin_user)]
+)
 async def delete_subscription(
     subscription_id: str,
     event_registry: EventHandlerRegistry = Depends(get_event_registry),
@@ -1165,7 +1193,11 @@ async def delete_subscription(
 
 
 @router.get("/{streamer_id}/streams", response_model=dict)
-async def get_streams_by_streamer_id(streamer_id: int, db: Session = Depends(get_db)):
+def get_streams_by_streamer_id(
+    streamer_id: int,
+    db: Session = Depends(get_db),
+    image_service=Depends(get_image_service),
+):
     """Get all streams for a streamer by their ID with category history"""
     try:
         # Überprüfen, ob der Streamer existiert (exclude test data)
@@ -1238,7 +1270,7 @@ async def get_streams_by_streamer_id(streamer_id: int, db: Session = Depends(get
             "streamer": {
                 "id": streamer.id,
                 "username": streamer.username,
-                "profile_image_url": unified_image_service.get_profile_image_url(
+                "profile_image_url": image_service.get_profile_image_url(
                     streamer.id, streamer.profile_image_url
                 ),
             },
@@ -1255,7 +1287,10 @@ async def get_streams_by_streamer_id(streamer_id: int, db: Session = Depends(get
         )
 
 
-@router.delete("/{streamer_id}/streams/{stream_id}")
+@router.delete(
+    "/{streamer_id}/streams/{stream_id}",
+    dependencies=[Depends(require_scopes("recording:write"))],
+)
 async def delete_stream(
     streamer_id: int, stream_id: int, db: Session = Depends(get_db)
 ):
@@ -1350,7 +1385,9 @@ async def delete_stream(
 
 @router.get("/validate/{username}")
 async def validate_streamer(
-    username: str, streamer_service: StreamerService = Depends(get_streamer_service)
+    username: str,
+    streamer_service: StreamerService = Depends(get_streamer_service),
+    image_service=Depends(get_image_service),
 ):
     """Überprüft, ob ein Twitch-Benutzername gültig ist"""
     try:
@@ -1365,7 +1402,7 @@ async def validate_streamer(
                     "twitch_id": existing_streamer.twitch_id,
                     "username": existing_streamer.username,
                     "display_name": existing_streamer.username,
-                    "profile_image_url": unified_image_service.get_profile_image_url(
+                    "profile_image_url": image_service.get_profile_image_url(
                         existing_streamer.id, existing_streamer.profile_image_url
                     ),
                     "description": "This streamer is already in your list",
@@ -1405,7 +1442,7 @@ async def validate_streamer(
 
 
 @router.get("/{streamer_id}/streams/{stream_id}/chapters")
-async def get_stream_chapters(
+def get_stream_chapters(
     streamer_id: int, stream_id: int, db: Session = Depends(get_db)
 ):
     """Get chapter data for a specific stream"""
@@ -1585,7 +1622,9 @@ def parse_webvtt_chapters(vtt_content: str) -> List[Dict[str, Any]]:
     return chapters
 
 
-@router.delete("/{streamer_id}/streams")
+@router.delete(
+    "/{streamer_id}/streams", dependencies=[Depends(require_scopes("recording:write"))]
+)
 async def delete_all_streams(
     streamer_id: int, exclude_active: bool = True, db: Session = Depends(get_db)
 ):

@@ -12,9 +12,13 @@ Original God Class (613 lines) split into:
 
 import logging
 import warnings
-from typing import Dict, Any, Optional, Callable
+from datetime import datetime, timezone
+from typing import Dict, Any, Optional, Callable, Awaitable
+from sqlalchemy.orm import Session
 from .queues import TaskQueueManager
 from .queues.task_progress_tracker import QueueTask, TaskStatus, TaskPriority
+from app.observability import service_metrics
+from app.services.communication.websocket_manager import ConnectionManager
 
 logger = logging.getLogger("streamvault")
 
@@ -25,8 +29,8 @@ process_monitor = None
 class BackgroundQueueService:
     """Backward compatibility wrapper for the refactored queue services
 
-    SINGLETON PATTERN: Use `background_queue_service` global instance.
-    All parts of the application share the same queue to ensure consistent job tracking.
+    Default construction preserves the legacy singleton. Composition roots use
+    ``for_application`` for their own handlers, workers and task metadata.
     """
 
     # Singleton instance tracking
@@ -49,11 +53,44 @@ class BackgroundQueueService:
                 )
             return
 
+        import app.database as database
+
+        self._initialize(
+            max_workers, websocket_manager, lambda: database.SessionLocal()
+        )
+        BackgroundQueueService._initialized = True
+        logger.debug("BackgroundQueueService singleton initialized")
+
+    @classmethod
+    def for_application(
+        cls,
+        websocket_manager: ConnectionManager,
+        max_workers: int = 3,
+        *,
+        session_factory: Callable[[], Session] | None = None,
+    ) -> "BackgroundQueueService":
+        instance = object.__new__(cls)
+        instance._initialize(max_workers, websocket_manager, session_factory)
+        return instance
+
+    def _initialize(
+        self,
+        max_workers: int,
+        websocket_manager: ConnectionManager | None,
+        session_factory: Callable[[], Session] | None = None,
+    ) -> None:
         # Initialize the refactored queue manager with streamer isolation enabled for production
+        from .queues.durable_task_store import DurableTaskStore
+
         self.queue_manager = TaskQueueManager(
             max_workers=max_workers,
             websocket_manager=websocket_manager,
             enable_streamer_isolation=True,  # Enable concurrent streaming by default
+            task_store=(
+                DurableTaskStore(session_factory)
+                if session_factory is not None
+                else None
+            ),
         )
 
         # Legacy properties for compatibility
@@ -69,15 +106,13 @@ class BackgroundQueueService:
         self.external_tasks = self.queue_manager.progress_tracker.external_tasks
         self.workers = self.queue_manager.worker_manager.workers
         self.is_running = False
+        self.capture_checker: Callable[[int], Awaitable[bool | None]] | None = None
         self.task_handlers = self.queue_manager.worker_manager.task_handlers
         self.dependency_manager = self.queue_manager.dependency_manager
         self.dependency_worker = None
         self.stats = self.queue_manager.progress_tracker.stats
 
-        BackgroundQueueService._initialized = True
-        logger.debug("BackgroundQueueService singleton initialized")
-
-    async def start(self):
+    async def start(self) -> None:
         """Start the background queue service"""
         await self.queue_manager.start()
         self.is_running = self.queue_manager.is_running
@@ -87,7 +122,7 @@ class BackgroundQueueService:
         # if process_monitor:
         #     await process_monitor.start()
 
-    async def stop(self):
+    async def stop(self) -> None:
         """Stop the background queue service"""
         await self.queue_manager.stop()
         self.is_running = self.queue_manager.is_running
@@ -160,6 +195,7 @@ class BackgroundQueueService:
     def get_queue_statistics(self) -> Dict[str, Any]:
         """Get comprehensive queue statistics"""
         queue_stats = self.queue_manager.get_queue_statistics()
+        service_metrics.set_queue_depth(int(queue_stats.get("queue_size", 0)))
 
         # Add process monitor statistics
         if process_monitor:
@@ -206,6 +242,28 @@ class BackgroundQueueService:
     def add_external_task(self, task_id: str, task_type: str, payload: Dict[str, Any]):
         """Add an external task for tracking"""
         self.queue_manager.add_external_task(task_id, task_type, payload)
+
+    async def recording_task_liveness(self, task_id: str) -> bool | None:
+        """None means capture authority is unavailable, never proof of completion."""
+        if self.capture_checker is None or not task_id.startswith("recording_"):
+            return None
+        try:
+            recording_id = int(task_id.removeprefix("recording_"))
+        except ValueError:
+            return None
+        if recording_id <= 0:
+            return None
+        return await self.capture_checker(recording_id)
+
+    async def heartbeat_recording_task(self, recording_id: int) -> bool:
+        task_id = f"recording_{recording_id}"
+        if await self.recording_task_liveness(task_id) is not True:
+            return False
+        task = self.external_tasks.get(task_id)
+        if task is None or task.status is not TaskStatus.RUNNING:
+            return False
+        task.last_progress_update = datetime.now(timezone.utc)
+        return True
 
     def update_external_task_progress(self, task_id: str, progress: float):
         """Update external task progress"""
@@ -266,9 +324,12 @@ class BackgroundQueueService:
             logger.error(f"Error getting queue status: {e}")
             return None
 
-    async def enqueue_recording_post_processing(self, **kwargs):
+    async def enqueue_recording_post_processing(self, **kwargs: object) -> list[str]:
         """Enqueue a complete post-processing chain for a recording"""
-        return await self.queue_manager.enqueue_recording_post_processing(**kwargs)
+        task_ids: list[
+            str
+        ] = await self.queue_manager.enqueue_recording_post_processing(**kwargs)
+        return task_ids
 
     # Properties for legacy compatibility
 

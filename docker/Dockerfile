@@ -19,7 +19,7 @@ ENV STREAMVAULT_VERSION=${VERSION} \
     STREAMVAULT_COMMIT_SHA=${COMMIT_SHA}
 
 # Install system dependencies with security updates in a single layer
-# Grouped by purpose for better readability and caching
+# Validate Node in the apk layer so pre-check install layers cannot be reused.
 RUN apk update && apk upgrade && \
     apk add --no-cache \
     # Core utilities
@@ -45,6 +45,14 @@ RUN apk update && apk upgrade && \
     # Additional tools
     wget \
     git \
+    && node_version="$(node --version)" \
+    && python -c 'import re, sys; \
+        version = sys.argv[1]; \
+        match = re.fullmatch(r"v(24|26)\.([0-9]+)\.([0-9]+)", version); \
+        minimum = {"24": (24, 0), "26": (15, 1)}; \
+        (match and tuple(map(int, match.group(2, 3))) >= minimum[match[1]]) \
+            or sys.exit(f"Unsupported Node.js {version!r}; need 24.24.0+ (24.x) or 26.15.1+ (26.x)")' "$node_version" \
+    && echo "Using Node.js $node_version" \
     && rm -rf /var/cache/apk/*
 
 # Create non-root user and set up directories
@@ -60,14 +68,18 @@ WORKDIR /app
 # =============================================================================
 FROM base AS python-deps
 
-# Copy only requirements.txt first for maximum cache efficiency
-COPY requirements.txt ./
+# Copy the canonical lock inputs before application source for cache reuse.
+COPY pyproject.toml uv.lock ./
 
-# Install Python dependencies with pip cache mounting for faster rebuilds
-RUN --mount=type=cache,target=/root/.cache/pip \
-    pip install --no-cache-dir --upgrade pip && \
-    pip install --no-cache-dir -r requirements.txt && \
-    pip install --no-cache-dir streamlink==8.4.0
+# Resolve the production export from the lock and install it into the build
+# interpreter. uv is removed before this stage is copied into the runtime image.
+RUN --mount=type=cache,target=/root/.cache/uv \
+    python -m pip install --no-cache-dir uv==0.11.6 && \
+    uv export --locked --no-dev --no-emit-project --no-hashes \
+      --output-file /tmp/requirements.txt && \
+    uv pip install --system --no-cache -r /tmp/requirements.txt && \
+    rm /tmp/requirements.txt && \
+    python -m pip uninstall --yes uv
 
 # =============================================================================
 # Stage 2: Frontend Build (only rebuilt when frontend changes)
@@ -113,9 +125,10 @@ WORKDIR /app
 # Copy built frontend from frontend stage
 COPY --from=frontend-builder /app/frontend/dist /app/app/frontend/dist
 
-# Copy application code and migrations
+# Copy application code and canonical migration configuration
 COPY app/ ./app/
 COPY migrations/ ./migrations/
+COPY alembic.ini ./alembic.ini
 
 # Copy and prepare entrypoint script (fix Windows CRLF line endings)
 COPY --chown=appuser:appuser entrypoint.sh /app/entrypoint.sh
@@ -141,19 +154,21 @@ RUN mkdir -p \
 # RUN apk del gcc g++ python3-dev musl-dev cmake
 
 # Switch to non-root user for security
-USER appuser
+USER 1000:1000
 
 # Labels for image metadata (OCI standard)
 LABEL org.opencontainers.image.title="StreamVault" \
       org.opencontainers.image.description="Self-hosted Twitch stream recorder" \
       org.opencontainers.image.version="${VERSION}" \
-      org.opencontainers.image.source="https://github.com/your-repo/streamvault" \
+      org.opencontainers.image.source="https://github.com/Serph91P/StreamVault" \
+      org.opencontainers.image.revision="${COMMIT_SHA}" \
+      org.opencontainers.image.ref.name="${BRANCH}" \
       org.opencontainers.image.created="${BUILD_DATE}"
 
 # Health check for container orchestration
 # Uses the /api/health/live endpoint for lightweight liveness checks
 HEALTHCHECK --interval=30s --timeout=10s --start-period=40s --retries=3 \
-    CMD curl -f http://localhost:7000/api/health/live || exit 1
+    CMD ["python", "-m", "app.healthcheck"]
 
 EXPOSE 7000
 
@@ -165,19 +180,27 @@ ENTRYPOINT ["/app/entrypoint.sh"]
 # =============================================================================
 FROM python:3.14-alpine AS runtime
 
+# COPY does not inherit build arguments or environment from unrelated stages.
+ARG VERSION=dev
+ARG BRANCH=unknown
+ARG BUILD_DATE=unknown
+ARG COMMIT_SHA=unknown
+ENV STREAMVAULT_VERSION=${VERSION} \
+    STREAMVAULT_BRANCH=${BRANCH} \
+    STREAMVAULT_BUILD_DATE=${BUILD_DATE} \
+    STREAMVAULT_COMMIT_SHA=${COMMIT_SHA}
+
 # Install only runtime dependencies (no build tools)
 RUN apk upgrade --no-cache && apk add --no-cache \
     curl bash ffmpeg fontconfig ttf-dejavu libpq && \
     addgroup -g 1000 appuser && \
     adduser -u 1000 -G appuser -s /bin/bash -D appuser
 
-# Copy Python packages from python-deps
+# Copy the lock-built production packages and executables. uv was removed in the
+# build stage; runtime cleanup below removes pip and its bundled build tooling.
 COPY --from=python-deps /usr/local/lib/python3.14/site-packages /usr/local/lib/python3.14/site-packages
 COPY --from=python-deps /usr/local/bin /usr/local/bin
 
-# pip is only needed while building dependencies. Removing it from the runtime
-# also removes pip's embedded vendor SBOM, which lists build-time packages that
-# are not installed in the final image and must not drive release scan results.
 RUN python -m pip uninstall --yes pip && \
     chmod -R a+rX /bin /lib /usr/bin /usr/lib /usr/sbin /usr/share /usr/local/bin /usr/local/lib/python3.14/site-packages
 
@@ -191,16 +214,21 @@ RUN mkdir -p /recordings && \
     chown -R appuser:appuser /recordings && \
     chmod 775 /recordings
 
-USER appuser
+USER 1000:1000
 WORKDIR /app
 
 # Labels for image metadata (OCI standard)
 LABEL org.opencontainers.image.title="StreamVault" \
-      org.opencontainers.image.description="Self-hosted Twitch stream recorder"
+      org.opencontainers.image.description="Self-hosted Twitch stream recorder" \
+      org.opencontainers.image.version="${VERSION}" \
+      org.opencontainers.image.source="https://github.com/Serph91P/StreamVault" \
+      org.opencontainers.image.revision="${COMMIT_SHA}" \
+      org.opencontainers.image.ref.name="${BRANCH}" \
+      org.opencontainers.image.created="${BUILD_DATE}"
 
 # Health check for container orchestration
 HEALTHCHECK --interval=30s --timeout=10s --start-period=40s --retries=3 \
-    CMD curl -f http://localhost:7000/api/health/live || exit 1
+    CMD ["python", "-m", "app.healthcheck"]
 
 EXPOSE 7000
 

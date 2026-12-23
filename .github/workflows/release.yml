@@ -21,29 +21,65 @@ jobs:
   # Run tests first as a gate
   test:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 25
     permissions:
       contents: read
+    services:
+      postgres:
+        image: postgres:18.6-alpine3.23
+        env:
+          POSTGRES_DB: streamvault_ci
+          POSTGRES_USER: streamvault_ci
+          POSTGRES_PASSWORD: ci-placeholder
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U streamvault_ci -d streamvault_ci"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       
       - name: Set up Python 3.14
-        uses: actions/setup-python@v7
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: '3.14'
           cache: 'pip'
           
-      - name: Install dependencies
+      - name: Install locked test dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install -r requirements.txt
-          pip install pytest pytest-asyncio httpx
+          python -m pip install uv==0.11.6
+          uv lock --check
+          uv sync --locked --all-groups --reinstall-package streamvault
+
+      - name: Install media test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg
 
       - name: Run pytest
-        run: pytest tests/ -v --tb=short
+        run: uv run pytest tests/ -v --tb=short
           
       - name: Check migrations
-        run: python -m app.migrations_init
+        run: uv run python -m app.migrations_init
+        env:
+          DATABASE_URL: postgresql://streamvault_ci:ci-placeholder@localhost:5432/streamvault_ci
+          TWITCH_APP_ID: ci-placeholder
+          TWITCH_APP_SECRET: ci-placeholder
+          BASE_URL: http://localhost:7000
+
+      - name: Run fresh PostgreSQL migration sequence
+        run: |
+          docker exec "${{ job.services.postgres.id }}" createdb -U streamvault_ci streamvault_ci_scoped
+          uv run python tests/assert_scoped_migration_postgres.py --all
+        env:
+          DATABASE_URL: postgresql://streamvault_ci:ci-placeholder@localhost:5432/streamvault_ci
+          SCOPED_MIGRATION_TEST_URL: postgresql://streamvault_ci:ci-placeholder@localhost:5432/streamvault_ci_scoped
+          TWITCH_APP_ID: ci-placeholder
+          TWITCH_APP_SECRET: ci-placeholder
+          BASE_URL: http://localhost:7000
 
   prepare:
     needs: [test]
@@ -57,9 +93,10 @@ jobs:
       release_tag: ${{ steps.version.outputs.release_tag }}
       docker_tags: ${{ steps.docker_meta.outputs.tags }}
       docker_labels: ${{ steps.docker_meta.outputs.labels }}
+      build_date: ${{ fromJSON(steps.docker_meta.outputs.json).labels['org.opencontainers.image.created'] }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0
 
@@ -162,8 +199,11 @@ jobs:
 
       - name: Docker metadata
         id: docker_meta
-        uses: docker/metadata-action@v6
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6
         with:
+          labels: |
+            org.opencontainers.image.version=${{ steps.version.outputs.version }}
+            org.opencontainers.image.ref.name=${{ github.ref_name }}
           images: |
             ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
             frequency2098/streamvault
@@ -195,19 +235,19 @@ jobs:
       security-events: write
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       # Setup Node.js with caching for frontend build
       - name: Setup Node.js
-        uses: actions/setup-node@v7
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
-          node-version: '24'
+          node-version: '^24.24.0'
           cache: 'npm'
           cache-dependency-path: 'app/frontend/package-lock.json'
 
       - name: Cache frontend build
         id: frontend-cache
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: app/frontend/node_modules
           key: frontend-build-${{ hashFiles('app/frontend/package-lock.json') }}
@@ -222,10 +262,10 @@ jobs:
           npm run build
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v4
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
 
       - name: Build Docker image
-        uses: docker/build-push-action@v7
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
         with:
           context: .
           file: docker/Dockerfile
@@ -236,10 +276,12 @@ jobs:
           labels: ${{ needs.prepare.outputs.docker_labels }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+          no-cache-filters: base,runtime
           build-args: |
             VERSION=${{ needs.prepare.outputs.version }}
             COMMIT_SHA=${{ github.sha }}
             BRANCH=${{ github.ref_name }}
+            BUILD_DATE=${{ needs.prepare.outputs.build_date }}
 
       - name: Select local image for security scan
         id: image_name
@@ -264,26 +306,29 @@ jobs:
           exit-code: '1'
 
       - name: Upload Trivy scan results
-        uses: github/codeql-action/upload-sarif@v4.37.8
+        uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
         if: always() && hashFiles('trivy-results.sarif') != ''
         with:
           sarif_file: 'trivy-results.sarif'
           category: 'trivy-container'
 
       - name: Log in to GitHub Container Registry
-        uses: docker/login-action@v4
+        if: github.ref != 'refs/heads/develop'
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Log in to DockerHub
-        uses: docker/login-action@v4
+        if: github.ref != 'refs/heads/develop'
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
       - name: Push verified Docker images
+        if: github.ref != 'refs/heads/develop'
         env:
           IMAGE_TAGS: ${{ needs.prepare.outputs.docker_tags }}
         run: |
@@ -301,11 +346,11 @@ jobs:
       name: ${{ (github.ref == 'refs/heads/main' || (startsWith(github.ref, 'refs/tags/v') && !contains(github.ref, 'dev'))) && 'stable-release' || 'development-release' }}
     permissions:
       contents: write
-    # Create releases for tags, develop and main branch pushes
-    if: startsWith(github.ref, 'refs/tags/v') || github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/main'
+    # Develop validates the image without publishing a release or tag.
+    if: startsWith(github.ref, 'refs/tags/v') || github.ref == 'refs/heads/main'
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0
 
@@ -436,7 +481,7 @@ jobs:
           cat release_notes.md
 
       - name: Create GitHub Release
-        uses: softprops/action-gh-release@v3
+        uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3
         with:
           tag_name: ${{ needs.prepare.outputs.release_tag }}
           target_commitish: ${{ github.sha }}

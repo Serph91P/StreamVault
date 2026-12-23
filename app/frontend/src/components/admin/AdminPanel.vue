@@ -1,7 +1,7 @@
 <template>
   <div class="admin-panel">
     <!-- Quick Health Check -->
-    <GlassCard variant="medium" :padding="true" class="admin-section">
+    <SurfaceCard variant="medium" :padding="true" class="admin-section">
       <div class="section-header">
         <h2>System Health</h2>
         <button
@@ -46,10 +46,10 @@
           </div>
         </div>
       </div>
-    </GlassCard>
+    </SurfaceCard>
 
     <!-- System Information -->
-    <GlassCard variant="medium" :padding="true" class="admin-section">
+    <SurfaceCard variant="medium" :padding="true" class="admin-section">
       <div class="section-header">
         <h2>System Information</h2>
         <button @click="loadSystemInfo" :disabled="systemInfoLoading" class="btn btn-secondary">
@@ -101,22 +101,22 @@
           </ul>
         </div>
       </div>
-    </GlassCard>
+    </SurfaceCard>
 
     <!-- WebSocket Monitoring -->
-    <GlassCard variant="medium" :padding="true" class="admin-section">
+    <SurfaceCard variant="medium" :padding="true" class="admin-section">
       <div class="section-header">
         <h2>WebSocket Connections</h2>
       </div>
       <WebSocketMonitor />
-    </GlassCard>
+    </SurfaceCard>
 
     <details class="admin-disclosure">
       <summary>
         <span>Notification Diagnostics</span>
         <span>Test notification channels: Apprise, Web Push and WebSocket</span>
       </summary>
-      <GlassCard variant="medium" :padding="true" class="admin-section">
+      <SurfaceCard variant="medium" :padding="true" class="admin-section">
         <div class="section-header">
           <h2>Notification Diagnostics</h2>
           <p class="section-description">Test notification channels: Apprise, Web Push and WebSocket</p>
@@ -174,24 +174,24 @@
             </div>
           </div>
         </div>
-      </GlassCard>
+      </SurfaceCard>
     </details>
 
     <!-- Background Queue Monitoring -->
-    <GlassCard variant="medium" :padding="true" class="admin-section">
+    <SurfaceCard variant="medium" :padding="true" class="admin-section">
       <div class="section-header">
         <h2>Background Jobs & Services</h2>
         <p class="section-description">Real-time monitoring of background tasks, recording services, and system processes</p>
       </div>
       <BackgroundQueueMonitor />
-    </GlassCard>
+    </SurfaceCard>
 
     <details class="admin-disclosure">
       <summary>
         <span>Background Queue Tools</span>
         <span>Repair stuck jobs and inspect queue cleanup actions</span>
       </summary>
-      <GlassCard variant="medium" :padding="true" class="admin-section">
+      <SurfaceCard variant="medium" :padding="true" class="admin-section">
       <div class="section-header">
         <h2>🔧 Background Queue Management</h2>
         <p class="section-description">
@@ -199,7 +199,7 @@
         </p>
       </div>
         <BackgroundQueueAdmin />
-      </GlassCard>
+      </SurfaceCard>
     </details>
 
     <details class="admin-disclosure">
@@ -207,7 +207,7 @@
         <span>Post-Processing Tools</span>
         <span>Retry failed recordings and clean segment files</span>
       </summary>
-      <GlassCard variant="medium" :padding="true" class="admin-section">
+      <SurfaceCard variant="medium" :padding="true" class="admin-section">
       <div class="section-header">
         <h2>🔄 Post-Processing Management</h2>
         <p class="section-description">
@@ -215,7 +215,7 @@
         </p>
       </div>
         <PostProcessingManagement />
-      </GlassCard>
+      </SurfaceCard>
     </details>
 
     <details class="admin-disclosure">
@@ -223,7 +223,7 @@
         <span>Admin Verification Suite</span>
         <span>Run diagnostic checks only when troubleshooting</span>
       </summary>
-      <GlassCard variant="medium" :padding="true" class="admin-section">
+      <SurfaceCard variant="medium" :padding="true" class="admin-section">
       <div class="section-header">
         <h2>Admin Verification Suite</h2>
         <div class="test-controls">
@@ -341,7 +341,7 @@
           </div>
         </div>
       </div>
-      </GlassCard>
+      </SurfaceCard>
     </details>
 
     <details class="admin-disclosure">
@@ -349,7 +349,7 @@
         <span>Maintenance</span>
         <span>Review logs and cleanup temporary files</span>
       </summary>
-      <GlassCard variant="medium" :padding="true" class="admin-section">
+      <SurfaceCard variant="medium" :padding="true" class="admin-section">
       <div class="section-header">
         <h2>Maintenance</h2>
       </div>
@@ -367,8 +367,9 @@
       </div>
 
       <div v-if="cleanupResult" class="cleanup-result status-border status-border-success">
-        <h4>Cleanup Results</h4>
+        <h4>{{ cleanupResult.dry_run ? 'Cleanup Preview' : 'Cleanup Results' }}</h4>
         <ul>
+          <li v-if="cleanupResult.dry_run">Eligible: {{ cleanupResult.candidates.length }}</li>
           <li>Files removed: {{ cleanupResult.files_removed }}</li>
           <li>Space freed: {{ cleanupResult.space_freed_mb }}MB</li>
           <li v-if="cleanupResult.errors.length > 0">
@@ -379,7 +380,7 @@
           </li>
         </ul>
       </div>
-      </GlassCard>
+      </SurfaceCard>
     </details>
 
     <details class="admin-disclosure">
@@ -387,7 +388,7 @@
         <span>Video and Recording Diagnostics</span>
         <span>Inspect storage state and repair recording paths</span>
       </summary>
-      <GlassCard variant="medium" :padding="true" class="admin-section">
+      <SurfaceCard variant="medium" :padding="true" class="admin-section">
       <div class="section-header">
         <h2>Video and Recording Diagnostics</h2>
         <p class="section-description">Inspect video availability and recording file system status</p>
@@ -424,7 +425,7 @@
           {{ cleaningZombies ? 'Cleaning...' : 'Cleanup Zombie Recordings' }}
         </button>
       </div>
-      </GlassCard>
+      </SurfaceCard>
     </details>
 
     <!-- Logs Modal -->
@@ -589,7 +590,7 @@
 <script setup lang="ts">
 import SvgIcon from '@/components/icons/SvgIcon.vue'
 import { ref, computed, onMounted } from 'vue'
-import GlassCard from '../cards/GlassCard.vue'
+import SurfaceCard from '../cards/SurfaceCard.vue'
 import BaseModal from '../base/BaseModal.vue'
 import BaseButton from '../base/BaseButton.vue'
 import WebSocketMonitor from '../WebSocketMonitor.vue'
@@ -606,7 +607,21 @@ const testResults = ref<any>(null)
 const testsLoading = ref(false)
 const availableTests = ref<any>(null)
 const showAvailableTests = ref(false)
-const cleanupResult = ref<any>(null)
+interface TemporaryCleanupCandidate {
+  path: string
+  device: string
+  inode: string
+  size: string
+  mtime_ns: string
+}
+interface TemporaryCleanupResult {
+  dry_run: boolean
+  files_removed: number
+  space_freed_mb: number
+  errors: string[]
+  candidates: TemporaryCleanupCandidate[]
+}
+const cleanupResult = ref<TemporaryCleanupResult | null>(null)
 const cleanupLoading = ref(false)
 const showLogsModal = ref(false)
 const logs = ref<any>(null)
@@ -779,14 +794,26 @@ const loadAvailableTests = async () => {
 const cleanupTempFiles = async () => {
   cleanupLoading.value = true
   try {
-    const response = await fetch('/api/admin/maintenance/cleanup-temp', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      credentials: 'include'
-    })
-    cleanupResult.value = await response.json()
+    const send = async (body: { dry_run: boolean; confirmed?: boolean; candidates?: TemporaryCleanupCandidate[] }) => {
+      const response = await fetch('/api/admin/maintenance/cleanup-temp', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify(body)
+      })
+      const result: TemporaryCleanupResult & { detail?: string } = await response.json()
+      if (!response.ok) throw new Error(result.detail || `HTTP ${response.status}`)
+      return result
+    }
+    const preview = await send({ dry_run: true })
+    cleanupResult.value = preview
+    const { candidates } = preview
+    if (!candidates.length || preview.errors.length) return
+    const paths = candidates.map(candidate => candidate.path).join('\n')
+    if (!confirm(`Delete ${candidates.length} unowned temps >24h?\n\n${paths}`)) return
+    cleanupResult.value = await send({ dry_run: false, confirmed: true, candidates })
   } catch (error) {
-    console.error('Cleanup failed:', error)
+    cleanupResult.value = { dry_run: true, files_removed: 0, space_freed_mb: 0, candidates: [], errors: [error instanceof Error ? error.message : 'Failed'] }
   } finally {
     cleanupLoading.value = false
   }
@@ -1096,7 +1123,7 @@ onMounted(() => {
   margin: 0 auto;
 }
 
-/* Admin Sections - GlassCard wrappers */
+/* Admin Sections - SurfaceCard wrappers */
 .admin-section {
   margin-bottom: var(--spacing-6);
 }
@@ -1225,7 +1252,7 @@ onMounted(() => {
 
 .health-checks {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(250px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(250px, 100%), 1fr));
   gap: var(--spacing-3);  /* 12px */
 }
 
@@ -1270,7 +1297,7 @@ onMounted(() => {
 /* System Info */
 .system-info-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(300px, 100%), 1fr));
   gap: var(--spacing-5);  /* 20px */
 }
 
@@ -1301,9 +1328,9 @@ onMounted(() => {
   line-height: var(--leading-relaxed);
 }
 
-/* Test Suite - no wrapper class needed, GlassCard handles it */
+/* Test Suite - no wrapper class needed, SurfaceCard handles it */
 
-/* WebSocket and Background Queue - no wrapper classes needed, GlassCard handles it */
+/* WebSocket and Background Queue - no wrapper classes needed, SurfaceCard handles it */
 
 /* Notification Diagnostics */
 .diagnostic-channels {
@@ -1317,6 +1344,7 @@ onMounted(() => {
   padding: var(--spacing-5);
   border-radius: var(--radius-md);
   border: 1px solid var(--border-color);
+  min-width: 0;
 }
 
 .channel-header {
@@ -1351,13 +1379,13 @@ onMounted(() => {
 .test-result.success {
   background: rgba(39, 174, 96, 0.15);
   border: 1px solid var(--success-color);
-  color: var(--success-color);
+  color: var(--text-primary);
 }
 
 .test-result.error {
   background: rgba(231, 76, 60, 0.15);
   border: 1px solid var(--danger-color);
-  color: var(--danger-color);
+  color: var(--text-primary);
 }
 
 .section-description {
@@ -1661,13 +1689,13 @@ onMounted(() => {
 }
 
 .file-ext.mp4 {
-  background: var(--success-color);
-  color: white;
+  background: var(--sv-fdn-color-green-700);
+  color: var(--sv-sem-text-inverse);
 }
 
 .file-ext.ts {
-  background: var(--info-color);
-  color: white;
+  background: var(--sv-fdn-color-blue-700);
+  color: var(--sv-sem-text-inverse);
 }
 
 .more-files {
@@ -1684,14 +1712,14 @@ onMounted(() => {
 }
 
 /* Utility classes */
-.text-green { color: var(--success-color); font-weight: var(--font-semibold); }
-.text-yellow { color: var(--warning-color); }
-.text-red { color: var(--danger-color); font-weight: var(--font-semibold); }
+.text-green,
+.text-yellow,
+.text-red { color: var(--text-primary); font-weight: var(--font-semibold); }
 .text-gray { color: var(--text-secondary); }
 
 .error {
   background: rgba(220, 38, 38, 0.1);
-  color: var(--danger-color);
+  color: var(--text-primary);
   padding: var(--spacing-4);  /* 16px */
   border-radius: var(--radius-md);  /* 10px */
   border: 1px solid var(--danger-color);
@@ -1705,6 +1733,10 @@ onMounted(() => {
 @include m.respond-below('md') {  // < 768px
   .admin-panel {
     padding: var(--spacing-3);  /* 12px */
+  }
+
+  .diagnostic-channels {
+    grid-template-columns: minmax(0, 1fr);
   }
 
   .summary-stats {
