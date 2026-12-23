@@ -25,6 +25,7 @@ def test_original_factory_pwa_journeys_are_gated_in_ci():
     run = "\n".join(step.get("run", "") for step in job["steps"])
     assert "uv sync --locked --all-groups" in run
     assert "tests/pwa_update_acceptance/verify.py" in run
+    assert "node --test tests/pwa_update_acceptance/control.test.mjs" in run
     assert "continue-on-error" not in job
     assert all("continue-on-error" not in step for step in job["steps"])
 
