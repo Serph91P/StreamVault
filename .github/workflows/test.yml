@@ -372,7 +372,9 @@ jobs:
         env:
           TMPDIR: ${{ runner.temp }}
           PYTHON_DOTENV_DISABLED: '1'
-        run: .venv/bin/python tests/pwa_update_acceptance/verify.py --output "$RUNNER_TEMP/pwa-upgrades"
+        run: |
+          node --test tests/pwa_update_acceptance/control.test.mjs
+          .venv/bin/python tests/pwa_update_acceptance/verify.py --output "$RUNNER_TEMP/pwa-upgrades"
       - name: Preserve original factory worker evidence
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7

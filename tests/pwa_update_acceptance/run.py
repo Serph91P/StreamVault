@@ -19,6 +19,11 @@ import time
 
 ROOT = Path(__file__).resolve().parents[2]
 HERE = Path(__file__).resolve().parent
+PROCESS_STOP_TIMEOUT = 15
+FACTORY_READY_TIMEOUT = 30
+# One command may stop the old host and wait for an entirely new factory.
+# The browser must permit this bounded supervisor budget (plus polling margin).
+FACTORY_CONTROL_TIMEOUT_MS = (PROCESS_STOP_TIMEOUT + FACTORY_READY_TIMEOUT + 5) * 1000
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--old", type=Path, required=True)
 parser.add_argument("--new", type=Path, required=True)
@@ -100,6 +105,7 @@ with tempfile.TemporaryDirectory(
         PWA_NATIVE_RACES=str(int(args.native_races)),
         PWA_EXPECT_CACHE_LOSS=str(int(args.expect_cache_loss)),
         PWA_NETWORK_CONTROL=str(work / "network-control"),
+        PWA_FACTORY_CONTROL_TIMEOUT_MS=str(FACTORY_CONTROL_TIMEOUT_MS),
     )
     backend_python = sys.executable
     if args.legacy_source:
@@ -132,7 +138,7 @@ with tempfile.TemporaryDirectory(
             )
 
         def wait_ready():
-            deadline = time.monotonic() + 30
+            deadline = time.monotonic() + FACTORY_READY_TIMEOUT
             while True:
                 if process.poll() is not None:
                     raise RuntimeError(
@@ -156,6 +162,14 @@ with tempfile.TemporaryDirectory(
                 if time.monotonic() > deadline:
                     raise RuntimeError("Factory host readiness failed; see backend.log")
                 time.sleep(0.1)
+
+        def acknowledge(control: Path, request: str):
+            ready = control.with_suffix(".ready")
+            temporary = ready.with_suffix(".ready.next")
+            temporary.write_text(request)
+            temporary.replace(ready)
+            log.write(f"Factory control acknowledged: {request}\n")
+            log.flush()
 
         process = start_backend()
         result = None
@@ -181,8 +195,10 @@ with tempfile.TemporaryDirectory(
                     if args.legacy_source and switch.exists():
                         requested = switch.read_text()
                         if requested != last_switch:
+                            log.write(f"Factory switch requested: {requested}\n")
+                            log.flush()
                             process.terminate()
-                            process.wait(timeout=15)
+                            process.wait(timeout=PROCESS_STOP_TIMEOUT)
                             generation += 1
                             use_legacy = requested.endswith("old")
                             source = (
@@ -199,16 +215,18 @@ with tempfile.TemporaryDirectory(
                             )
                             process = start_backend()
                             wait_ready()
-                            switch.with_suffix(".ready").write_text(requested)
+                            acknowledge(switch, requested)
                             last_switch = requested
                     network = work / "network-control"
                     if (
                         network.exists()
                         and (requested_network := network.read_text()) != last_network
                     ):
+                        log.write(f"Factory network requested: {requested_network}\n")
+                        log.flush()
                         if requested_network.endswith("offline"):
                             process.terminate()
-                            process.wait(timeout=15)
+                            process.wait(timeout=PROCESS_STOP_TIMEOUT)
                         else:
                             generation += 1
                             env["DATABASE_URL"] = (
@@ -216,7 +234,7 @@ with tempfile.TemporaryDirectory(
                             )
                             process = start_backend()
                             wait_ready()
-                        network.with_suffix(".ready").write_text(requested_network)
+                        acknowledge(network, requested_network)
                         last_network = requested_network
                     time.sleep(0.05)
             print((args.output / "browser.stdout").read_text())
@@ -233,4 +251,4 @@ with tempfile.TemporaryDirectory(
                 result.terminate()
                 result.wait(timeout=15)
             process.terminate()
-            process.wait(timeout=15)
+            process.wait(timeout=PROCESS_STOP_TIMEOUT)
