@@ -1,5 +1,6 @@
 import asyncio
-import hashlib
+import hmac
+import secrets
 import time
 import uuid
 from dataclasses import dataclass
@@ -51,6 +52,7 @@ class AdaptiveLimiter:
         self.default_refill = settings.RATE_LIMIT_REFILL_PER_SEC
         self.max_wait_ms = settings.RATE_LIMIT_MAX_WAIT_MS
         self.max_buckets = max(1, settings.RATE_LIMIT_MAX_BUCKETS)
+        self._credential_key = secrets.token_bytes(32)
         self._buckets: Dict[str, _TokenBucket] = {}
         self._lock = asyncio.Lock()
         self._clock = clock
@@ -84,8 +86,11 @@ class AdaptiveLimiter:
         if auth_header and auth_header.startswith(("Bearer ", "ApiKey ")):
             credential = auth_header.split(" ", 1)[1].strip()
         if credential:
-            # Use a longer digest segment to reduce collision risk
-            digest = hashlib.sha256(credential.encode("utf-8")).hexdigest()[:32]
+            # Keyed, instance-local identifiers prevent offline guessing of
+            # credentials from rate-limiter state, without expensive per-request KDFs.
+            digest = hmac.new(
+                self._credential_key, credential.encode("utf-8"), "sha256"
+            ).hexdigest()[:32]
             return f"auth:{digest}"
         return f"ip:{client_ip}"
 

@@ -131,8 +131,17 @@ def test_validated_settings_preserve_runtime_compatibility_properties() -> None:
 
     assert settings.BASE_URL == "https://streamvault.example.test"
     assert settings.WEBHOOK_URL == "https://hooks.example.test/callback"
-    assert "http://127.0.0.1:3000" in settings.allowed_origins
-    assert "https://ui.example.test" in settings.allowed_origins
+    assert settings.allowed_origins == [
+        "http://127.0.0.1:3000",
+        "http://127.0.0.1:5173",
+        "http://127.0.0.1:7000",
+        "http://localhost:3000",
+        "http://localhost:5173",
+        "http://localhost:7000",
+        "http://localhost:9000",
+        "https://streamvault.example.test",
+        "https://ui.example.test",
+    ]
     assert settings.trusted_hosts == ["streamvault.example.test"]
     assert settings.is_trusted_proxy("10.2.3.4")
     assert not settings.is_trusted_proxy("not-an-ip")

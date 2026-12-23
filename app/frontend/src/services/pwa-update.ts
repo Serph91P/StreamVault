@@ -14,9 +14,12 @@ function finishUpdate() {
   if (!activated || destination === undefined || navigating) return
   navigating = true
   pending.value = false
+  // Only the current document's origin can be used at the navigation sink.
+  // Even a path beginning with two slashes remains on that origin.
+  const url = window.location.origin + destination
   // Assigning the current URL with a hash is only a same-document navigation.
-  if (destination === window.location.href) window.location.reload()
-  else window.location.assign(destination)
+  if (url === window.location.href) window.location.reload()
+  else window.location.assign(url)
 }
 
 export function initializePWAUpdates(register: (options: RegisterSWOptions) => (reload?: boolean) => Promise<void>) {
@@ -48,7 +51,12 @@ export async function applyPWAUpdate(target = window.location.href): Promise<boo
   // this newly introduced location.assign boundary too.
   try {
     const current = new URL(window.location.href)
-    destination = new URL(target, current).origin === current.origin ? target : '/'
+    const resolved = new URL(target, current)
+    destination = resolved.origin === current.origin
+      && resolved.protocol === current.protocol
+      && !resolved.username && !resolved.password
+      ? resolved.pathname + resolved.search + resolved.hash
+      : '/'
   } catch {
     destination = '/'
   }

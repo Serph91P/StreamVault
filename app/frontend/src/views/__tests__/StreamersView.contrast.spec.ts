@@ -33,9 +33,11 @@ describe('StreamersView active filter badge contrast', () => {
     expect(badgeRule).toContain('color: var(--sv-sem-text-primary);')
     expect(badgeRule).not.toMatch(/rgba\s*\(/)
     expect(badgeRule).not.toMatch(/opacity\s*:/)
-    const color = (reference: string) => tokens.foundation.color[
-      reference.replace('{foundation.color.', '').replace('}', '') as keyof typeof tokens.foundation.color
-    ]
+    const color = (reference: string) => {
+      const match = /^\{foundation\.color\.([a-zA-Z0-9_-]+)\}$/.exec(reference)
+      if (!match) throw new Error(`Invalid foundation color reference: ${reference}`)
+      return tokens.foundation.color[match[1] as keyof typeof tokens.foundation.color]
+    }
     for (const theme of [tokens.semanticDark, tokens.semanticLight]) {
       for (const surface of [theme.surface.selected, theme.surface.panel]) {
         expect(contrast(color(theme.text.primary), color(surface))).toBeGreaterThanOrEqual(4.5)
