@@ -184,6 +184,8 @@ class AuthMiddleware:
         session_token: str | None,
         api_key: str | None,
     ) -> tuple[Literal["allow", "setup", "login", "admin"], "AuthIdentity | None"]:
+        from app.dependencies import AuthIdentity
+
         db = self._open_session()
         try:
             service = self._auth_service(db)
@@ -197,8 +199,6 @@ class AuthMiddleware:
                 else:
                     resolved = ApiKeyService(db=db).resolve_active_owner(api_key)
                     if resolved:
-                        from app.dependencies import AuthIdentity
-
                         owner = resolved.owner
                         identity = AuthIdentity(
                             subject=str(owner.id),
@@ -220,14 +220,31 @@ class AuthMiddleware:
                         )
                         return "allow", identity
                     logger.warning("Rejected invalid API key for %s", path)
-            if not access_token and not session_token:
-                return "login", None
-            if not _is_valid_access_token(service, access_token) and not (
-                session_token
-                and service.resolve_legacy_session(session_token) is not None
-            ):
-                return "login", None
-            return "allow", None
+            if access_token:
+                try:
+                    user, claims = service.resolve_access_token(access_token)
+                except Exception:
+                    # Preserve the existing legacy-session fallback on failed JWT validation.
+                    pass
+                else:
+                    return "allow", AuthIdentity(
+                        subject=str(user.id),
+                        roles=frozenset(claims.get("roles", [])),
+                        scopes=frozenset(claims.get("scp", [])),
+                        auth_method="jwt",
+                        interactive=True,
+                    )
+            if session_token:
+                user = service.resolve_legacy_session(session_token)
+                if user is not None:
+                    return "allow", AuthIdentity(
+                        subject=str(user.id),
+                        roles=frozenset({"admin"}) if user.is_admin else frozenset(),
+                        scopes=service._user_scopes(user),
+                        auth_method="legacy-session",
+                        interactive=True,
+                    )
+            return "login", None
         finally:
             db.close()
 
@@ -318,7 +335,13 @@ class AuthMiddleware:
                 _extract_api_key(request),
             )
             if identity is not None:
-                scope.setdefault("state", {})["auth_identity"] = identity
+                state = scope.setdefault("state", {})
+                # Preserve the existing API-key dependency cache. Interactive
+                # dependencies still perform their own authorization checks.
+                if identity.auth_method == "api-key":
+                    state["auth_identity"] = identity
+                if decision == "allow":
+                    state["rate_limit_subject"] = identity.subject
             if decision == "setup":
                 if is_json_request:
                     return await JSONResponse(
