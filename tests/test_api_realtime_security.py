@@ -265,6 +265,19 @@ def test_rate_limiter_uses_monotonic_fake_clock_and_distinct_api_key_identities(
     assert len(limiter._buckets) <= 2
 
 
+def test_rate_limiter_credential_buckets_are_process_local_and_nonreversible():
+    limiter = AdaptiveLimiter()
+    other = AdaptiveLimiter()
+    args = ("/api/write", "POST", "198.51.100.1")
+    key = limiter._key(*args, None, "low-entropy-test-token")
+
+    assert key == limiter._key(*args, "Bearer low-entropy-test-token")
+    assert key != limiter._key(*args, None, "different-token")
+    assert key != other._key(*args, None, "low-entropy-test-token")
+    assert "low-entropy-test-token" not in key
+    assert limiter._key(*args, None) == "ip:198.51.100.1"
+
+
 def test_rate_limit_429_is_structured_json(monkeypatch):
     from app.config.settings import settings
 
