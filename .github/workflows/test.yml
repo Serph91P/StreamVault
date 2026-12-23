@@ -583,7 +583,6 @@ jobs:
             COMMIT_SHA=${{ github.event.pull_request.head.sha || github.sha }}
             BUILD_DATE=${{ steps.image-identity.outputs.build-date }}
           cache-from: type=gha
-          cache-to: type=gha,mode=max
           no-cache-filters: base,runtime
 
       - name: Test fresh PostgreSQL migrations, restart, and HTTP surface

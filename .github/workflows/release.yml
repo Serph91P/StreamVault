@@ -275,7 +275,7 @@ jobs:
           tags: ${{ needs.prepare.outputs.docker_tags }}
           labels: ${{ needs.prepare.outputs.docker_labels }}
           cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-to: ${{ github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/develop') && 'type=gha,mode=min' || '' }}
           no-cache-filters: base,runtime
           build-args: |
             VERSION=${{ needs.prepare.outputs.version }}

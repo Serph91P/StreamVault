@@ -1,0 +1,52 @@
+name: Actions storage retention
+
+'on':
+  schedule:
+    - cron: '37 3,9,15,21 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+  pull-requests: read
+
+concurrency:
+  group: streamvault-actions-retention
+  cancel-in-progress: false
+
+jobs:
+  preview:
+    if: >-
+      github.repository_id == '823782884' && github.ref == 'refs/heads/main' &&
+      (github.event_name == 'workflow_dispatch' || vars.ACTIONS_RETENTION_ENABLED != 'true')
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - run: python3 -IB .github/scripts/retention.py
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+  apply:
+    if: >-
+      github.repository_id == '823782884' && github.ref == 'refs/heads/main' &&
+      github.event_name == 'schedule' && github.run_attempt == '1' &&
+      vars.ACTIONS_RETENTION_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      actions: write
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - run: python3 -IB .github/scripts/retention.py --apply
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RETENTION_ENABLED: ${{ vars.ACTIONS_RETENTION_ENABLED }}
