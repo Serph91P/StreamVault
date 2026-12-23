@@ -2,12 +2,11 @@
 
 import asyncio
 from collections import Counter
-from io import BytesIO
 import socket
 
 from aiohttp import web
 from cachetools import TTLCache
-from PIL import Image
+from tests.image_fixtures import solid_jpeg
 import pytest
 import pytest_asyncio
 from sqlalchemy import create_engine
@@ -24,9 +23,7 @@ from app.services.unified_image_service import UnifiedImageService
 
 
 def jpeg(color):
-    output = BytesIO()
-    Image.new("RGB", (2, 2), color).save(output, format="JPEG")
-    return output.getvalue()
+    return solid_jpeg(2, 2, color)
 
 
 @pytest_asyncio.fixture
@@ -54,7 +51,10 @@ async def origin():
                 headers={"Content-Type": "image/jpeg", "Content-Length": "1000000"}
             )
             await response.prepare(request)
-            await response.write(state["b"] * 256)
+            # Ensure the synthetic partial body exceeds the HTTP reader's
+            # chunk size regardless of the JPEG encoder's header overhead.
+            partial = state["b"] * ((256 * 1024 // len(state["b"])) + 1)
+            await response.write(partial)
             state["started"].set()
             if state["mode"] == "blocked":
                 await state["release"].wait()

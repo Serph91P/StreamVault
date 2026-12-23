@@ -1,0 +1,9 @@
+# Pillow advisory remediation (2026-12-22)
+
+Pillow 13.0.0 fixes the older advisories affecting 12.3.0, but remains affected by [CVE-2026-137940](https://github.com/advisories/GHSA-rr9w-vmjp-9cg9). As of this change PyPI has no patched release. Upstream merged [the native ImageMath fix](https://github.com/python-pillow/Pillow/pull/10641), but a source-only/pre-release dependency is not needed here.
+
+The only production use of Pillow was legacy Twitch thumbnail placeholder classification. It now uses the existing FFmpeg executable and the managed media process owner. Image bytes stay on pipes with a restricted decoder list and pipe-only protocols; the child has a ten-second timeout, one decode/encode thread, a maximum four-million-pixel decode and a 16 MiB input limit. The bounded P6 RGB payload is validated before calculating channel histograms in the worker pool. The heuristic retains the gray, small-file and dominant-color thresholds; RGB mean is now computed directly rather than on a resized image. Failed decode retains the pre-existing non-placeholder fallback. This does not claim that FFmpeg is free of vulnerabilities or that every image format previously handled by Pillow remains supported.
+
+Remove Pillow from both production and all locked tooling groups. Generate test PNG fixtures with stdlib encoding and JPEG fixtures using FFmpeg; validate their actual codec, dimensions and decodability with FFprobe/FFmpeg. Tests cover valid colored JPEG/PNG, grayscale, malformed bytes and oversized input. No audit exclusions or version spoofing are involved.
+
+The initial container SARIF from run 51185592381 contained only the new Pillow advisory, severity MEDIUM. The all-group and production pip-audit commands are rerun before publishing this change; native GitHub Actions/Trivy must still verify the exact head before release.

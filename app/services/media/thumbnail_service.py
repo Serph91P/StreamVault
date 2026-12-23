@@ -5,8 +5,7 @@ from pathlib import Path
 from app.utils.media_process import media_process
 import logging
 import time
-from PIL import Image
-import io
+from collections import Counter
 from typing import Optional
 from collections.abc import Callable
 
@@ -186,24 +185,85 @@ class ThumbnailService:
 
             return None
 
+    # Twitch delivers thumbnails at 1280x720. Bound the decode scope even for
+    # malformed or unexpectedly large images, and use only already-shipped FFmpeg.
+    _MAX_THUMBNAIL_BYTES = 16 * 1024 * 1024
+    _MAX_THUMBNAIL_PIXELS = 4 * 1024 * 1024
+
+    @staticmethod
+    def _rgb_statistics(ppm: bytes) -> tuple[tuple[int, int, int], float]:
+        """Read FFmpeg's P6 RGB output and calculate per-channel statistics."""
+        magic, dimensions, maximum, pixels = ppm.split(b"\n", 3)
+        width, height = (int(value) for value in dimensions.split())
+        count = width * height
+        if (
+            magic != b"P6"
+            or maximum != b"255"
+            or width <= 0
+            or height <= 0
+            or count > ThumbnailService._MAX_THUMBNAIL_PIXELS
+            or len(pixels) != count * 3
+        ):
+            raise ValueError("Invalid or oversized decoded thumbnail")
+        channels = [Counter(pixels[offset::3]) for offset in range(3)]
+        averages = tuple(
+            sum(value * frequency for value, frequency in channel.items()) // count
+            for channel in channels
+        )
+        dominant_ratio = sum(max(channel.values()) for channel in channels) / (
+            count * 3
+        )
+        return (averages[0], averages[1], averages[2]), dominant_ratio
+
     async def _is_placeholder_image(self, image_data: bytes) -> bool:
-        """Prüft, ob das Bild ein Platzhalter (graue Kamera) ist"""
+        """Classify a thumbnail using an isolated, bounded FFmpeg image decode."""
         try:
-            # Öffne das Bild mit PIL
-            img: Image.Image = Image.open(io.BytesIO(image_data))
-
-            # Konvertiere zu RGB falls notwendig
-            if img.mode != "RGB":
-                img = img.convert("RGB")
-
-            # Berechne die durchschnittliche Farbe
-            avg_color = self._get_average_color(img)
-
-            # Twitch Placeholder ist typischerweise grau (RGB um 100-120)
-            # Prüfe auch auf sehr einheitliche Farben (geringer Kontrast)
+            if not image_data or len(image_data) > self._MAX_THUMBNAIL_BYTES:
+                raise ValueError("Thumbnail input exceeds decode limits")
+            # This child owns stdin/stdout via communicate; the process supervisor
+            # owns admission, timeout/cancellation cleanup and parent-death handling.
+            async with asyncio.timeout(10):
+                async with media_process(
+                    "ffmpeg",
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-xerror",
+                    "-protocol_whitelist",
+                    "pipe",
+                    "-f",
+                    "image2pipe",
+                    "-codec_whitelist",
+                    "mjpeg,png,webp,gif,bmp",
+                    "-max_pixels",
+                    str(self._MAX_THUMBNAIL_PIXELS),
+                    "-threads",
+                    "1",
+                    "-i",
+                    "pipe:0",
+                    "-frames:v",
+                    "1",
+                    "-an",
+                    "-sn",
+                    "-dn",
+                    "-c:v",
+                    "ppm",
+                    "-threads",
+                    "1",
+                    "-f",
+                    "image2pipe",
+                    "pipe:1",
+                    kind="probe",
+                    drain=False,
+                    stdin=asyncio.subprocess.PIPE,
+                ) as (process, _):
+                    ppm, _ = await process.communicate(image_data)
+                    if process.returncode != 0:
+                        raise ValueError("FFmpeg could not decode thumbnail")
+            avg_color, dominant_ratio = await run_in_thread_pool(
+                self._rgb_statistics, ppm
+            )
             r, g, b = avg_color
-
-            # Graue Placeholder-Erkennung (erweitert)
             is_gray_placeholder = (
                 80 <= r <= 140
                 and 80 <= g <= 140
@@ -212,60 +272,18 @@ class ThumbnailService:
                 and abs(g - b) < 20
                 and abs(r - b) < 20
             )
-
-            # Prüfe auch auf sehr kleine Dateien (unter 5KB sind meist Placeholder)
-            is_too_small = len(image_data) < 5120  # 5KB
-
-            # Zusätzlich: Prüfe auf sehr einheitliche Farben (Histogramm-Analyse)
-            histogram = img.histogram()
-            # Bei Placeholder-Bildern sind wenige Farben dominant
-            if len(histogram) >= 768:  # RGB = 3 * 256
-                max_values = []
-                for i in range(0, 768, 256):  # R, G, B Kanäle
-                    channel_hist = histogram[i : i + 256]
-                    max_values.append(max(channel_hist))
-
-                total_pixels = img.width * img.height
-                # Wenn über 70% der Pixel in den dominanten Farben sind, ist es wahrscheinlich ein Placeholder
-                dominant_ratio = sum(max_values) / (total_pixels * 3)
-                is_low_contrast = dominant_ratio > 0.7
-            else:
-                is_low_contrast = False
-
+            is_too_small = len(image_data) < 5120
+            is_low_contrast = dominant_ratio > 0.7
             result = is_gray_placeholder or is_too_small or is_low_contrast
-
             if result:
                 logger.info(
                     f"Detected placeholder image: gray={is_gray_placeholder}, small={is_too_small}, low_contrast={is_low_contrast}, avg_color={avg_color}, size={len(image_data)} bytes"
                 )
-
             return result
-
         except Exception as e:
             logger.warning(f"Error checking for placeholder image: {e}")
-            # Bei Fehlern nehmen wir an, dass es kein Placeholder ist
+            # Preserve the legacy contract when decoding failed.
             return False
-
-    def _get_average_color(self, img: Image.Image) -> tuple[float, float, float]:
-        """Berechnet die durchschnittliche Farbe eines Bildes"""
-        # Verkleinere das Bild für schnellere Berechnung
-        img = img.resize((50, 50))
-        pixels = list(img.getdata())
-
-        # Berechne den Durchschnitt für jeden Kanal
-        r_total = 0
-        g_total = 0
-        b_total = 0
-
-        for pixel in pixels:
-            if len(pixel) >= 3:  # RGB oder RGBA
-                r, g, b = pixel[0:3]
-                r_total += r
-                g_total += g
-                b_total += b
-
-        pixel_count = len(pixels)
-        return (r_total // pixel_count, g_total // pixel_count, b_total // pixel_count)
 
     async def ensure_thumbnail(
         self, stream_id: int, output_dir: str

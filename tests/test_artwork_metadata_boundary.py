@@ -3,7 +3,6 @@
 import builtins
 from datetime import datetime, timezone
 import inspect
-import io
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Thread
 from threading import get_ident
@@ -11,7 +10,7 @@ import xml.etree.ElementTree as ET
 
 import pytest
 from sqlalchemy import event
-from PIL import Image
+from tests.image_fixtures import solid_jpeg
 
 from app.database import Base, DatabaseLifecycle
 from app.models import Stream, Streamer
@@ -94,9 +93,7 @@ async def test_artwork_metadata_gateway_reloads_only_its_owned_catalog_off_loop(
 
 @pytest.fixture
 def image_origin():
-    data = io.BytesIO()
-    Image.new("RGB", (4, 4), "red").save(data, format="JPEG")
-    content = data.getvalue()
+    content = solid_jpeg(4, 4, "red")
     requests = []
 
     class Handler(BaseHTTPRequestHandler):
