@@ -1,10 +1,9 @@
 import asyncio
-import hashlib
 import time
 import uuid
 from dataclasses import dataclass
 from collections.abc import Awaitable, Callable
-from typing import Dict, Optional, Tuple
+from typing import Dict, Tuple
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
@@ -72,21 +71,11 @@ class AdaptiveLimiter:
         # Mutations: stricter by default
         return (120, 2.0)
 
-    def _key(
-        self,
-        path: str,
-        method: str,
-        client_ip: str,
-        auth_header: Optional[str],
-        api_key: Optional[str] = None,
-    ) -> str:
-        credential = api_key
-        if auth_header and auth_header.startswith(("Bearer ", "ApiKey ")):
-            credential = auth_header.split(" ", 1)[1].strip()
-        if credential:
-            # Use a longer digest segment to reduce collision risk
-            digest = hashlib.sha256(credential.encode("utf-8")).hexdigest()[:32]
-            return f"auth:{digest}"
+    def _key(self, client_ip: str, authenticated_subject: str | None) -> str:
+        # Keep only verified account identifiers or validated client addresses.
+        # Raw caller-supplied credentials must never define an independent bucket.
+        if authenticated_subject is not None:
+            return f"user:{authenticated_subject}"
         return f"ip:{client_ip}"
 
     async def _get_bucket(self, key: str, capacity: int, refill: float) -> _TokenBucket:
@@ -121,8 +110,7 @@ class AdaptiveLimiter:
         path: str,
         method: str,
         client_ip: str,
-        auth_header: Optional[str],
-        api_key: Optional[str] = None,
+        authenticated_subject: str | None = None,
     ) -> Tuple[bool, int, int, int]:
         """Attempt to consume a token.
         Returns (allowed, retry_after_seconds, remaining_tokens, capacity)
@@ -132,7 +120,7 @@ class AdaptiveLimiter:
             return True, 0, cap, cap
 
         capacity, refill = self._route_params(path, method)
-        key = self._key(path, method, client_ip, auth_header, api_key)
+        key = self._key(client_ip, authenticated_subject)
         bucket = await self._get_bucket(key, capacity, refill)
 
         async with bucket.lock:
@@ -307,8 +295,7 @@ async def rate_limit_middleware(request: Request, call_next):
         path=request.url.path,
         method=request.method,
         client_ip=client_ip,
-        auth_header=request.headers.get("Authorization"),
-        api_key=request.headers.get("X-API-Key"),
+        authenticated_subject=getattr(request.state, "rate_limit_subject", None),
     )
 
     if not allowed:

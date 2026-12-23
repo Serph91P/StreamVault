@@ -213,7 +213,7 @@ def test_rate_limit_middleware_validates_forwarded_identity_like_websocket(monke
     assert captured_ip("198.51.100.4", "203.0.113.9") == "198.51.100.4"
 
 
-def test_rate_limiter_uses_monotonic_fake_clock_and_distinct_api_key_identities(
+def test_rate_limiter_uses_monotonic_fake_clock_and_distinct_verified_subjects(
     monkeypatch,
 ):
     from app.config.settings import settings
@@ -230,29 +230,26 @@ def test_rate_limiter_uses_monotonic_fake_clock_and_distinct_api_key_identities(
             path="/api/write",
             method="POST",
             client_ip="198.51.100.1",
-            auth_header=None,
-            api_key="key-one",
+            authenticated_subject="1",
         )
         blocked = await limiter.acquire(
             path="/api/write",
             method="POST",
             client_ip="198.51.100.1",
-            auth_header=None,
-            api_key="key-one",
+            authenticated_subject="1",
         )
         separate = await limiter.acquire(
             path="/api/write",
             method="POST",
             client_ip="198.51.100.1",
-            auth_header="ApiKey key-two",
+            authenticated_subject="2",
         )
         clock.now += 1.0
         refilled = await limiter.acquire(
             path="/api/write",
             method="POST",
             client_ip="198.51.100.1",
-            auth_header=None,
-            api_key="key-one",
+            authenticated_subject="1",
         )
         return first, blocked, separate, refilled
 
@@ -263,6 +260,51 @@ def test_rate_limiter_uses_monotonic_fake_clock_and_distinct_api_key_identities(
     assert separate[0] is True
     assert refilled[0] is True
     assert len(limiter._buckets) <= 2
+
+
+def test_rate_limiter_keeps_subject_and_ip_namespaces_separate():
+    limiter = AdaptiveLimiter()
+    assert limiter._key("198.51.100.1", "1") == "user:1"
+    assert limiter._key("198.51.100.2", "1") == "user:1"
+    assert limiter._key("198.51.100.1", None) == "ip:198.51.100.1"
+
+
+def test_unverified_headers_do_not_create_independent_rate_limit_buckets(monkeypatch):
+    from app.config.settings import settings
+
+    monkeypatch.setattr(settings, "RATE_LIMIT_ENABLED", True)
+    monkeypatch.setattr(settings, "RATE_LIMIT_MAX_WAIT_MS", 0)
+    app = FastAPI()
+
+    @app.post("/auth/login-probe")
+    async def public_probe():
+        return {"ok": True}
+
+    limiter = AdaptiveLimiter()
+    monkeypatch.setattr(limiter, "_route_params", lambda path, method: (1, 0.001))
+    app.state.rate_limiter = limiter
+    app.middleware("http")(rate_limit_middleware)
+    app.add_middleware(AuthMiddleware)
+
+    with TestClient(app, client=("198.51.100.8", 50000)) as client:
+        assert (
+            client.post(
+                "/auth/login-probe", headers={"Authorization": "Bearer arbitrary-one"}
+            ).status_code
+            == 200
+        )
+        assert (
+            client.post(
+                "/auth/login-probe",
+                headers={
+                    "Authorization": "Bearer arbitrary-two",
+                    "X-API-Key": "arbitrary-three",
+                },
+            ).status_code
+            == 429
+        )
+
+    assert len(limiter._buckets) == 1
 
 
 def test_rate_limit_429_is_structured_json(monkeypatch):

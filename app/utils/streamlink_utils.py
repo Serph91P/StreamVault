@@ -337,20 +337,15 @@ def _add_proxy_settings(
         return cmd
 
     proxy_label = "HTTP" if http_proxy else "HTTPS"
+    # Diagnostics must not contain any part of the credential-bearing setting,
+    # even when an incorrectly pasted value parses as a hostname.
     if not proxy_url.startswith(("http://", "https://")):
-        error_msg = (
-            f"{proxy_label} proxy URL must start with 'http://' or 'https://'. "
-            f"Current value: {sanitize_proxy_url_for_logging(proxy_url)}"
-        )
-        logger.error(f"PROXY_VALIDATION_FAILED: {error_msg}")
+        error_msg = f"{proxy_label} proxy URL must start with 'http://' or 'https://'."
+        logger.error("PROXY_VALIDATION_FAILED: %s", error_msg)
         raise ValueError(error_msg)
 
     cmd.append(f"--http-proxy={proxy_url}")
-    logger.debug(
-        "Using %s proxy via --http-proxy: %s",
-        proxy_label,
-        sanitize_proxy_url_for_logging(proxy_url),
-    )
+    logger.debug("Using %s proxy via --http-proxy", proxy_label)
 
     seg_timeout = "60" if not force_mode else "90"
     stream_timeout = "300" if not force_mode else "360"

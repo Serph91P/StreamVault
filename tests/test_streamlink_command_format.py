@@ -242,7 +242,9 @@ def test_proxy_probe_and_stream_info_use_one_http_proxy_argument(
         assert not any(arg.startswith("--https-proxy=") for arg in command)
 
 
-def test_proxy_diagnostics_retain_only_host_port(monkeypatch, caplog, tmp_path: Path):
+def test_proxy_command_diagnostics_do_not_log_configured_url(
+    monkeypatch, caplog, tmp_path: Path
+):
     proxy_url = (
         "https://user:password@proxy.example:8443/signed/path?token=secret#fragment"
     )
@@ -276,8 +278,10 @@ def test_proxy_diagnostics_retain_only_host_port(monkeypatch, caplog, tmp_path: 
         if "proxy" in record.getMessage().lower()
     )
     diagnostics = f"{diagnostics}\n{exc_info.value}"
-    assert "proxy.example:8443" in diagnostics
+    assert "Using HTTPS proxy via --http-proxy" in diagnostics
+    assert "HTTP proxy URL must start with" in diagnostics
     for secret in (
+        "proxy.example:8443",
         "user",
         "password",
         "signed",
