@@ -184,7 +184,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, shallowRef, computed, nextTick, onMounted, onBeforeUnmount, watch, type Component } from 'vue'
+import { ref, shallowRef, computed, onMounted, onBeforeUnmount, watch, type Component } from 'vue'
 import { RouterLink, useRoute } from 'vue-router'
 import { useNotificationSettings } from '@/composables/useNotificationSettings'
 import { useRecordingSettings } from '@/composables/useRecordingSettings'
@@ -254,6 +254,7 @@ const panelRegion = ref<HTMLElement | null>(null)
 let panelHostRequest = 0
 let panelHostAttempt = 0
 let acceptsPanelHost = true
+let focusMoved = false
 
 type SettingsPanelHostLoader = {
   loadSettingsPanelHost: (attempt: number) => Promise<{ default: Component }>
@@ -292,13 +293,12 @@ async function loadPanelHost() {
   }
 }
 
-async function focusPanelRegion() {
-  await nextTick()
-  await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()))
-  panelRegion.value?.focus({ preventScroll: true })
+function noteFocusMove() {
+  focusMoved = true
 }
 
 function retryPanelHost() {
+  focusMoved = false
   void loadPanelHost()
 }
 
@@ -308,17 +308,17 @@ watch(() => route.query.section, (section) => {
   }
 })
 
-watch(activeSection, async () => {
-  if (!panelHost.value) return
-  await focusPanelRegion()
-})
+// A section choice starts a new handoff, even while the host is still pending.
+watch(activeSection, () => { focusMoved = false }, { flush: 'sync' })
 
-watch([panelHost, isLoading], async ([host, loading]) => {
-  // Settings data and the lazy panel resolve independently. Hand focus to the
-  // named region only after both are renderable, whichever one finishes last.
-  // This also covers a successful retry after one or more chunk failures.
-  if (!host || loading) return
-  await focusPanelRegion()
+watch([activeSection, panelHost, isLoading], ([, host, loading], _, onCleanup) => {
+  if (!host || loading || focusMoved) return
+  // Retry removes its trigger. Track subsequent focus moves rather than treating
+  // the resulting body focus as a new user choice. Recheck at the actual handoff.
+  const frame = requestAnimationFrame(() => {
+    if (!focusMoved) panelRegion.value?.focus({ preventScroll: true })
+  })
+  onCleanup(() => cancelAnimationFrame(frame))
 }, { flush: 'post' })
 
 // Version information
@@ -498,11 +498,14 @@ const activePanelListeners = computed(() => {
 
 // Initialize
 onMounted(() => {
+  focusMoved = document.activeElement !== document.body
+  document.addEventListener('focusin', noteFocusMove)
   loadAllSettings()
   void loadPanelHost()
 })
 
 onBeforeUnmount(() => {
+  document.removeEventListener('focusin', noteFocusMove)
   acceptsPanelHost = false
   panelHostRequest += 1
 })
@@ -527,7 +530,6 @@ onBeforeUnmount(() => {
 .settings-section-panel {
   border: 0;
   border-radius: 0;
-  background: transparent;
 }
 
 // Loading

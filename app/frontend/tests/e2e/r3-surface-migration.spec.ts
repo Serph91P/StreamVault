@@ -1,6 +1,6 @@
 import { expect, test, type Page } from '@playwright/test'
 
-const routes = ['/', '/streamers', '/videos', '/settings', '/subscriptions', '/admin'] as const
+const routes = ['/', '/streamers', '/videos', '/subscriptions', '/admin'] as const
 
 test.use({ locale: 'en-US', timezoneId: 'UTC', reducedMotion: 'reduce' })
 
@@ -44,6 +44,47 @@ test('R3 core routes use opaque in-flow surfaces without hover elevation', async
     }
   }
 })
+
+for (const theme of ['light', 'dark'] as const) {
+  test(`R3 Settings panel stays opaque and non-elevating in ${theme} mode`, async ({ page }) => {
+    await prepare(page, theme)
+    let releaseLoader!: () => void
+    const gate = new Promise<void>(resolve => { releaseLoader = resolve })
+    await page.route(/\/assets\/settings-panel-host-loader\.js(?:\?.*)?$/, async route => {
+      await gate
+      await route.continue()
+    })
+
+    try {
+      await page.goto('/settings', { waitUntil: 'domcontentloaded' })
+      await expect(page.locator('main.main-content')).toBeVisible()
+      await expectOpaqueSurface(page, '.app-header')
+      const root = page.locator('html')
+      if (theme === 'light') await expect(root).toHaveAttribute('data-theme', 'light')
+      else await expect(root).not.toHaveAttribute('data-theme', 'light')
+
+      const panel = page.locator('.base-panel.settings-section-panel')
+      const loading = panel.locator('.panel-load-state')
+      const background = () => panel.evaluate(element => getComputedStyle(element).backgroundColor)
+      await expect(loading).toBeVisible()
+      await expect(panel).toBeVisible()
+      const pendingBackground = await background()
+
+      releaseLoader()
+      await expect(panel.getByLabel('Twitch OAuth token')).toBeVisible()
+      await expect(loading).toHaveCount(0)
+      await expect(panel).toBeVisible()
+      await expect(panel).toHaveCSS('backdrop-filter', 'none')
+      const transform = await panel.evaluate(element => getComputedStyle(element).transform)
+      await panel.hover()
+      await expect(panel).toHaveCSS('transform', transform)
+      const opaque = expect.stringMatching(/^rgb\(/)
+      expect({ pending: pendingBackground, loaded: await background() }).toEqual({ pending: opaque, loaded: opaque })
+    } finally {
+      releaseLoader()
+    }
+  })
+}
 
 test('R3 queue and notification dialogs remain opaque and keyboard-closeable', async ({ page }, testInfo) => {
   test.skip(testInfo.project.name !== 'desktop')
