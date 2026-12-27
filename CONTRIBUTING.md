@@ -61,10 +61,18 @@ cp .env.example .env
 docker-compose up -d db
 ```
 
-5. **Run migrations**:
-```bash
-python -m app.migrations_init
-```
+5. **Run migrations** from the repository root. Set `DATABASE_URL` in the
+   environment or in `.env` to the intended development PostgreSQL database,
+   including its database name. The command modifies that database; back up
+   any data you need to keep before running it.
+   ```bash
+   python -m app.migrations_init
+   ```
+   This runs the application's legacy and Alembic migrations. A successful
+   run can be repeated; missing or invalid configuration and migration failures
+   exit nonzero without printing connection details. CI checks the CLI on a
+   dedicated disposable database, separate from the two databases used by the
+   scoped migration check.
 
 6. **Start development server**:
 ```bash

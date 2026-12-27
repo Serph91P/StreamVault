@@ -67,9 +67,11 @@ jobs:
         run: uv run pytest tests/ -v --tb=short
           
       - name: Check migrations
-        run: uv run python -m app.migrations_init
+        run: |
+          docker exec "${{ job.services.postgres.id }}" createdb -U streamvault_ci streamvault_cli_migration_test
+          uv run python tests/assert_migration_cli_postgres.py
         env:
-          DATABASE_URL: postgresql://streamvault_ci:ci-placeholder@localhost:5432/streamvault_ci
+          DATABASE_URL: postgresql://streamvault_ci:ci-placeholder@localhost:5432/streamvault_cli_migration_test
           TWITCH_APP_ID: ci-placeholder
           TWITCH_APP_SECRET: ci-placeholder
           BASE_URL: http://localhost:7000

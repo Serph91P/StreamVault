@@ -65,8 +65,14 @@ def test_migration_configuration_uses_a_real_isolated_postgres_service(workflow)
         step for step in test["steps"] if step.get("name") == "Check migrations"
     )
     assert migration["env"]["DATABASE_URL"].startswith("postgresql://")
-    assert "localhost:5432/streamvault_ci" in migration["env"]["DATABASE_URL"]
-    assert migration["run"] == "uv run python -m app.migrations_init"
+    assert migration["env"]["DATABASE_URL"].endswith(
+        "localhost:5432/streamvault_cli_migration_test"
+    )
+    assert migration["run"].splitlines() == [
+        'docker exec "${{ job.services.postgres.id }}" createdb -U streamvault_ci streamvault_cli_migration_test',
+        "uv run python tests/assert_migration_cli_postgres.py",
+    ]
+    assert "if" not in migration and not migration.get("continue-on-error")
     fresh = next(
         step
         for step in test["steps"]
@@ -76,7 +82,13 @@ def test_migration_configuration_uses_a_real_isolated_postgres_service(workflow)
         "uv run python tests/assert_scoped_migration_postgres.py --all" in fresh["run"]
     )
     assert "createdb -U streamvault_ci streamvault_ci_scoped" in fresh["run"]
-    assert fresh["env"]["DATABASE_URL"] == migration["env"]["DATABASE_URL"]
+    assert fresh["env"]["DATABASE_URL"].endswith(
+        f"localhost:5432/{postgres['env']['POSTGRES_DB']}"
+    )
+    assert migration["env"]["DATABASE_URL"] not in (
+        fresh["env"]["DATABASE_URL"],
+        fresh["env"]["SCOPED_MIGRATION_TEST_URL"],
+    )
     assert fresh["env"]["SCOPED_MIGRATION_TEST_URL"].endswith("/streamvault_ci_scoped")
 
 
