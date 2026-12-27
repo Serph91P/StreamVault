@@ -36,7 +36,7 @@ jobs:
       - name: Install locked security dependencies
         run: |
           python -m pip install --upgrade pip
-          python -m pip install uv==0.11.6
+          python -m pip install uv==0.14.0
           uv lock --check
           uv sync --locked --group security --reinstall-package streamvault
 
@@ -81,7 +81,7 @@ jobs:
       - name: Install locked security dependencies
         run: |
           python -m pip install --upgrade pip
-          python -m pip install uv==0.11.6
+          python -m pip install uv==0.14.0
           uv lock --check
           uv sync --locked --group security --reinstall-package streamvault
 

@@ -34,7 +34,7 @@ jobs:
       - name: Install locked test runner
         run: |
           python -m pip install --upgrade pip
-          python -m pip install uv==0.11.6
+          python -m pip install uv==0.14.0
 
       - name: Install media test dependencies
         run: |
@@ -108,7 +108,7 @@ jobs:
       - name: Install locked test dependencies
         run: |
           python -m pip install --upgrade pip
-          python -m pip install uv==0.11.6
+          python -m pip install uv==0.14.0
           uv lock --check
           uv sync --locked --all-groups --reinstall-package streamvault
 
@@ -147,7 +147,7 @@ jobs:
 
       - name: Upload coverage to Codecov
         if: always() && hashFiles('coverage.xml') != ''
-        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7
+        uses: codecov/codecov-action@84b928902c8a96b3233d9019a0c1384c2a593d32 # v7.2.0
         with:
           files: ./coverage.xml
           flags: backend
@@ -363,7 +363,7 @@ jobs:
           cache: pip
       - name: Install locked factory and browser dependencies
         run: |
-          python -m pip install uv==0.11.6
+          python -m pip install uv==0.14.0
           uv sync --locked --all-groups
           npm ci --prefer-offline --prefix app/frontend
           cd app/frontend
@@ -492,7 +492,7 @@ jobs:
           cache-dependency-path: app/frontend/package-lock.json
       - name: Install locked dependencies and Chromium
         run: |
-          python -m pip install uv==0.11.6
+          python -m pip install uv==0.14.0
           uv sync --locked --all-groups
           npm ci --prefix app/frontend --prefer-offline
           cd app/frontend && npx playwright install --with-deps chromium
@@ -532,7 +532,7 @@ jobs:
       - name: Install locked typing dependencies
         run: |
           python -m pip install --upgrade pip
-          python -m pip install uv==0.11.6
+          python -m pip install uv==0.14.0
           uv lock --check
           uv sync --locked --all-groups --reinstall-package streamvault
 
@@ -646,7 +646,7 @@ jobs:
       - name: Python dependency security check
         run: |
           python -m pip install --upgrade pip
-          python -m pip install uv==0.11.6
+          python -m pip install uv==0.14.0
           uv lock --check
           uv sync --locked --all-groups --reinstall-package streamvault
 
