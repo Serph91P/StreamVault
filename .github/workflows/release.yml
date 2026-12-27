@@ -299,6 +299,7 @@ jobs:
           TRIVY_DB_REPOSITORY: 'ghcr.io/aquasecurity/trivy-db:2'
           TRIVY_JAVA_DB_REPOSITORY: 'ghcr.io/aquasecurity/trivy-java-db:1'
         with:
+          version: 'v0.77.0'
           image-ref: ${{ steps.image_name.outputs.full_ref }}
           format: 'sarif'
           output: 'trivy-results.sarif'
