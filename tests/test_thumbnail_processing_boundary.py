@@ -6,7 +6,7 @@ from datetime import datetime, timezone
 from threading import get_ident
 
 import pytest
-from PIL import Image
+from tests.image_fixtures import inspect_image
 from sqlalchemy import event, select
 
 from app.database import Base, DatabaseLifecycle
@@ -149,10 +149,7 @@ async def test_thumbnail_handler_uses_closed_owned_sessions_and_native_frames(
                 metadata = session.scalar(select(StreamMetadata))
                 if case in {"valid", "cached"}:
                     assert metadata.thumbnail_path == str(thumbnail)
-                    with Image.open(thumbnail) as image:
-                        assert image.format == "JPEG"
-                        assert image.size == (640, 360)
-                        image.verify()
+                    assert inspect_image(thumbnail) == ("JPEG", (640, 360))
                 else:
                     assert metadata is None
                     assert not thumbnail.exists()

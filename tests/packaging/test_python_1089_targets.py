@@ -10,19 +10,19 @@ import pytest
 ROOT = Path(__file__).resolve().parents[2]
 RUNTIME_AND_TOOL_TARGETS = {
     "pytest-cov": "7.1.0",
-    "fastapi": "0.167.0",
+    "fastapi": "0.168.4",
     "psycopg": "3.3.10",
     "psycopg-binary": "3.3.10",
     "pydantic-settings": "2.16.4",
-    "ruff": "0.17.7",
+    "ruff": "0.17.8",
     "pytest-asyncio": "1.5.0",
     "annotated-doc": "0.0.7",
     "argon2-cffi-bindings": "26.2.0",
     "apprise": "2.4.0",
     "cachetools": "8.0.5",
-    "mypy": "2.4.1",
-    "multidict": "7.2.1",
-    "pycryptodome": "4.7.0",
+    "mypy": "2.5.0",
+    "multidict": "7.3.0",
+    "pycryptodome": "4.8.0",
 }
 BUILD_TARGETS = {"setuptools": "84.2.1", "setuptools-scm": "10.3.4"}
 

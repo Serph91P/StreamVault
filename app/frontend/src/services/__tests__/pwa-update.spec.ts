@@ -10,7 +10,7 @@ const register = (options: RegisterSWOptions) => {
 beforeEach(() => {
   vi.resetModules()
   boundary.update.mockReset().mockResolvedValue(undefined)
-  vi.stubGlobal('location', { href: 'http://localhost/auth/login#install', assign: vi.fn(), reload: vi.fn() })
+  vi.stubGlobal('location', { href: 'http://localhost/auth/login#install', origin: 'http://localhost', assign: vi.fn(), reload: vi.fn() })
 })
 
 describe('page-owned PWA update lifecycle', () => {
@@ -50,7 +50,7 @@ describe('page-owned PWA update lifecycle', () => {
     expect(location.assign).not.toHaveBeenCalled()
     boundary.options.onNeedReload?.()
     boundary.options.onNeedReload?.()
-    expect(location.assign).toHaveBeenCalledExactlyOnceWith('/settings?tab=pwa#install')
+    expect(location.assign).toHaveBeenCalledExactlyOnceWith('http://localhost/settings?tab=pwa#install')
   })
 
   it('applies an already active foreign update through a real document transition, not inert skipWaiting', async () => {
@@ -76,7 +76,7 @@ describe('page-owned PWA update lifecycle', () => {
     expect(boundary.update).toHaveBeenCalledOnce()
     container.dispatchEvent(new Event('controllerchange'))
     boundary.options.onNeedReload?.()
-    expect(location.assign).toHaveBeenCalledExactlyOnceWith('/settings?section=pwa#install')
+    expect(location.assign).toHaveBeenCalledExactlyOnceWith('http://localhost/settings?section=pwa#install')
   })
 
   it.each(['https://outside.test', '//outside.test', '/\\\\outside.test', 'javascript:alert(1)'])(
@@ -85,9 +85,22 @@ describe('page-owned PWA update lifecycle', () => {
       state.initializePWAUpdates(register)
       boundary.options.onNeedReload?.()
       expect(await state.applyPWAUpdate(target)).toBe(true)
-      expect(location.assign).toHaveBeenCalledExactlyOnceWith('/')
+      expect(location.assign).toHaveBeenCalledExactlyOnceWith('http://localhost/')
     },
   )
+
+  it.each([
+    ['/safe/../settings?tab=pwa#install', 'http://localhost/settings?tab=pwa#install'],
+    ['http://localhost//outside.test/path', 'http://localhost//outside.test/path'],
+    ['blob:http://localhost/unsafe', 'http://localhost/'],
+    ['http://user:password@localhost/settings', 'http://localhost/'],
+  ])('uses only an anchored canonical HTTP(S) destination: %s', async (target, expected) => {
+    const state = await import('../pwa-update')
+    state.initializePWAUpdates(register)
+    boundary.options.onNeedReload?.()
+    expect(await state.applyPWAUpdate(target)).toBe(true)
+    expect(location.assign).toHaveBeenCalledExactlyOnceWith(expected)
+  })
 
   it('retains pending state and allows deliberate retry when activation fails', async () => {
     const state = await import('../pwa-update')
@@ -99,6 +112,6 @@ describe('page-owned PWA update lifecycle', () => {
     expect(location.assign).not.toHaveBeenCalled()
     expect(await state.applyPWAUpdate('/settings')).toBe(true)
     boundary.options.onNeedReload?.()
-    expect(location.assign).toHaveBeenCalledExactlyOnceWith('/settings')
+    expect(location.assign).toHaveBeenCalledExactlyOnceWith('http://localhost/settings')
   })
 })

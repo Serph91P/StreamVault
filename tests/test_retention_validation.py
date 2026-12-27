@@ -3,6 +3,7 @@
 import asyncio
 from datetime import datetime, timedelta, timezone
 import json
+import importlib
 
 import pytest
 from sqlalchemy import select
@@ -99,12 +100,11 @@ def test_timeframe_validation_retains_files_rows_and_tasks(
     assert snapshot(retention) == before
 
 
-MAX_DAYS = datetime.now(timezone.utc).toordinal() - 1
-BOUNDS = [("count", 2**31 - 1), ("size", 2**33 - 1), ("age", MAX_DAYS)]
+BOUNDS = [("count", 2**31 - 1), ("size", 2**33 - 1), ("age", None)]
 
 
 @pytest.mark.parametrize("entry", ["global", "channel", "policy-save", "custom"])
-@pytest.mark.parametrize("kind,maximum", BOUNDS)
+@pytest.mark.parametrize("kind,maximum", BOUNDS, ids=["count", "size", "age"])
 @pytest.mark.parametrize(
     "case",
     [
@@ -118,7 +118,30 @@ BOUNDS = [("count", 2**31 - 1), ("size", 2**33 - 1), ("age", MAX_DAYS)]
         "preservation",
     ],
 )
-def test_policy_boundaries_and_effects(retention, entry, kind, maximum, case):
+def test_policy_boundaries_and_effects(
+    retention, entry, kind, maximum, case, monkeypatch
+):
+    if kind == "age":
+        # Derive the date-sensitive bound at execution, not collection. Give
+        # validation and cutoff calculation the same UTC instant even if the
+        # test runner crosses midnight while executing this API request.
+        now = datetime.now(timezone.utc)
+
+        class FrozenClock(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return (
+                    now.astimezone(tz) if tz is not None else now.replace(tzinfo=None)
+                )
+
+        monkeypatch.setattr("app.schemas.recording.datetime", FrozenClock)
+        monkeypatch.setattr(
+            importlib.import_module("app.services.system.cleanup_service"),
+            "datetime",
+            FrozenClock,
+        )
+        maximum = now.toordinal() - 1
+
     value = {
         "negative": -1,
         "zero": 0,
