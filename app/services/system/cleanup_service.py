@@ -2,12 +2,13 @@ import os
 import json
 import logging
 import shutil
-from datetime import datetime, timedelta, time
-from typing import List, Dict, Optional, Tuple, Any, Set
+from datetime import datetime, timedelta, time, timezone
+from typing import List, Dict, Optional, Tuple, Any
 from sqlalchemy.orm import Session
-from sqlalchemy import desc, asc
+from pydantic import TypeAdapter, ValidationError
 
 from app.models import (
+    Category,
     Stream,
     Streamer,
     RecordingSettings,
@@ -16,510 +17,287 @@ from app.models import (
     StreamMetadata,
 )
 from app.database import SessionLocal
-from app.services.recording.config_manager import ConfigManager
-from app.schemas.recording import CleanupPolicyType
+from app.schemas.recording import (
+    CleanupPolicySchema,
+    CleanupPolicyType,
+    MAX_RECORDING_COUNT,
+    MaxStreams,
+    utc_datetime,
+)
 from app.utils.security import validate_path_security, is_path_within_base
 from app.config.settings import get_settings
+from app.config.settings import Settings
+from app.utils.async_db_utils import run_in_thread_pool
+from collections.abc import Callable
+from app.services.system.logging_service import LoggingService
 
 logger = logging.getLogger("streamvault")
+_max_streams_adapter: TypeAdapter[int] = TypeAdapter(MaxStreams)
+
+
+class InvalidRetentionPolicy(ValueError):
+    """An invalid cleanup instruction must not fall through to another policy."""
+
+
+def _validated_policy(value: object, source: str) -> CleanupPolicySchema:
+    try:
+        return CleanupPolicySchema.model_validate(value)
+    except ValidationError as error:
+        issue = error.errors(include_url=False, include_input=False)[0]
+        field = ".".join(map(str, issue["loc"])) or "cleanup_policy"
+        raise InvalidRetentionPolicy(
+            f"Invalid {source} retention policy: {field}: {issue['msg']}. Correct the cleanup settings before retrying."
+        ) from None
 
 
 class CleanupService:
     """Service for cleaning up old recordings with advanced policies"""
 
-    @staticmethod
-    def _parse_cleanup_policy(policy_str: Optional[str]) -> Optional[Dict[str, Any]]:
-        """Parse the cleanup policy from JSON string"""
-        if not policy_str:
-            return None
+    def __init__(
+        self,
+        *,
+        session_factory: Callable[[], Session] | None = None,
+        settings: Settings | None = None,
+        activity_logger: LoggingService | None = None,
+    ) -> None:
+        self._session_factory = session_factory or SessionLocal
+        self._settings = settings
+        self._activity_logger = activity_logger
 
+    @property
+    def _logger(self) -> logging.Logger:
+        return (
+            self._activity_logger.recording_logger
+            if self._activity_logger is not None
+            else logger
+        )
+
+    def _validate_path(self, path: str, operation: str = "access") -> str:
+        return validate_path_security(
+            path,
+            operation,
+            recording_directory=self._settings.RECORDING_DIRECTORY
+            if self._settings is not None
+            else None,
+        )
+
+    async def cleanup_old_recordings(
+        self, streamer_id: int, custom_policy: Optional[Dict[str, Any]] = None
+    ) -> Tuple[int, List[str]]:
+        return await run_in_thread_pool(
+            self._cleanup_old_recordings, streamer_id, custom_policy=custom_policy
+        )
+
+    async def get_storage_usage(self, streamer_id: int) -> Dict[str, Any]:
+        return await run_in_thread_pool(self._get_storage_usage, streamer_id)
+
+    async def run_scheduled_cleanup(self) -> None:
+        await run_in_thread_pool(self._run_scheduled_cleanup)
+
+    async def simulate_cleanup(
+        self, streamer_id: int, custom_policy: Optional[Dict[str, Any]] = None
+    ) -> tuple[int, dict[str, object] | list[dict[str, object]]]:
+        return await run_in_thread_pool(
+            self._simulate_cleanup, streamer_id, custom_policy=custom_policy
+        )
+
+    async def cleanup_orphaned_files(
+        self, recordings_root: Optional[str] = None
+    ) -> Tuple[int, List[str]]:
+        return await run_in_thread_pool(self._cleanup_orphaned_files, recordings_root)
+
+    def _parse_cleanup_policy(
+        self, policy_str: str, source: str
+    ) -> CleanupPolicySchema:
         try:
-            return json.loads(policy_str)
-        except Exception as e:
-            logger.error(f"Error parsing cleanup policy: {e}")
-            return None
+            raw = json.loads(policy_str)
+        except ValueError, TypeError, RecursionError:
+            raise InvalidRetentionPolicy(
+                f"Invalid {source} retention policy: cleanup_policy is not valid JSON. Correct the cleanup settings before retrying."
+            ) from None
+        return _validated_policy(raw, source)
 
-    @staticmethod
-    def _get_effective_cleanup_policy(streamer_id: int, db: Session) -> Dict[str, Any]:
-        """Get the effective cleanup policy for a streamer, considering overrides"""
-        # First check streamer-specific settings
-        streamer_settings = (
+    def _get_effective_cleanup_policy(
+        self, streamer_id: int, db: Session
+    ) -> CleanupPolicySchema | None:
+        channel = (
             db.query(StreamerRecordingSettings)
-            .filter(StreamerRecordingSettings.streamer_id == streamer_id)
+            .filter_by(streamer_id=streamer_id)
             .first()
         )
-
-        # If streamer has settings and explicitly wants to use custom policy
         if (
-            streamer_settings
-            and not streamer_settings.use_global_cleanup_policy
-            and streamer_settings.cleanup_policy
+            channel
+            and not channel.use_global_cleanup_policy
+            and channel.cleanup_policy is not None
         ):
-            policy = CleanupService._parse_cleanup_policy(
-                streamer_settings.cleanup_policy
-            )
-            if policy:
-                logger.debug(
-                    f"Using streamer-specific cleanup policy for streamer {streamer_id}"
-                )
-                return policy
+            return self._parse_cleanup_policy(channel.cleanup_policy, "channel")
 
-        # Use global settings (default behavior)
         global_settings = db.query(RecordingSettings).first()
-        if global_settings and global_settings.cleanup_policy:
-            policy = CleanupService._parse_cleanup_policy(
-                global_settings.cleanup_policy
-            )
-            if policy:
-                logger.debug(f"Using global cleanup policy for streamer {streamer_id}")
-                return policy
+        if global_settings and global_settings.cleanup_policy is not None:
+            return self._parse_cleanup_policy(global_settings.cleanup_policy, "global")
 
-        # If no policy is set anywhere, fall back to the max_streams setting
-        config_manager = ConfigManager()
-        max_streams = config_manager.get_max_streams(streamer_id)
+        # Validate the legacy limit before comparing or falling back. A channel
+        # override wins when positive; the effective limit 0 means unlimited.
+        for source, field, raw_limit in (
+            ("channel", "max_streams", channel.max_streams if channel else None),
+            (
+                "global",
+                "max_streams_per_streamer",
+                global_settings.max_streams_per_streamer if global_settings else None,
+            ),
+        ):
+            if raw_limit is None:
+                continue
+            try:
+                limit = _max_streams_adapter.validate_python(raw_limit)
+            except ValidationError:
+                raise InvalidRetentionPolicy(
+                    f"Invalid {source} retention policy: {field} must be an integer from 0 to {MAX_RECORDING_COUNT}. Correct the cleanup settings before retrying."
+                ) from None
+            if limit > 0:
+                return CleanupPolicySchema(
+                    type=CleanupPolicyType.COUNT,
+                    threshold=limit,
+                    preserve_categories=[],
+                )
+        return None
 
-        # CRITICAL FIX: max_streams = 0 means "unlimited" (no cleanup)
-        # Previously, 0 was incorrectly treated as "not set" and defaulted to threshold=10
-        # which caused all recordings beyond 10 to be automatically deleted!
-        if max_streams == 0:
-            # No cleanup policy configured and max_streams is unlimited
-            # Return None to indicate no cleanup should be performed
-            logger.debug(
-                f"No cleanup policy for streamer {streamer_id} (max_streams=0 means unlimited)"
-            )
-            return None
+    def _resolve_policy(
+        self, streamer_id: int, db: Session, custom_policy: dict[str, Any] | None
+    ) -> CleanupPolicySchema | None:
+        if custom_policy is not None:
+            return _validated_policy(custom_policy, "custom")
+        return self._get_effective_cleanup_policy(streamer_id, db)
 
-        # Return default policy only when max_streams is explicitly set to a positive value
-        logger.debug(
-            f"Using default cleanup policy for streamer {streamer_id}: count-based with threshold {max_streams}"
-        )
-        return {
-            "type": CleanupPolicyType.COUNT.value,
-            "threshold": max_streams,
-            "preserve_favorites": True,
-            "preserve_categories": [],
-        }
-
-    @staticmethod
-    def _get_favorite_categories(db: Session) -> Set[int]:
-        """Get IDs of all favorite categories across all users"""
-        favorite_categories = db.query(FavoriteCategory.category_id).all()
-        return {fc[0] for fc in favorite_categories}
-
-    @staticmethod
-    async def cleanup_old_recordings(
+    def _cleanup_old_recordings(
+        self,
         streamer_id: int,
         db: Optional[Session] = None,
         custom_policy: Optional[Dict[str, Any]] = None,
     ) -> Tuple[int, List[str]]:
-        """
-        Delete recordings based on the streamer's cleanup policy
-
-        Args:
-            streamer_id: ID of the streamer
-            db: Database session
-            custom_policy: Override the stored policy with this one
-
-        Returns:
-            Tuple containing (number of deleted recordings, list of deleted file paths)
-        """
-        close_db = False
+        close_db = db is None
         if db is None:
-            db = SessionLocal()
-            close_db = True
-
+            db = self._session_factory()
         try:
-            # Get the policy to apply
-            policy = custom_policy or CleanupService._get_effective_cleanup_policy(
-                streamer_id, db
-            )
-
-            # CRITICAL: If no policy is configured (None), skip cleanup entirely
-            # This happens when max_streams=0 (unlimited) and no explicit cleanup policy is set
+            policy = self._resolve_policy(streamer_id, db, custom_policy)
             if policy is None:
-                logger.debug(
-                    f"No cleanup policy for streamer {streamer_id}, skipping cleanup (unlimited retention)"
-                )
                 return 0, []
-
-            policy_type = policy.get("type", CleanupPolicyType.COUNT.value)
-            threshold = policy.get("threshold", 10)
-            preserve_favorites = policy.get("preserve_favorites", True)
-            preserve_categories = policy.get("preserve_categories", [])
-            preserve_timeframe = policy.get("preserve_timeframe", {})
-
-            # Get favorite categories if needed
-            favorite_category_ids = set()
-            if preserve_favorites:
-                favorite_category_ids = CleanupService._get_favorite_categories(db)
-
-            # Get all completed recordings for this streamer
-            # LOGIC CHANGE: Now filters by ended_at instead of recording_path
-            # Reason: Cleanup should also remove database records of streams where:
-            #   1. Recording file was already deleted manually
-            #   2. Recording failed but stream metadata exists
-            #   3. Recording was moved/renamed outside of StreamVault
-            # This ensures complete cleanup of old stream history, not just files.
-            # If you want to preserve stream history without files, use preserve_favorites.
-
-            # SAFETY: Filter out streams that are too recent to prevent race conditions
-            # Don't delete streams that ended less than 5 minutes ago to avoid deleting
-            # files that are still being processed (remux, metadata generation, etc.)
-            from datetime import datetime, timezone, timedelta
-
-            safety_threshold = datetime.now(timezone.utc) - timedelta(minutes=5)
-
-            streams_query = db.query(Stream).filter(
-                Stream.streamer_id == streamer_id,
-                Stream.ended_at.isnot(
-                    None
-                ),  # Only completed recordings (not currently recording)
-                Stream.ended_at
-                < safety_threshold,  # Only streams that ended more than 5 minutes ago
+            return self._delete_streams(
+                self._select_streams(streamer_id, db, policy), db
             )
-
-            # Log which policy is being applied for debugging
-            logger.info(
-                f"Applying cleanup policy for streamer {streamer_id}: type={policy_type}, threshold={threshold}"
-            )
-
-            # Apply different logic based on policy type
-            if policy_type == CleanupPolicyType.COUNT.value:
-                return await CleanupService._apply_count_policy(
-                    streamer_id,
-                    threshold,
-                    preserve_favorites,
-                    preserve_categories,
-                    preserve_timeframe,
-                    favorite_category_ids,
-                    streams_query,
-                    db,
-                )
-            elif policy_type == CleanupPolicyType.SIZE.value:
-                return await CleanupService._apply_size_policy(
-                    streamer_id,
-                    threshold,
-                    preserve_favorites,
-                    preserve_categories,
-                    preserve_timeframe,
-                    favorite_category_ids,
-                    streams_query,
-                    db,
-                )
-            elif policy_type == CleanupPolicyType.AGE.value:
-                return await CleanupService._apply_age_policy(
-                    streamer_id,
-                    threshold,
-                    preserve_favorites,
-                    preserve_categories,
-                    preserve_timeframe,
-                    favorite_category_ids,
-                    streams_query,
-                    db,
-                )
-            else:
-                logger.warning(
-                    f"Unknown cleanup policy type: {policy_type}, falling back to COUNT"
-                )
-                return await CleanupService._apply_count_policy(
-                    streamer_id,
-                    10,
-                    preserve_favorites,
-                    preserve_categories,
-                    preserve_timeframe,
-                    favorite_category_ids,
-                    streams_query,
-                    db,
-                )
-
+        except InvalidRetentionPolicy:
+            raise
         except Exception as e:
-            logger.error(f"Error cleaning up recordings: {e}", exc_info=True)
+            self._logger.error(f"Error cleaning up recordings: {e}", exc_info=True)
             return 0, []
         finally:
             if close_db:
                 db.close()
 
-    @staticmethod
-    async def _apply_count_policy(
-        streamer_id: int,
-        threshold: int,
-        preserve_favorites: bool,
-        preserve_categories: List[str],
-        preserve_timeframe: Dict[str, Any],
-        favorite_category_ids: Set[int],
-        streams_query,
-        db: Session,
-    ) -> Tuple[int, List[str]]:
-        """Apply count-based cleanup policy"""
-        # First get all recordings ordered by start time (newest first)
-        streams = streams_query.order_by(desc(Stream.started_at)).all()
-
-        # If we have fewer streams than the threshold, no cleanup needed
-        if len(streams) <= threshold:
-            return 0, []
-
-        # Keep track of streams to preserve
-        preserved_streams = set()
-
-        # Preserve streams based on category
-        if preserve_favorites or preserve_categories:
-            for stream in streams:
-                # Check if we should preserve this stream due to category
-                if (
-                    preserve_favorites
-                    and hasattr(stream, "category_id")
-                    and stream.category_id in favorite_category_ids
-                ):
-                    preserved_streams.add(stream.id)
-
-                # Check if we should preserve based on specified categories
-                if preserve_categories and stream.category_name in preserve_categories:
-                    preserved_streams.add(stream.id)
-
-        # Preserve streams based on timeframe if specified
-        if preserve_timeframe:
-            preserved_streams.update(
-                CleanupService._get_streams_in_timeframe(streams, preserve_timeframe)
+    def _select_streams(
+        self, streamer_id: int, db: Session, policy: CleanupPolicySchema
+    ) -> list[Stream]:
+        now = datetime.now(timezone.utc)
+        # Include completed history with missing media, but never active or
+        # recently completed streams (still eligible for post-processing).
+        query = db.query(Stream).filter(
+            Stream.streamer_id == streamer_id,
+            Stream.ended_at < now - timedelta(minutes=5),
+        )
+        if policy.type == CleanupPolicyType.AGE:
+            query = query.filter(
+                Stream.started_at < now - timedelta(days=policy.threshold)
             )
-
-        # Identify streams to delete (keeping at least threshold streams)
-        kept_count = 0
-        streams_to_delete = []
-
-        for stream in streams:
-            if stream.id in preserved_streams:
-                # Always keep preserved streams
-                continue
-
-            if kept_count < threshold:
-                # Keep the newest streams up to threshold
-                kept_count += 1
-                continue
-
-            streams_to_delete.append(stream)
-
-        # Delete the identified streams
-        return await CleanupService._delete_streams(streams_to_delete, db)
-
-    @staticmethod
-    async def _apply_size_policy(
-        streamer_id: int,
-        threshold: int,  # In GB
-        preserve_favorites: bool,
-        preserve_categories: List[str],
-        preserve_timeframe: Dict[str, Any],
-        favorite_category_ids: Set[int],
-        streams_query,
-        db: Session,
-    ) -> Tuple[int, List[str]]:
-        """Apply size-based cleanup policy"""
-        # First get all recordings sorted by age (oldest first)
-        streams = streams_query.order_by(asc(Stream.started_at)).all()
-
-        # Calculate threshold in bytes
-        threshold_bytes = threshold * 1024 * 1024 * 1024  # Convert GB to bytes
-
-        # Calculate current storage usage
-        total_size = 0
-        for stream in streams:
-            if stream.recording_path and os.path.exists(stream.recording_path):
-                try:
-                    size = os.path.getsize(stream.recording_path)
-                    total_size += size
-                except Exception as e:
-                    logger.error(
-                        f"Error getting file size for {stream.recording_path}: {e}"
-                    )
-
-        # If we're under the threshold, no cleanup needed
-        if total_size <= threshold_bytes:
-            return 0, []
-
-        # Keep track of streams to preserve
-        preserved_streams = set()
-
-        # Preserve streams based on category
-        if preserve_favorites or preserve_categories:
-            for stream in streams:
-                # Check if we should preserve this stream due to category
-                if (
-                    preserve_favorites
-                    and hasattr(stream, "category_id")
-                    and stream.category_id in favorite_category_ids
-                ):
-                    preserved_streams.add(stream.id)
-
-                # Check if we should preserve based on specified categories
-                if (
-                    preserve_categories
-                    and hasattr(stream, "category_name")
-                    and stream.category_name in preserve_categories
-                ):
-                    preserved_streams.add(stream.id)
-
-        # Preserve streams based on timeframe if specified
-        if preserve_timeframe:
-            preserved_streams.update(
-                CleanupService._get_streams_in_timeframe(streams, preserve_timeframe)
-            )
-
-        # Identify streams to delete (to get under the threshold)
-        streams_to_delete = []
-        current_size = total_size
-
-        # Start with the oldest streams
-        for stream in streams:
-            # Skip preserved streams
-            if stream.id in preserved_streams:
-                continue
-
-            # Check if we're now under the threshold
-            if current_size <= threshold_bytes:
-                break
-
-            # Add this stream to deletion list and update size
-            if stream.recording_path and os.path.exists(stream.recording_path):
-                try:
-                    file_size = os.path.getsize(stream.recording_path)
-                    streams_to_delete.append(stream)
-                    current_size -= file_size
-                except Exception as e:
-                    logger.error(
-                        f"Error getting file size for {stream.recording_path}: {e}"
-                    )
-
-        # Delete the identified streams
-        return await CleanupService._delete_streams(streams_to_delete, db)
-
-    @staticmethod
-    async def _apply_age_policy(
-        streamer_id: int,
-        threshold: int,  # In days
-        preserve_favorites: bool,
-        preserve_categories: List[str],
-        preserve_timeframe: Dict[str, Any],
-        favorite_category_ids: Set[int],
-        streams_query,
-        db: Session,
-    ) -> Tuple[int, List[str]]:
-        """Apply age-based cleanup policy"""
-        # Calculate the cutoff date
-        cutoff_date = datetime.now() - timedelta(days=threshold)
-
-        # Get streams older than the cutoff
-        old_streams = streams_query.filter(Stream.started_at < cutoff_date).all()
-
-        # If no old streams, no cleanup needed
-        if not old_streams:
-            return 0, []
-
-        # Keep track of streams to preserve
-        preserved_streams = set()
-
-        # Preserve streams based on category
-        if preserve_favorites or preserve_categories:
-            for stream in old_streams:
-                # Check if we should preserve this stream due to category
-                if (
-                    preserve_favorites
-                    and hasattr(stream, "category_id")
-                    and stream.category_id in favorite_category_ids
-                ):
-                    preserved_streams.add(stream.id)
-
-                # Check if we should preserve based on specified categories
-                if (
-                    preserve_categories
-                    and hasattr(stream, "category_name")
-                    and stream.category_name in preserve_categories
-                ):
-                    preserved_streams.add(stream.id)
-
-        # Preserve streams based on timeframe if specified
-        if preserve_timeframe:
-            preserved_streams.update(
-                CleanupService._get_streams_in_timeframe(
-                    old_streams, preserve_timeframe
+        order = (
+            Stream.started_at.asc()
+            if policy.type == CleanupPolicyType.SIZE
+            else Stream.started_at.desc()
+        )
+        streams = query.order_by(order, Stream.id).all()
+        favorite_names = (
+            {
+                name
+                for (name,) in db.query(Category.name)
+                .join(FavoriteCategory)
+                .distinct()
+                .all()
+            }
+            if policy.preserve_favorites
+            else set()
+        )
+        protected_categories = favorite_names.union(policy.preserve_categories or [])
+        preserved = {
+            stream.id
+            for stream in streams
+            if stream.category_name in protected_categories
+        }
+        if policy.preserve_timeframe is not None:
+            preserved.update(
+                self._get_streams_in_timeframe(
+                    streams, policy.preserve_timeframe.model_dump()
                 )
             )
+        unprotected = [stream for stream in streams if stream.id not in preserved]
+        if policy.type == CleanupPolicyType.COUNT:
+            return unprotected[policy.threshold :]
+        if policy.type == CleanupPolicyType.AGE:
+            return unprotected
 
-        # Identify streams to delete
-        streams_to_delete = [s for s in old_streams if s.id not in preserved_streams]
+        sizes: dict[int, int] = {}
+        for stream in streams:
+            if stream.recording_path and os.path.exists(stream.recording_path):
+                try:
+                    sizes[stream.id] = os.path.getsize(stream.recording_path)
+                except OSError as error:
+                    self._logger.error(
+                        f"Error getting file size for {stream.recording_path}: {error}"
+                    )
+        remaining_size = sum(sizes.values())
+        threshold_bytes = policy.threshold * 1024**3
+        selected = []
+        for stream in unprotected:
+            if remaining_size <= threshold_bytes:
+                break
+            if stream.id in sizes:
+                selected.append(stream)
+                remaining_size -= sizes[stream.id]
+        return selected
 
-        # Delete the identified streams
-        return await CleanupService._delete_streams(streams_to_delete, db)
-
-    @staticmethod
     def _get_streams_in_timeframe(
-        streams: List[Stream], timeframe: Dict[str, Any]
-    ) -> Set[int]:
-        """
-        Get IDs of streams that fall within the specified timeframe
-        """
-        preserved_ids = set()
-
+        self, streams: list[Stream], timeframe: dict[str, Any]
+    ) -> set[int]:
         start_date = timeframe.get("start_date")
         end_date = timeframe.get("end_date")
-        weekdays = timeframe.get("weekdays", [])
-        time_of_day = timeframe.get("timeOfDay")
-
+        start = utc_datetime(datetime.fromisoformat(start_date)) if start_date else None
+        end = utc_datetime(datetime.fromisoformat(end_date)) if end_date else None
+        weekdays = timeframe.get("weekdays")
+        clock = timeframe.get("timeOfDay")
+        if clock:
+            start_hour, start_minute = map(int, clock["start"].split(":"))
+            end_hour, end_minute = map(int, clock["end"].split(":"))
+            start_time = time(start_hour, start_minute)
+            end_time = time(end_hour, end_minute)
+        preserved = set()
         for stream in streams:
-            stream_time = stream.started_at
-            if not stream_time:
+            if stream.started_at is None:
                 continue
-
-            # Check date range
-            if start_date and stream_time < datetime.fromisoformat(start_date):
+            started = utc_datetime(stream.started_at)
+            if (start and started < start) or (end and started > end):
                 continue
-
-            if end_date and stream_time > datetime.fromisoformat(end_date):
+            if weekdays and started.weekday() not in weekdays:
                 continue
+            if clock:
+                current = started.time()
+                if end_time > start_time:
+                    if not start_time <= current <= end_time:
+                        continue
+                elif not (current >= start_time or current <= end_time):
+                    continue
+            preserved.add(stream.id)
+        return preserved
 
-            # Check weekday
-            if weekdays and stream_time.weekday() not in weekdays:
-                continue
-
-            # Check time of day
-            if time_of_day:
-                start_time = time_of_day.get("start")
-                end_time = time_of_day.get("end")
-
-                if start_time and end_time:
-                    try:
-                        # Parse time strings to hours and minutes
-                        start_hour, start_minute = map(int, start_time.split(":"))
-                        end_hour, end_minute = map(int, end_time.split(":"))
-
-                        # Create time objects for comparison
-                        stream_time_of_day = stream_time.time()
-                        start_time_obj = time(start_hour, start_minute)
-                        end_time_obj = time(end_hour, end_minute)
-
-                        # Check if stream time is within the range
-                        if (
-                            end_time_obj > start_time_obj
-                        ):  # Normal case (e.g., 8:00 to 17:00)
-                            if not (
-                                start_time_obj <= stream_time_of_day <= end_time_obj
-                            ):
-                                continue
-                        else:  # Overnight case (e.g., 22:00 to 6:00)
-                            if not (
-                                stream_time_of_day >= start_time_obj
-                                or stream_time_of_day <= end_time_obj
-                            ):
-                                continue
-                    except (ValueError, IndexError) as e:
-                        logger.error(f"Error parsing time of day: {e}")
-
-            # If we get here, the stream is within the timeframe
-            preserved_ids.add(stream.id)
-
-        return preserved_ids
-
-    @staticmethod
-    async def _delete_streams(
-        streams_to_delete: List[Stream], db: Session
+    def _delete_streams(
+        self, streams_to_delete: List[Stream], db: Session
     ) -> Tuple[int, List[str]]:
         """Delete the specified streams and return count and paths"""
         deleted_count = 0
@@ -540,8 +318,21 @@ class CleanupService:
                     .filter(StreamMetadata.stream_id == stream.id)
                     .first()
                 )
-                files_to_delete = []
+                files_to_delete: list[str] = []
                 directories_to_check = set()
+                required_directories = set()
+                deletion_failed = False
+                removed_candidates = set()
+                from app.models import Recording
+
+                associated_recordings = (
+                    db.query(Recording).filter(Recording.stream_id == stream.id).all()
+                )
+                files_to_delete.extend(
+                    recording.path
+                    for recording in associated_recordings
+                    if recording.path
+                )
 
                 # Get the base directory for this recording
                 recording_dir = None
@@ -556,7 +347,7 @@ class CleanupService:
                         directories_to_check.add(recording_dir)
 
                 # Add main recording file
-                if stream.recording_path and os.path.exists(stream.recording_path):
+                if stream.recording_path:
                     files_to_delete.append(stream.recording_path)
 
                 # Add all metadata files from database (only actually generated files)
@@ -576,7 +367,7 @@ class CleanupService:
 
                     # Add existing per-stream files to deletion list
                     for file_path in per_stream_files:
-                        if file_path and os.path.exists(file_path):
+                        if file_path:
                             files_to_delete.append(file_path)
 
                     # SHARED FILES HANDLING:
@@ -585,13 +376,11 @@ class CleanupService:
                     # - season.nfo: Belongs to SEASON. Only delete if this is the LAST stream in that season.
                     if metadata.tvshow_nfo_path:
                         # NEVER delete tvshow.nfo during stream cleanup - it belongs to the streamer
-                        logger.debug(
+                        self._logger.debug(
                             f"Preserving tvshow.nfo (belongs to streamer, not stream): {metadata.tvshow_nfo_path}"
                         )
 
-                    if metadata.season_nfo_path and os.path.exists(
-                        metadata.season_nfo_path
-                    ):
+                    if metadata.season_nfo_path:
                         # Check if other streams exist in the same season directory
                         season_dir = os.path.dirname(metadata.season_nfo_path)
                         other_streams_in_season = (
@@ -606,11 +395,11 @@ class CleanupService:
                         )
                         if other_streams_in_season == 0:
                             files_to_delete.append(metadata.season_nfo_path)
-                            logger.debug(
+                            self._logger.debug(
                                 f"Last stream in season, will delete season.nfo: {metadata.season_nfo_path}"
                             )
                         else:
-                            logger.debug(
+                            self._logger.debug(
                                 f"Keeping shared season.nfo (other streams in season): {metadata.season_nfo_path}"
                             )
 
@@ -619,36 +408,29 @@ class CleanupService:
                         hasattr(metadata, "segments_dir_path")
                         and metadata.segments_dir_path
                     ):
-                        if os.path.exists(metadata.segments_dir_path) and os.path.isdir(
-                            metadata.segments_dir_path
-                        ):
-                            directories_to_check.add(metadata.segments_dir_path)
-                            logger.debug(
-                                f"Will check segments directory from DB: {metadata.segments_dir_path}"
-                            )
+                        directories_to_check.add(metadata.segments_dir_path)
+                        required_directories.add(metadata.segments_dir_path)
 
                 # Fallback: Derive segments directory from recording_path if not in DB
                 if stream.recording_path:
                     segments_dir_derived = stream.recording_path.replace(
                         ".mp4", "_segments"
                     ).replace(".ts", "_segments")
-                    if os.path.exists(segments_dir_derived) and os.path.isdir(
-                        segments_dir_derived
-                    ):
-                        directories_to_check.add(segments_dir_derived)
-                        logger.debug(
-                            f"Will check segments directory (derived): {segments_dir_derived}"
-                        )
+                    directories_to_check.add(segments_dir_derived)
+                    required_directories.add(segments_dir_derived)
 
                 # Delete all collected files (using exact DB paths only)
+                files_to_delete = list(dict.fromkeys(files_to_delete))
                 for file_path in files_to_delete:
                     try:
-                        if os.path.exists(file_path) or os.path.islink(file_path):
-                            os.remove(file_path)
-                            deleted_paths.append(file_path)
-                            logger.info(f"Deleted file: {file_path}")
+                        self._validate_path(file_path, "access")
+                        os.remove(file_path)
+                        removed_candidates.add(file_path)
+                    except FileNotFoundError:
+                        pass
                     except Exception as e:
-                        logger.error(f"Failed to delete file {file_path}: {e}")
+                        deletion_failed = True
+                        self._logger.error(f"Failed to delete file {file_path}: {e}")
 
                 # Delete segment directories if they exist and are not actively being used
                 for dir_path in directories_to_check:
@@ -659,35 +441,58 @@ class CleanupService:
                     if os.path.exists(dir_path) and os.path.isdir(dir_path):
                         # Safety check: Don't delete if this stream is still active
                         if stream.ended_at is None:
-                            logger.warning(
+                            self._logger.warning(
                                 f"Skipping deletion of segment directory for active recording: {dir_path}"
                             )
                             continue
 
                         try:
+                            self._validate_path(dir_path, "delete")
                             shutil.rmtree(dir_path)
-                            logger.info(f"Deleted segment directory: {dir_path}")
+                            self._logger.info(f"Deleted segment directory: {dir_path}")
                         except Exception as e:
-                            logger.error(f"Failed to delete directory {dir_path}: {e}")
+                            deletion_failed = True
+                            self._logger.error(
+                                f"Failed to delete directory {dir_path}: {e}"
+                            )
+
+                for required_path in dict.fromkeys(
+                    [*files_to_delete, *required_directories]
+                ):
+                    try:
+                        os.lstat(required_path)
+                    except FileNotFoundError:
+                        if required_path in removed_candidates:
+                            deleted_paths.append(required_path)
+                        continue
+                    except OSError as e:
+                        self._logger.error(
+                            "Cannot verify deletion of %s: %s", required_path, e
+                        )
+                    deletion_failed = True
+
+                if deletion_failed:
+                    self._logger.error(
+                        "Retaining catalog for stream %s: required deletion failed or absence is unverified",
+                        stream.id,
+                    )
+                    continue
 
                 # Delete associated recordings BEFORE deleting the stream
                 # This prevents IntegrityError: null value in column "stream_id" violates not-null constraint
                 # Even though we have ondelete="CASCADE", SQLAlchemy's cascade behavior requires explicit deletion
-                from app.models import Recording
-
-                associated_recordings = (
-                    db.query(Recording).filter(Recording.stream_id == stream.id).all()
-                )
                 for recording in associated_recordings:
                     db.delete(recording)
-                    logger.debug(
+                    self._logger.debug(
                         f"Deleted recording {recording.id} for stream {stream.id}"
                     )
 
                 # Delete metadata record from database
                 if metadata:
                     db.delete(metadata)
-                    logger.debug(f"Deleted metadata record for stream {stream.id}")
+                    self._logger.debug(
+                        f"Deleted metadata record for stream {stream.id}"
+                    )
 
                 # Delete the stream record completely from database
                 # (Cleanup should remove the entire stream record, not just clear recording_path)
@@ -696,7 +501,7 @@ class CleanupService:
                 deleted_count += 1
                 file_count = len(files_to_delete)
                 dir_count = len(directories_to_check)
-                logger.info(
+                self._logger.info(
                     f"Deleted stream {stream.id} with {file_count} files and {dir_count} directories"
                 )
 
@@ -736,7 +541,7 @@ class CleanupService:
 
                         if remaining_recordings:
                             # Other recordings still exist in this Season folder - keep it!
-                            logger.debug(
+                            self._logger.debug(
                                 f"Season directory {recording_dir} still has {len(remaining_recordings)} recordings, keeping it"
                             )
                         else:
@@ -765,11 +570,11 @@ class CleanupService:
                                 # Only metadata files remain - safe to delete Season folder
                                 # SECURITY: Validate path before deletion
                                 try:
-                                    safe_season_dir = validate_path_security(
+                                    safe_season_dir = self._validate_path(
                                         recording_dir, "delete"
                                     )
                                     shutil.rmtree(safe_season_dir)
-                                    logger.info(
+                                    self._logger.info(
                                         f"🗂️ Removed empty Season directory: {safe_season_dir}"
                                     )
 
@@ -784,41 +589,40 @@ class CleanupService:
                                         ]
                                         if not streamer_items:
                                             try:
-                                                safe_streamer_dir = (
-                                                    validate_path_security(
-                                                        streamer_dir, "delete"
-                                                    )
+                                                safe_streamer_dir = self._validate_path(
+                                                    streamer_dir, "delete"
                                                 )
                                                 shutil.rmtree(safe_streamer_dir)
-                                                logger.info(
+                                                self._logger.info(
                                                     f"🗂️ Removed empty Streamer directory: {safe_streamer_dir}"
                                                 )
                                             except Exception as e:
-                                                logger.debug(
+                                                self._logger.debug(
                                                     f"Could not remove Streamer directory: {e}"
                                                 )
                                 except Exception as e:
-                                    logger.warning(
+                                    self._logger.warning(
                                         f"Could not remove Season directory {recording_dir}: {e}"
                                     )
                             else:
-                                logger.debug(
+                                self._logger.debug(
                                     f"Season directory {recording_dir} has non-metadata items: {non_metadata_items[:5]}..."
                                 )
                     except Exception as e:
-                        logger.debug(
+                        self._logger.debug(
                             f"Could not check Season directory {recording_dir}: {e}"
                         )
 
             except Exception as e:
-                logger.error(f"Error deleting stream {stream.id}: {e}", exc_info=True)
+                self._logger.error(
+                    f"Error deleting stream {stream.id}: {e}", exc_info=True
+                )
 
         # Commit changes to the database
         db.commit()
         return deleted_count, deleted_paths
 
-    @staticmethod
-    async def get_storage_usage(streamer_id: int) -> Dict[str, Any]:
+    def _get_storage_usage(self, streamer_id: int) -> Dict[str, Any]:
         """
         Get storage usage statistics for a streamer
 
@@ -828,7 +632,7 @@ class CleanupService:
         Returns:
             Dictionary with totalSize, recordingCount, oldestRecording, newestRecording
         """
-        with SessionLocal() as db:
+        with self._session_factory() as db:
             try:
                 # Get all recordings for this streamer
                 streams = (
@@ -868,7 +672,7 @@ class CleanupService:
                             file_size = os.path.getsize(stream.recording_path)
                             total_size += file_size
                         except Exception as e:
-                            logger.error(
+                            self._logger.error(
                                 f"Error getting size for {stream.recording_path}: {e}"
                             )
 
@@ -884,7 +688,7 @@ class CleanupService:
                 }
 
             except Exception as e:
-                logger.error(f"Error getting storage usage: {e}", exc_info=True)
+                self._logger.error(f"Error getting storage usage: {e}", exc_info=True)
                 return {
                     "totalSize": 0,
                     "recordingCount": 0,
@@ -892,14 +696,13 @@ class CleanupService:
                     "newestRecording": "",
                 }
 
-    @staticmethod
-    async def run_scheduled_cleanup():
+    def _run_scheduled_cleanup(self) -> None:
         """Run cleanup for all streamers with configured policies"""
-        logger.info("Starting scheduled cleanup for all streamers")
+        self._logger.info("Starting scheduled cleanup for all streamers")
 
         # Get all streamers with recording settings
         try:
-            with SessionLocal() as db:
+            with self._session_factory() as db:
                 streamers = db.query(Streamer).all()
                 cleanup_count = 0
                 total_deleted_count = 0
@@ -909,40 +712,32 @@ class CleanupService:
                     processed_count += 1
                     # Check if the streamer has a cleanup policy
                     try:
-                        policy = CleanupService._get_effective_cleanup_policy(
-                            streamer.id, db
-                        )
+                        policy = self._get_effective_cleanup_policy(streamer.id, db)
                         if policy is None:
                             # No cleanup policy configured (max_streams=0 means unlimited)
-                            logger.debug(
+                            self._logger.debug(
                                 f"Skipping streamer {streamer.username} ({processed_count}/{len(streamers)}) "
                                 f"- no cleanup policy (unlimited retention)"
                             )
                             continue
 
-                        policy_type = policy.get("type", "count")
-                        threshold = policy.get("threshold", 0)
-                        logger.info(
+                        self._logger.info(
                             f"Processing streamer {streamer.username} ({processed_count}/{len(streamers)}) "
-                            f"with policy {policy_type} (threshold: {threshold})"
+                            f"with policy {policy.type.value} (threshold: {policy.threshold})"
                         )
 
                         # Get current storage stats before cleanup
-                        storage_before = await CleanupService.get_storage_usage(
-                            streamer.id
-                        )
+                        storage_before = self._get_storage_usage(streamer.id)
 
                         # Run the cleanup
                         (
                             deleted_count,
                             deleted_paths,
-                        ) = await CleanupService.cleanup_old_recordings(streamer.id, db)
+                        ) = self._cleanup_old_recordings(streamer.id, db)
 
                         if deleted_count > 0:
                             # Get storage stats after cleanup
-                            storage_after = await CleanupService.get_storage_usage(
-                                streamer.id
-                            )
+                            storage_after = self._get_storage_usage(streamer.id)
                             freed_space = (
                                 storage_before["totalSize"] - storage_after["totalSize"]
                             )
@@ -950,7 +745,7 @@ class CleanupService:
                                 1024 * 1024
                             )  # Convert to MB
 
-                            logger.info(
+                            self._logger.info(
                                 f"Cleaned up {deleted_count} recordings for streamer {streamer.username}, "
                                 f"freed {freed_space_mb:.2f} MB of space"
                             )
@@ -958,28 +753,32 @@ class CleanupService:
                             cleanup_count += 1
                             total_deleted_count += deleted_count
                         else:
-                            logger.debug(
+                            self._logger.debug(
                                 f"No recordings to clean up for streamer {streamer.username}"
                             )
+                    except InvalidRetentionPolicy as error:
+                        self._logger.warning(
+                            "Skipping retention for channel %s: %s", streamer.id, error
+                        )
                     except Exception as e:
-                        logger.error(
+                        self._logger.error(
                             f"Error during cleanup for streamer {streamer.username}: {e}",
                             exc_info=True,
                         )
 
-                logger.info(
+                self._logger.info(
                     f"Scheduled cleanup completed for {cleanup_count}/{len(streamers)} streamers. "
                     f"Deleted {total_deleted_count} recordings in total."
                 )
         except Exception as e:
-            logger.error(f"Error during scheduled cleanup: {e}", exc_info=True)
+            self._logger.error(f"Error during scheduled cleanup: {e}", exc_info=True)
 
-    @staticmethod
-    async def simulate_cleanup(
+    def _simulate_cleanup(
+        self,
         streamer_id: int,
         db: Optional[Session] = None,
         custom_policy: Optional[Dict[str, Any]] = None,
-    ) -> Tuple[int, List[Dict[str, Any]]]:
+    ) -> tuple[int, dict[str, object] | list[dict[str, object]]]:
         """
         Simulate cleanup based on the streamer's cleanup policy without actually deleting files
 
@@ -993,192 +792,14 @@ class CleanupService:
         """
         close_db = False
         if db is None:
-            db = SessionLocal()
+            db = self._session_factory()
             close_db = True
 
         try:
-            # Get the policy to apply
-            policy = custom_policy or CleanupService._get_effective_cleanup_policy(
-                streamer_id, db
-            )
-
-            # If no policy is configured, nothing would be deleted
+            policy = self._resolve_policy(streamer_id, db, custom_policy)
             if policy is None:
-                logger.debug(
-                    f"No cleanup policy for streamer {streamer_id}, nothing to simulate"
-                )
                 return 0, []
-
-            policy_type = policy.get("type", CleanupPolicyType.COUNT.value)
-            threshold = policy.get("threshold", 10)
-            preserve_favorites = policy.get("preserve_favorites", True)
-            preserve_categories = policy.get("preserve_categories", [])
-            preserve_timeframe = policy.get("preserve_timeframe", {})
-
-            # Get favorite categories if needed
-            favorite_category_ids = set()
-            if preserve_favorites:
-                favorite_category_ids = CleanupService._get_favorite_categories(db)
-
-            # Get all recordings for this streamer
-            streams_query = db.query(Stream).filter(
-                Stream.streamer_id == streamer_id, Stream.recording_path.isnot(None)
-            )
-
-            # Apply the same logic as cleanup but don't delete, just identify what would be deleted
-            streams = []
-
-            if policy_type == CleanupPolicyType.COUNT.value:
-                # Get streams sorted by time (newest first)
-                all_streams = streams_query.order_by(desc(Stream.started_at)).all()
-
-                # Identify preserved streams
-                preserved_streams = set()
-
-                # Preserve streams based on category
-                if preserve_favorites or preserve_categories:
-                    for stream in all_streams:
-                        # Check if we should preserve this stream due to category
-                        if (
-                            preserve_favorites
-                            and hasattr(stream, "category_id")
-                            and stream.category_id in favorite_category_ids
-                        ):
-                            preserved_streams.add(stream.id)
-
-                        # Check if we should preserve based on specified categories
-                        if (
-                            preserve_categories
-                            and stream.category_name in preserve_categories
-                        ):
-                            preserved_streams.add(stream.id)
-
-                # Preserve streams based on timeframe if specified
-                if preserve_timeframe:
-                    preserved_streams.update(
-                        CleanupService._get_streams_in_timeframe(
-                            all_streams, preserve_timeframe
-                        )
-                    )
-
-                # Identify streams to delete (keeping at least threshold streams)
-                kept_count = 0
-                for stream in all_streams:
-                    if stream.id in preserved_streams:
-                        # Always keep preserved streams
-                        continue
-
-                    if kept_count < threshold:
-                        # Keep the newest streams up to threshold
-                        kept_count += 1
-                        continue
-
-                    streams.append(stream)
-
-            elif policy_type == CleanupPolicyType.SIZE.value:
-                # Logic for size policy
-                all_streams = streams_query.order_by(asc(Stream.started_at)).all()
-
-                # Calculate threshold in bytes
-                threshold_bytes = threshold * 1024 * 1024 * 1024  # Convert GB to bytes
-
-                # Calculate current storage usage
-                total_size = 0
-                for stream in all_streams:
-                    if stream.recording_path and os.path.exists(stream.recording_path):
-                        try:
-                            size = os.path.getsize(stream.recording_path)
-                            total_size += size
-                        except Exception:
-                            # Ignore permission errors or race conditions where file was deleted
-                            pass
-
-                # Identify preserved streams
-                preserved_streams = set()
-
-                # Preserve streams based on category and timeframe
-                if preserve_favorites or preserve_categories:
-                    for stream in all_streams:
-                        if (
-                            preserve_favorites
-                            and hasattr(stream, "category_id")
-                            and stream.category_id in favorite_category_ids
-                        ):
-                            preserved_streams.add(stream.id)
-
-                        if (
-                            preserve_categories
-                            and stream.category_name in preserve_categories
-                        ):
-                            preserved_streams.add(stream.id)
-
-                if preserve_timeframe:
-                    preserved_streams.update(
-                        CleanupService._get_streams_in_timeframe(
-                            all_streams, preserve_timeframe
-                        )
-                    )
-
-                # Identify streams to delete (to get under the threshold)
-                current_size = total_size
-
-                for stream in all_streams:
-                    # Skip preserved streams
-                    if stream.id in preserved_streams:
-                        continue
-
-                    # Check if we're now under the threshold
-                    if current_size <= threshold_bytes:
-                        break
-
-                    # Add this stream to deletion list and update size
-                    if stream.recording_path and os.path.exists(stream.recording_path):
-                        try:
-                            file_size = os.path.getsize(stream.recording_path)
-                            streams.append(stream)
-                            current_size -= file_size
-                        except Exception:
-                            # Ignore permission errors or race conditions where file was deleted
-                            pass
-
-            elif policy_type == CleanupPolicyType.AGE.value:
-                # Logic for age policy
-                cutoff_date = datetime.now() - timedelta(days=threshold)
-
-                # Get streams older than the cutoff
-                old_streams = streams_query.filter(
-                    Stream.started_at < cutoff_date
-                ).all()
-
-                # Identify preserved streams
-                preserved_streams = set()
-
-                # Preserve streams based on category
-                if preserve_favorites or preserve_categories:
-                    for stream in old_streams:
-                        if (
-                            preserve_favorites
-                            and hasattr(stream, "category_id")
-                            and stream.category_id in favorite_category_ids
-                        ):
-                            preserved_streams.add(stream.id)
-
-                        if (
-                            preserve_categories
-                            and stream.category_name in preserve_categories
-                        ):
-                            preserved_streams.add(stream.id)
-
-                # Preserve streams based on timeframe if specified
-                if preserve_timeframe:
-                    preserved_streams.update(
-                        CleanupService._get_streams_in_timeframe(
-                            old_streams, preserve_timeframe
-                        )
-                    )
-
-                # Identify streams to delete
-                streams = [s for s in old_streams if s.id not in preserved_streams]
+            streams = self._select_streams(streamer_id, db, policy)
 
             # Format the result for display
             result_streams = []
@@ -1204,7 +825,7 @@ class CleanupService:
                         else None,
                         "path": stream.recording_path,
                         "size": size,
-                        "size_formatted": CleanupService._format_size(size),
+                        "size_formatted": self._format_size(size),
                     }
                 )
 
@@ -1213,18 +834,20 @@ class CleanupService:
                 {
                     "streams": result_streams,
                     "total_size": total_size,
-                    "total_size_formatted": CleanupService._format_size(total_size),
+                    "total_size_formatted": self._format_size(total_size),
                     "policy": {
-                        "type": policy_type,
-                        "threshold": threshold,
-                        "preserve_favorites": preserve_favorites,
-                        "preserve_categories": preserve_categories,
+                        "type": policy.type.value,
+                        "threshold": policy.threshold,
+                        "preserve_favorites": policy.preserve_favorites,
+                        "preserve_categories": policy.preserve_categories or [],
                     },
                 },
             )
 
+        except InvalidRetentionPolicy:
+            raise
         except Exception as e:
-            logger.error(f"Error simulating cleanup: {e}", exc_info=True)
+            self._logger.error(f"Error simulating cleanup: {e}", exc_info=True)
             return 0, {
                 "streams": [],
                 "total_size": 0,
@@ -1235,8 +858,7 @@ class CleanupService:
             if close_db:
                 db.close()
 
-    @staticmethod
-    def _format_size(size_bytes):
+    def _format_size(self, size_bytes: int) -> str:
         """Format a size in bytes to a human-readable string"""
         if size_bytes == 0:
             return "0 B"
@@ -1251,8 +873,8 @@ class CleanupService:
 
         return f"{size:.2f} {units[unit_index]}"
 
-    @staticmethod
-    async def cleanup_orphaned_files(
+    def _cleanup_orphaned_files(
+        self,
         recordings_root: Optional[str] = None,
     ) -> Tuple[int, List[str]]:
         """
@@ -1266,16 +888,17 @@ class CleanupService:
         """
         # Use configured directory if none provided (safest approach)
         if recordings_root is None:
-            recordings_root = get_settings().RECORDING_DIRECTORY
+            recordings_root = (self._settings or get_settings()).RECORDING_DIRECTORY
 
         # Type narrowing: at this point recordings_root is definitely str
         if not isinstance(recordings_root, str):
             raise TypeError("recordings_root must be a string")
 
         # SECURITY: Always validate user-provided paths
-        safe_root = validate_path_security(recordings_root, "read")
+        # Directory traversal needs containment, not the file-only read validator.
+        safe_root = self._validate_path(recordings_root, "access")
 
-        logger.info(f"🧹 CLEANUP_ORPHANED_FILES: Starting cleanup in {safe_root}")
+        self._logger.info(f"🧹 CLEANUP_ORPHANED_FILES: Starting cleanup in {safe_root}")
 
         cleaned_paths = []
         cleaned_count = 0
@@ -1289,7 +912,7 @@ class CleanupService:
                     real_path = os.path.realpath(path)
                     real_safe_root = os.path.realpath(safe_root)
                     return is_path_within_base(real_path, real_safe_root)
-                except (OSError, ValueError):
+                except OSError, ValueError:
                     return False
 
             for root, dirs, files in os.walk(safe_root):
@@ -1300,7 +923,7 @@ class CleanupService:
                     try:
                         # SECURITY: Defense-in-depth - validate sub-path
                         if not is_safe_subpath(file_path):
-                            logger.warning(
+                            self._logger.warning(
                                 f"🚨 SECURITY: Skipping file outside safe root: {file_path}"
                             )
                             continue
@@ -1311,7 +934,9 @@ class CleanupService:
                                 os.unlink(file_path)
                                 cleaned_paths.append(file_path)
                                 cleaned_count += 1
-                                logger.info(f"🧹 Removed broken symlink: {file_path}")
+                                self._logger.info(
+                                    f"🧹 Removed broken symlink: {file_path}"
+                                )
                                 continue
 
                         # Check for 0-byte NFO files (excluding tvshow.nfo and season.nfo which can be small)
@@ -1326,10 +951,12 @@ class CleanupService:
                                 os.remove(file_path)
                                 cleaned_paths.append(file_path)
                                 cleaned_count += 1
-                                logger.info(f"🧹 Removed 0-byte NFO file: {file_path}")
+                                self._logger.info(
+                                    f"🧹 Removed 0-byte NFO file: {file_path}"
+                                )
 
                     except Exception as e:
-                        logger.debug(f"Error processing file {file_path}: {e}")
+                        self._logger.debug(f"Error processing file {file_path}: {e}")
 
                 # Check for empty segment directories
                 for dirname in dirs[
@@ -1340,7 +967,7 @@ class CleanupService:
                         try:
                             # SECURITY: Defense-in-depth - validate sub-path
                             if not is_safe_subpath(dir_path):
-                                logger.warning(
+                                self._logger.warning(
                                     f"🚨 SECURITY: Skipping directory outside safe root: {dir_path}"
                                 )
                                 continue
@@ -1350,19 +977,23 @@ class CleanupService:
                                 if not os.listdir(dir_path):
                                     os.rmdir(dir_path)
                                     cleaned_count += 1
-                                    logger.info(
+                                    self._logger.info(
                                         f"🧹 Removed empty segment directory: {dir_path}"
                                     )
                         except Exception as e:
-                            logger.debug(f"Error processing directory {dir_path}: {e}")
+                            self._logger.debug(
+                                f"Error processing directory {dir_path}: {e}"
+                            )
 
-            logger.info(
+            self._logger.info(
                 f"🧹 Orphaned files cleanup completed: {cleaned_count} items cleaned"
             )
             return cleaned_count, cleaned_paths
 
         except Exception as e:
-            logger.error(f"Error during orphaned files cleanup: {e}", exc_info=True)
+            self._logger.error(
+                f"Error during orphaned files cleanup: {e}", exc_info=True
+            )
             return cleaned_count, cleaned_paths
 
 

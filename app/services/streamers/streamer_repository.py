@@ -91,6 +91,7 @@ class StreamerRepository:
                 streamer_response = StreamerResponse(
                     id=streamer.id,
                     username=streamer.username,
+                    description=streamer.description,
                     twitch_id=streamer.twitch_id,
                     profile_image_url=streamer.profile_image_url,
                     is_live=streamer.is_live,
@@ -138,10 +139,10 @@ class StreamerRepository:
     def create_streamer(
         self,
         user_data: Dict[str, Any],
-        display_name: str = None,
-        cached_image_path: str = None,
-        cached_banner_path: str = None,
-        stream_info: Dict[str, Any] = None,
+        display_name: str | None = None,
+        cached_image_path: str | None = None,
+        cached_banner_path: str | None = None,
+        stream_info: Dict[str, Any] | None = None,
     ) -> Streamer:
         """Create a new streamer with all related settings"""
         try:

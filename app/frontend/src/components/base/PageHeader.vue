@@ -1,30 +1,51 @@
 <script setup lang="ts">
+import type { RouteLocationRaw } from 'vue-router'
+import BaseLink from './BaseLink.vue'
+
 interface Props {
   title: string
   subtitle?: string
   icon?: string
   mobileTitle?: string
   mobileIcon?: string
+  /** Stable in-app destination for returning from a nested page. */
+  backTo?: RouteLocationRaw
+  backLabel?: string
 }
 
-withDefaults(defineProps<Props>(), {})
+withDefaults(defineProps<Props>(), {
+  backLabel: 'Back',
+})
 </script>
 
 <template>
-  <header class="page-header">
+  <header class="page-header" :class="{ 'page-header--nested': !!backTo }">
+    <div v-if="backTo" class="page-header-back-row">
+      <BaseLink :to="backTo" :aria-label="backLabel" class="page-header-back-link">
+        <svg aria-hidden="true"><use href="#icon-arrow-left" /></svg>
+        <span>{{ backLabel }}</span>
+      </BaseLink>
+    </div>
     <div class="page-header-content">
       <div class="page-header-title-group">
         <!-- Hidden on mobile when the mobile title brings its own icon -->
-        <svg v-if="icon" class="page-header-icon" :class="{ 'm-hide': !!mobileIcon }" aria-hidden="true">
+        <svg v-if="icon && !backTo" class="page-header-icon" :class="{ 'm-hide': !!mobileIcon }" aria-hidden="true">
           <use :href="`#icon-${icon}`" />
         </svg>
-        <div>
-          <h1 class="page-header-title-text desktop-title" :class="{ 'm-hide': !!mobileTitle }">{{ title }}</h1>
-          <h1 v-if="mobileTitle" class="page-header-title-text mobile-title">
-            <svg v-if="mobileIcon" class="page-header-icon" aria-hidden="true">
-              <use :href="`#icon-${mobileIcon}`" />
-            </svg>
-            {{ mobileTitle }}
+        <div class="page-header-copy">
+          <h1 class="page-header-title-text">
+            <span class="desktop-title" :class="{ 'm-hide': !!mobileTitle }">
+              <svg v-if="backTo && icon" class="page-header-icon" aria-hidden="true">
+                <use :href="`#icon-${icon}`" />
+              </svg>
+              {{ title }}
+            </span>
+            <span v-if="mobileTitle" class="mobile-title">
+              <svg v-if="mobileIcon" class="page-header-icon" aria-hidden="true">
+                <use :href="`#icon-${mobileIcon}`" />
+              </svg>
+              {{ mobileTitle }}
+            </span>
           </h1>
           <p v-if="subtitle" class="page-header-subtitle">{{ subtitle }}</p>
         </div>
@@ -47,16 +68,57 @@ withDefaults(defineProps<Props>(), {})
 
 .page-header-content {
   display: flex;
-  align-items: flex-start;
+  align-items: center;
   justify-content: space-between;
   gap: var(--spacing-4);
 }
 
 .page-header-title-group {
+  flex: 1 1 0;
   display: flex;
   align-items: flex-start;
   gap: var(--spacing-3);
   min-width: 0;
+}
+
+.page-header-copy {
+  flex: 1 1 0;
+  min-width: 0;
+}
+
+.page-header-back-row {
+  display: flex;
+  margin-bottom: var(--spacing-3);
+}
+
+.page-header--nested .page-header-title-text {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.page-header-back-link {
+  flex-shrink: 0;
+  max-width: 100%;
+  gap: var(--spacing-2);
+  padding: 0 var(--spacing-1);
+  border-radius: var(--sv-fdn-radius-md);
+  color: var(--sv-sem-text-secondary);
+  font-size: var(--text-sm);
+  font-weight: 600;
+  text-decoration: none;
+
+  svg {
+    width: 1rem;
+    height: 1rem;
+    flex-shrink: 0;
+    fill: none;
+    stroke: currentColor;
+    stroke-width: 2;
+  }
+
+  &:hover {
+    color: var(--sv-sem-action-focus);
+  }
 }
 
 .page-header-icon {
@@ -64,7 +126,7 @@ withDefaults(defineProps<Props>(), {})
   height: 1.5rem;
   flex-shrink: 0;
   margin-top: 0.25rem;
-  color: var(--primary-color);
+  color: var(--sv-sem-text-secondary);
 
   &.m-hide {
     @include m.respond-below('md') {
@@ -75,9 +137,12 @@ withDefaults(defineProps<Props>(), {})
 
 .page-header-title-text {
   font-size: var(--text-2xl);
-  font-weight: 700;
+  font-weight: 600;
+  letter-spacing: -0.025em;
   line-height: 1.25;
-  color: var(--text-primary);
+  // Page headers globally use a decorative gradient; this semantic title must remain solid for contrast checks.
+  background-image: none;
+  color: var(--sv-sem-text-primary);
   margin: 0;
   display: flex;
   align-items: center;
@@ -107,9 +172,11 @@ withDefaults(defineProps<Props>(), {})
 }
 
 .page-header-subtitle {
+  width: 100%;
+  min-width: 0;
   margin: var(--spacing-1) 0 0;
   font-size: var(--text-sm);
-  color: var(--text-secondary);
+  color: var(--sv-sem-text-secondary);
   line-height: 1.5;
 }
 
@@ -119,5 +186,28 @@ withDefaults(defineProps<Props>(), {})
   gap: var(--spacing-2);
   flex-shrink: 0;
   flex-wrap: wrap;
+}
+
+// A status/action pill must never consume the title column on a narrow screen.
+@include m.respond-below('lg') {
+  .page-header-content {
+    flex-wrap: wrap;
+    gap: var(--spacing-3);
+  }
+
+  .page-header-title-group {
+    flex: 1 1 100%;
+    width: 100%;
+  }
+
+  .page-header-end {
+    flex: 1 1 100%;
+    justify-content: flex-start;
+    padding-left: 0;
+  }
+
+  .page-header--nested .page-header-end {
+    padding-left: 0;
+  }
 }
 </style>

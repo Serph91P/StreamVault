@@ -1,50 +1,51 @@
 <template>
   <div class="page-view subscriptions-view">
     <!-- Header -->
-    <div class="view-header">
-      <div class="header-content">
-        <h1 class="page-title">
-          <svg class="icon-title">
-            <use href="#icon-rss" />
-          </svg>
-          Subscription Management
-        </h1>
-        <p class="page-subtitle">
-          Manage your Twitch EventSub subscriptions for tracked streamers
-        </p>
-      </div>
+    <PageHeader
+      title="Subscription Management"
+      subtitle="Manage your Twitch EventSub subscriptions for tracked streamers"
+      icon="rss"
+      back-to="/system"
+      back-label="Back to System"
+    >
+      <template #actions>
+        <div class="header-actions">
+          <button @click="loadSubscriptions" :disabled="loading || loadingResubscribe || pendingDeletes.size > 0" class="btn-action btn-secondary" v-ripple>
+            <svg class="icon">
+              <use href="#icon-refresh-cw" />
+            </svg>
+            <span>{{ loading ? 'Loading...' : 'Refresh' }}</span>
+          </button>
+          <button
+            @click="resubscribeAll"
+            :disabled="loading || loadingResubscribe || pendingDeletes.size > 0"
+            class="btn-action btn-secondary"
+            v-ripple
+          >
+            <svg v-if="!loadingResubscribe" class="icon">
+              <use href="#icon-repeat" />
+            </svg>
+            <span v-if="loadingResubscribe" class="spinner"></span>
+            <span>{{ loadingResubscribe ? 'Resubscribing...' : 'Resubscribe All' }}</span>
+          </button>
+          <button
+            @click="deleteAllSubscriptions"
+            :disabled="loading || loadingResubscribe || pendingDeletes.size > 0 || !subscriptions.length"
+            class="btn-action btn-danger"
+            v-ripple
+          >
+            <svg class="icon">
+              <use href="#icon-trash-2" />
+            </svg>
+            <span>Delete All</span>
+          </button>
+        </div>
+      </template>
+    </PageHeader>
 
-      <div class="header-actions">
-        <button @click="loadSubscriptions" :disabled="loading" class="btn-action btn-secondary" v-ripple>
-          <svg class="icon">
-            <use href="#icon-refresh-cw" />
-          </svg>
-          <span>{{ loading ? 'Loading...' : 'Refresh' }}</span>
-        </button>
-        <button
-          @click="resubscribeAll"
-          :disabled="loadingResubscribe"
-          class="btn-action btn-secondary"
-          v-ripple
-        >
-          <svg v-if="!loadingResubscribe" class="icon">
-            <use href="#icon-repeat" />
-          </svg>
-          <span v-if="loadingResubscribe" class="spinner"></span>
-          <span>{{ loadingResubscribe ? 'Resubscribing...' : 'Resubscribe All' }}</span>
-        </button>
-        <button
-          @click="deleteAllSubscriptions"
-          :disabled="loading || !subscriptions.length"
-          class="btn-action btn-danger"
-          v-ripple
-        >
-          <svg class="icon">
-            <use href="#icon-trash-2" />
-          </svg>
-          <span>Delete All</span>
-        </button>
-      </div>
+    <div v-if="loadError" class="subscription-error" role="alert">
+      <p>{{ loadError }} {{ subscriptions.length ? 'Previously loaded subscriptions are shown and may be out of date.' : '' }}</p>
+      <button class="btn-action btn-secondary" :disabled="loading || loadingResubscribe || pendingDeletes.size > 0" @click="loadSubscriptions">Retry</button>
     </div>
 
     <!-- Loading State -->
@@ -54,7 +55,7 @@
 
     <!-- Empty State -->
     <EmptyState
-      v-else-if="!subscriptions.length"
+      v-else-if="!subscriptions.length && !loadError"
       icon="rss"
       title="No Subscriptions Found"
       description="There are no active EventSub subscriptions. Click refresh to check again."
@@ -64,7 +65,7 @@
     />
 
     <!-- Subscriptions Table -->
-    <GlassCard v-else class="table-card">
+    <SurfaceCard v-else-if="subscriptions.length" class="table-card">
       <div class="table-wrapper">
         <table class="subscriptions-table">
           <thead>
@@ -102,7 +103,9 @@
               <td data-label="Actions">
                 <button
                   @click="deleteSubscription(sub.id)"
-                  :disabled="loading"
+                  :disabled="loading || loadingResubscribe || pendingDeletes.has(sub.id)"
+                  :aria-busy="pendingDeletes.has(sub.id)"
+                  aria-label="Delete subscription"
                   class="btn-delete"
                   v-ripple
                   title="Delete subscription"
@@ -111,6 +114,7 @@
                     <use href="#icon-trash" />
                   </svg>
                 </button>
+                <p v-if="deleteErrors[sub.id]" class="subscription-error" role="alert">{{ deleteErrors[sub.id] }}</p>
               </td>
             </tr>
           </tbody>
@@ -123,15 +127,17 @@
           Total: <strong>{{ subscriptions.length }}</strong> subscription{{ subscriptions.length !== 1 ? 's' : '' }}
         </p>
       </div>
-    </GlassCard>
+    </SurfaceCard>
   </div>
 </template>
 
 <script setup lang="ts">
 import { ref, onMounted, computed } from 'vue'
-import GlassCard from '@/components/cards/GlassCard.vue'
+import PageHeader from '@/components/base/PageHeader.vue'
+import SurfaceCard from '@/components/cards/SurfaceCard.vue'
 import LoadingSkeleton from '@/components/LoadingSkeleton.vue'
 import EmptyState from '@/components/EmptyState.vue'
+import { subscriptionsApi } from '@/services/api'
 
 interface Subscription {
   id: string
@@ -157,6 +163,9 @@ const streamers = ref<Streamer[]>([])
 const streamerMap = ref<Record<string, Streamer>>({})
 const loadingResubscribe = ref(false)
 const loading = ref(false)
+const loadError = ref('')
+const deleteErrors = ref<Record<string, string>>({})
+const pendingDeletes = ref(new Set<string>())
 
 const twitchIdToStreamerMap = computed(() => {
   const map: Record<string, Streamer> = {}
@@ -225,40 +234,28 @@ async function loadStreamers() {
 }
 
 async function loadSubscriptions() {
+  if (pendingDeletes.value.size > 0) return
   loading.value = true
   try {
-    const response = await fetch('/api/streamers/subscriptions', {
-      credentials: 'include' // CRITICAL: Required to send session cookie
-    })
-    const data = await response.json()
+    const data = await subscriptionsApi.getAll()
+    if (!Array.isArray(data?.subscriptions)) throw new Error('Invalid subscription list response')
     subscriptions.value = data.subscriptions
+    loadError.value = ''
 
     await loadStreamers()
   } catch (error) {
     console.error('Failed to load subscriptions:', error)
+    loadError.value = 'Unable to load subscriptions. Check your connection and retry.'
   } finally {
     loading.value = false
   }
 }
 
 async function resubscribeAll() {
+  if (loading.value || loadingResubscribe.value || pendingDeletes.value.size > 0) return
   loadingResubscribe.value = true
   try {
-    const response = await fetch('/api/streamers/resubscribe-all', {
-      method: 'POST',
-      credentials: 'include', // CRITICAL: Required to send session cookie
-      headers: {
-        'Accept': 'application/json'
-      }
-    })
-
-    if (!response.ok) {
-      const errorText = await response.text()
-      console.error('Server response:', errorText)
-      throw new Error(`Failed to resubscribe: ${response.status}`)
-    }
-
-    const data = await response.json()
+    const data = await subscriptionsApi.resubscribeAll()
     alert(`Success: ${data.message}`)
 
     await loadSubscriptions()
@@ -272,44 +269,33 @@ async function resubscribeAll() {
 }
 
 async function deleteSubscription(id: string) {
+  if (loading.value || loadingResubscribe.value || pendingDeletes.value.has(id)) return
   // Confirmation dialog
   if (!confirm('Are you sure you want to delete this subscription? This action cannot be undone.')) {
     return
   }
   
+  pendingDeletes.value.add(id)
+  delete deleteErrors.value[id]
   try {
-    const response = await fetch(`/api/streamers/subscriptions/${id}`, {
-      method: 'DELETE',
-      credentials: 'include' // CRITICAL: Required to send session cookie
-    })
-    if (!response.ok) throw new Error('Failed to delete subscription')
+    await subscriptionsApi.delete(id)
 
     subscriptions.value = subscriptions.value.filter(sub => sub.id !== id)
   } catch (error) {
     console.error('Failed to delete subscription:', error)
+    deleteErrors.value[id] = 'Unable to delete subscription. The row has been kept. Check your connection, then use Delete subscription to retry.'
+  } finally {
+    pendingDeletes.value.delete(id)
   }
 }
 
 async function deleteAllSubscriptions() {
+  if (loading.value || loadingResubscribe.value || pendingDeletes.value.size > 0) return
   if (!confirm('Are you sure you want to delete all subscriptions? This action cannot be undone.')) return
 
   loading.value = true
   try {
-    const response = await fetch('/api/streamers/subscriptions', {
-      method: 'DELETE',
-      credentials: 'include', // CRITICAL: Required to send session cookie
-      headers: {
-        'Accept': 'application/json'
-      }
-    })
-
-    if (!response.ok) {
-      const errorText = await response.text()
-      console.error('Server response:', errorText)
-      throw new Error(`Failed to delete subscriptions: ${response.status}`)
-    }
-
-    const _data = await response.json()
+    await subscriptionsApi.deleteAll()
     alert('All subscriptions successfully deleted!')
 
     subscriptions.value = []
@@ -343,42 +329,13 @@ onMounted(loadSubscriptions)
   }
 }
 
-// Header
-.view-header {
-  display: flex;
-  justify-content: space-between;
-  align-items: flex-start;
-  margin-bottom: var(--spacing-8);
-  gap: var(--spacing-4);
-  flex-wrap: wrap;
-}
-
-.header-content {
-  margin-bottom: var(--spacing-6);
-  flex: 1;
-  min-width: 200px;
-}
-
-.page-title {
-  display: flex;
-  align-items: center;
-  gap: var(--spacing-3);
-  font-size: var(--font-size-3xl);
-  font-weight: var(--font-weight-bold);
+.subscription-error {
   color: var(--text-primary);
-  margin-bottom: var(--spacing-3);
-}
-
-.icon-title {
-  width: 32px;
-  height: 32px;
-  fill: var(--color-primary);
-}
-
-.page-subtitle {
-  font-size: var(--font-size-base);
-  color: var(--text-secondary);
-  margin: 0;
+  background: var(--background-secondary);
+  border: 1px solid var(--color-error);
+  border-radius: var(--radius-md);
+  padding: var(--spacing-3);
+  margin-bottom: var(--spacing-4);
 }
 
 .header-actions {
@@ -600,8 +557,9 @@ onMounted(loadSubscriptions)
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 36px;
-  height: 36px;
+  width: 44px;
+  height: 44px;
+  flex-shrink: 0;
   background: var(--background-secondary);
   border: 1px solid var(--border-color);
   border-radius: var(--radius-md);
@@ -657,25 +615,8 @@ onMounted(loadSubscriptions)
     padding: var(--spacing-4);
   }
 
-  .view-header {
-    flex-direction: column;
-    align-items: stretch;
-  }
-
-  .header-content {
-    width: 100%;
-  }
-
-  .page-title {
-    font-size: var(--font-size-2xl);
-  }
-
-  .icon-title {
-    width: 24px;
-    height: 24px;
-  }
-
   .header-actions {
+    width: 100%;
     flex-direction: column;
 
     .btn-action {

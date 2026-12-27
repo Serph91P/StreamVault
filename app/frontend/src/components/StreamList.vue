@@ -760,7 +760,7 @@ const deleteStream = async () => {
     
     const response = await streamsApi.delete(Number(streamToDelete.value.id))
     
-    console.log('Stream deleted successfully:', response)
+    if (import.meta.env.DEV) console.debug('Stream deleted successfully:', response)
     
     // Remove from local state
   const index = streams.value.findIndex((s: Stream) => s.id === streamToDelete.value!.id)
@@ -814,7 +814,7 @@ const deleteAllStreams = async () => {
     
   const response = await streamersApi.deleteAllStreams(Number(streamerId.value), { excludeActive: true })
     
-    console.log('All streams deleted successfully:', response)
+    if (import.meta.env.DEV) console.debug('All streams deleted successfully:', response)
     
     // Clear local state
     streams.value = []
@@ -851,7 +851,7 @@ const forceStopRecording = async (stream: Stream) => {
   // Use streamerId to stop recording (API handles finding the active recording)
   const response = await recordingApi.stopRecording(streamerId)
     
-    console.log('Force stop recording successful:', response)
+    if (import.meta.env.DEV) console.debug('Force stop recording successful:', response)
     
     // Update local state immediately
     localRecordingState.value[stream.id] = false
@@ -1138,28 +1138,28 @@ watch(streamerId, async (newVal: string | undefined, oldVal: string | undefined)
 }
 
 .status-badge.live {
-  background: var(--danger-color);
-  color: var(--text-primary);
+  background: var(--sv-fdn-color-red-700);
+  color: var(--sv-sem-text-inverse);
 }
 
 .status-badge.ended {
-  background: var(--text-secondary);
-  color: var(--text-primary);
+  background: var(--sv-sem-surface-raised);
+  color: var(--sv-sem-text-secondary);
 }
 
 .status-badge.recording {
-  background: var(--success-color);
-  color: var(--text-primary);
+  background: var(--sv-fdn-color-green-700);
+  color: var(--sv-sem-text-inverse);
 }
 
 .status-badge.not-recording {
-  background: var(--text-secondary);
-  color: var(--text-primary);
+  background: var(--sv-sem-surface-raised);
+  color: var(--sv-sem-text-secondary);
 }
 
 .status-badge.has-recording {
-  background: var(--info-color);
-  color: var(--text-primary);
+  background: var(--sv-fdn-color-blue-700);
+  color: var(--sv-sem-text-inverse);
 }
 
 .recording-pulse {
@@ -1624,8 +1624,8 @@ watch(streamerId, async (newVal: string | undefined, oldVal: string | undefined)
 }
 
 .btn-danger {
-  background: var(--danger-color);
-  color: white;
+  background: var(--sv-fdn-color-red-700);
+  color: var(--sv-sem-text-inverse);
 }
 
 .btn-danger:hover:not(:disabled) {

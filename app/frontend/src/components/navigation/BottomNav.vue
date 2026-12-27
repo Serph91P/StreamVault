@@ -1,5 +1,5 @@
 <template>
-  <nav v-show="isMobile" class="bottom-nav" aria-label="Primary mobile navigation">
+  <nav v-if="isMobile" class="bottom-nav" aria-label="Mobile Hauptnavigation">
     <div
       v-if="showMobileConnectivityStatus"
       class="mobile-connectivity-pill"
@@ -19,40 +19,52 @@
       </button>
     </div>
 
-    <button
+    <BaseLink
       v-for="tab in navigationTabs"
       :key="tab.route"
-      @click="handleTabClick(tab.route)"
+      :to="tab.route"
+      target-size="icon"
       :class="{ active: isActiveRoute(tab.route) }"
       class="nav-tab focus-ring-primary"
       :aria-label="tab.label"
       :aria-current="isActiveRoute(tab.route) ? 'page' : undefined"
     >
       <!-- Icon -->
-      <svg class="nav-icon">
+      <svg class="nav-icon" aria-hidden="true">
         <use :href="`#icon-${tab.icon}`" />
       </svg>
 
       <!-- Label -->
       <span class="nav-label">{{ tab.label }}</span>
-
-      <!-- Badge (notifications, live count, etc.) -->
-      <span v-if="tab.badge" class="nav-badge">{{ tab.badge }}</span>
+    </BaseLink>
+    <button type="button" class="nav-tab focus-ring-primary" aria-label="Mehr"
+      :class="{ active: isActiveRoute('/settings') || isActiveRoute('/system') }"
+      aria-haspopup="dialog" :aria-expanded="showMore" @click="showMore = true">
+      <svg class="nav-icon" aria-hidden="true"><use href="#icon-menu" /></svg>
+      <span class="nav-label">Mehr</span>
     </button>
   </nav>
+  <BaseModal v-if="isMobile" v-model="showMore" title="Mehr" :fullscreen-mobile="false">
+    <NavigationUtilities @navigate="showMore = false" />
+  </BaseModal>
 </template>
 
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { useNavigation } from '@/composables/useNavigation'
 import { useWebSocket } from '@/composables/useWebSocket'
+import BaseLink from '@/components/base/BaseLink.vue'
+import BaseModal from '@/components/base/BaseModal.vue'
+import NavigationUtilities from './NavigationUtilities.vue'
+
+const showMore = ref(false)
 
 const {
   navigationTabs,
   isMobile,
-  isActiveRoute,
-  navigateToTab
+  isActiveRoute
 } = useNavigation()
+watch(isMobile, () => { showMore.value = false })
 const {
   connectionStatus,
   isBrowserOnline,
@@ -88,14 +100,6 @@ const mobileConnectivityLabel = computed(() => {
   return 'Live updates paused'
 })
 
-const handleTabClick = (route: string) => {
-  // Haptic feedback
-  if ('vibrate' in navigator) {
-    navigator.vibrate(10)
-  }
-
-  navigateToTab(route)
-}
 </script>
 
 <style scoped lang="scss">
@@ -117,12 +121,10 @@ const handleTabClick = (route: string) => {
   will-change: transform;
   backface-visibility: hidden;
 
-  // Glass effect
-  background: var(--glass-bg-strong);
-  backdrop-filter: blur(var(--glass-blur-lg)) saturate(180%);
-  -webkit-backdrop-filter: blur(var(--glass-blur-lg)) saturate(180%);
-  border-top: 1px solid var(--glass-border);
-  box-shadow: 0 -2px 10px var(--glass-shadow-color);
+  // Opaque tokenized shell surface: navigation does not use glass or blur.
+  background: var(--sv-sem-surface-panel);
+  border-top: 1px solid var(--sv-sem-border-default);
+  box-shadow: none;
 
   display: flex;
   justify-content: space-around;
@@ -132,10 +134,6 @@ const handleTabClick = (route: string) => {
   padding: 6px max(8px, env(safe-area-inset-left, 0px)) calc(6px + env(safe-area-inset-bottom, 0px)) max(8px, env(safe-area-inset-right, 0px));
 
   transition: transform v.$duration-300 v.$ease-in-out;
-
-  @supports not (backdrop-filter: blur(1px)) {
-    background: var(--glass-bg-solid);
-  }
 }
 
 .mobile-connectivity-pill {
@@ -147,18 +145,15 @@ const handleTabClick = (route: string) => {
   align-items: center;
   justify-content: center;
   gap: v.$spacing-2;
-  min-height: 40px;
+  min-height: 44px;
   padding: v.$spacing-2 v.$spacing-3;
-  border: 1px solid var(--glass-border-hover);
-  border-radius: var(--radius-full);
-  background: var(--glass-bg-strong);
-  box-shadow: var(--glass-shadow-md);
-  color: var(--text-primary);
+  border: 1px solid var(--border-color);
+  border-radius: var(--sv-fdn-radius-md);
+  background: var(--sv-sem-surface-panel);
+  color: var(--sv-sem-text-primary);
   font-size: v.$text-xs;
   font-weight: v.$font-semibold;
   line-height: 1.2;
-  backdrop-filter: blur(var(--glass-blur-lg));
-  -webkit-backdrop-filter: blur(var(--glass-blur-lg));
   pointer-events: auto;
 }
 
@@ -198,12 +193,13 @@ const handleTabClick = (route: string) => {
 }
 
 .mobile-connectivity-pill__action {
-  min-height: 32px;
+  min-width: 44px;
+  min-height: 44px;
   padding: 0 v.$spacing-2;
   border: 1px solid var(--glass-border-hover);
-  border-radius: var(--radius-full);
-  background: var(--glass-bg-subtle);
-  color: var(--text-primary);
+  border-radius: var(--sv-fdn-radius-md);
+  background: var(--sv-sem-surface-raised);
+  color: var(--sv-sem-text-primary);
   font-size: v.$text-xs;
   font-weight: v.$font-semibold;
   cursor: pointer;
@@ -211,7 +207,7 @@ const handleTabClick = (route: string) => {
 
 .nav-tab {
   position: relative;
-  flex: 1;
+  flex: 1 1 auto;
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -220,30 +216,22 @@ const handleTabClick = (route: string) => {
 
   min-width: 44px;
   min-height: 52px;
-  padding: v.$spacing-1 v.$spacing-2;
-  border-radius: var(--radius-lg);
+  padding: v.$spacing-1 2px;
+  border-radius: var(--sv-fdn-radius-md);
 
   background: transparent;
   border: none;
   cursor: pointer;
-  color: var(--text-secondary);
-  transition: all v.$duration-200 v.$ease-in-out;
+  color: var(--sv-sem-text-secondary);
 
   &:hover {
-    background: var(--glass-bg-subtle);
-    color: var(--text-primary);
+    background: var(--sv-sem-surface-raised);
+    color: var(--sv-sem-text-primary);
   }
 
   &.active {
-    color: var(--primary-color);
-
-    [data-theme="light"] & {
-      color: v.$primary-700;
-    }
-
-    .nav-icon {
-      transform: scale(1.1);
-    }
+    background: var(--sv-sem-surface-raised);
+    color: var(--sv-sem-action-focus);
 
     .nav-label {
       font-weight: v.$font-semibold;
@@ -262,6 +250,9 @@ const handleTabClick = (route: string) => {
 
 .nav-label {
   font-size: 11px;
+  max-width: 100%;
+  white-space: nowrap;
+  text-align: center;
   font-weight: v.$font-medium;
   line-height: 1;
   transition: font-weight v.$duration-200 v.$ease-in-out;
@@ -273,8 +264,8 @@ const handleTabClick = (route: string) => {
   right: calc(50% - 24px);
   display: inline-grid;
   place-items: center;
-  background: var(--danger-color);
-  color: white;
+  background: var(--sv-sem-action-primary);
+  color: var(--sv-sem-text-inverse);
   min-width: 18px;
   height: 18px;
   padding: 0 v.$spacing-1;
@@ -283,6 +274,9 @@ const handleTabClick = (route: string) => {
   font-weight: v.$font-bold;
   line-height: 1;
   text-align: center;
-  box-shadow: 0 2px 4px rgba(0, 0, 0, 0.2);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .bottom-nav, .nav-icon, .nav-label { transition: none; }
 }
 </style>

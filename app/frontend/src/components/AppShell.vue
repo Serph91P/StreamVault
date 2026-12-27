@@ -1,17 +1,16 @@
 <template>
   <template v-if="showShell">
-    <header class="app-header glass-header">
+    <header class="app-header">
       <div class="header-content">
-        <span class="app-logo" aria-label="StreamVault">StreamVault</span>
+        <router-link to="/" class="app-logo" aria-label="StreamVault - Meine Kanäle">StreamVault</router-link>
 
-        <div class="header-actions" aria-label="Global utilities">
-          <div class="activity-utilities" aria-label="Activity utilities">
+        <div class="shell-utilities activity-utilities" aria-label="Global utilities">
             <BackgroundQueueMonitor />
 
             <button
-              ref="notificationBellRef"
-              class="glass-btn-icon header-utility-btn"
-              :class="{ 'has-badge': unreadCount > 0 }"
+              type="button"
+              class="header-utility-btn"
+
               :aria-label="notificationButtonLabel"
               aria-haspopup="dialog"
               :aria-expanded="showNotifications"
@@ -19,28 +18,45 @@
               :title="notificationButtonLabel"
               @click.stop="toggleNotifications"
             >
-              <svg>
+              <svg aria-hidden="true">
                 <use href="#icon-bell" />
               </svg>
               <span class="utility-label">Notifications</span>
               <span v-if="unreadCount > 0" class="badge">{{ unreadCount > 99 ? '99+' : unreadCount }}</span>
             </button>
-          </div>
-
-          <div class="session-utilities" aria-label="Display and session utilities">
-            <ThemeToggle />
-
-            <button class="glass-btn-danger header-logout-btn" aria-label="Logout" @click="logout">
-              <svg><use href="#icon-log-out" /></svg>
-              <span class="logout-text">Logout</span>
-            </button>
-          </div>
         </div>
       </div>
     </header>
 
+
+    <Teleport to="body">
+      <Transition name="fade">
+        <div v-if="showNotifications" ref="backdrop" class="glass-popup-backdrop" aria-hidden="true" @click="closeNotificationPanel()"></div>
+      </Transition>
+      <Transition name="slide-up">
+        <div
+          v-if="showNotifications"
+          id="notification-panel"
+          ref="notificationPanelRef"
+          class="glass-popup-panel notification-panel"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Notifications"
+          tabindex="-1"
+        >
+          <NotificationFeed
+            compact
+            @close-panel="closeNotificationPanel"
+            @close="closeNotificationPanel"
+          />
+        </div>
+      </Transition>
+    </Teleport>
+  </template>
+
+  <NavigationWrapper :plain="!showShell">
     <div
-      v-if="showConnectivityBanner"
+      v-if="showShell && showConnectivityBanner"
       class="connectivity-banner"
       :class="`connectivity-banner--${connectivityTone}`"
       role="status"
@@ -64,81 +80,23 @@
         Reconnect
       </button>
     </div>
-
-    <Teleport to="body">
-      <Transition name="fade">
-        <div v-if="showNotifications" class="glass-popup-backdrop" aria-hidden="true" @click="closeNotificationPanel"></div>
-      </Transition>
-      <Transition name="slide-up">
-        <div
-          v-if="showNotifications"
-          id="notification-panel"
-          ref="notificationPanelRef"
-          class="glass-popup-panel notification-panel"
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby="notification-panel-title"
-          tabindex="-1"
-          @keydown.esc="handleNotificationPanelEscape"
-          @keydown.tab="handlePanelTab"
-        >
-          <div class="glass-popup-header notification-panel-header">
-            <div class="notification-title-stack">
-              <h3 id="notification-panel-title">Notifications</h3>
-              <p class="notification-panel-count">{{ notificationPanelSubtitle }}</p>
-            </div>
-            <div class="notification-header-actions">
-              <button
-                v-if="unreadCount > 0"
-                class="glass-btn-text mark-read-btn"
-                aria-label="Mark all notifications read"
-                title="Mark all notifications read"
-                @click="markAsRead"
-              >
-                Mark all read
-              </button>
-              <button
-                v-if="notificationCount > 0"
-                class="glass-btn-text clear-all-btn"
-                aria-label="Clear all notifications"
-                title="Clear all notifications"
-                @click="clearAllNotifications"
-              >
-                Clear all
-              </button>
-              <button class="glass-btn-icon" aria-label="Close notifications" @click="closeNotificationPanel">
-                <svg><use href="#icon-x" /></svg>
-              </button>
-            </div>
-          </div>
-          <NotificationFeed
-            @notifications-read="markAsRead"
-            @close-panel="closeNotificationPanel"
-            @clear-all="clearAllNotifications"
-            @close="closeNotificationPanel"
-          />
-        </div>
-      </Transition>
-    </Teleport>
-  </template>
-
-  <NavigationWrapper v-if="showShell">
     <slot />
   </NavigationWrapper>
 
-  <slot v-else />
+
 </template>
 
 <script setup lang="ts">
-import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
-import { useAuth } from '@/composables/useAuth'
+import { computed, ref, watch } from 'vue'
+
 import { usePWA } from '@/composables/usePWA'
 import { useWebSocket } from '@/composables/useWebSocket'
 import { useNotificationStore } from '@/stores/notifications'
 import BackgroundQueueMonitor from '@/components/BackgroundQueueMonitor.vue'
 import NotificationFeed from '@/components/NotificationFeed.vue'
-import ThemeToggle from '@/components/ThemeToggle.vue'
+
 import NavigationWrapper from '@/components/navigation/NavigationWrapper.vue'
+import { useModal } from '@/composables/useModal'
 
 const props = withDefaults(defineProps<{
   showShell?: boolean
@@ -146,7 +104,7 @@ const props = withDefaults(defineProps<{
   showShell: true
 })
 
-const { logout: authLogout } = useAuth()
+
 const { isOnline } = usePWA()
 const {
   connectionStatus,
@@ -156,176 +114,71 @@ const {
 } = useWebSocket()
 const notificationStore = useNotificationStore()
 const unreadCount = computed(() => notificationStore.unreadCount)
-const notificationCount = computed(() => notificationStore.totalCount)
-const notificationPanelSubtitle = computed(() => {
-  if (unreadCount.value > 0) {
-    return `${unreadCount.value} unread of ${notificationCount.value} notification${notificationCount.value !== 1 ? 's' : ''}`
-  }
-
-  if (notificationCount.value > 0) {
-    return `${notificationCount.value} notification${notificationCount.value !== 1 ? 's' : ''} in history`
-  }
-
-  return 'All caught up'
-})
 const notificationButtonLabel = computed(() => {
-  if (unreadCount.value > 0) {
-    return `Open notifications, ${unreadCount.value} unread`
-  }
-
+  if (unreadCount.value > 0) return `Open notifications, ${unreadCount.value} unread`
   return 'Open notifications'
 })
+// A retry handshake is still reconnecting; keep its in-flow status until connected.
+const connectivityStatus = computed(() =>
+  connectionStatus.value === 'connecting' && reconnectAttempt.value > 0
+    ? 'reconnecting'
+    : connectionStatus.value
+)
 const showConnectivityBanner = computed(() => {
   if (!isOnline.value) return true
-  return connectionStatus.value === 'reconnecting' ||
-    connectionStatus.value === 'failed' ||
-    connectionStatus.value === 'error' ||
-    connectionStatus.value === 'auth_failed'
+  return connectivityStatus.value === 'reconnecting' ||
+    connectivityStatus.value === 'failed' ||
+    connectivityStatus.value === 'error' ||
+    connectivityStatus.value === 'auth_failed'
 })
 const connectivityTone = computed(() => {
-  if (!isOnline.value || connectionStatus.value === 'auth_failed') return 'danger'
-  if (connectionStatus.value === 'reconnecting') return 'warning'
+  if (!isOnline.value || connectivityStatus.value === 'auth_failed') return 'danger'
+  if (connectivityStatus.value === 'reconnecting') return 'warning'
   return 'info'
 })
 const connectivityIcon = computed(() => {
-  if (!isOnline.value || connectionStatus.value === 'auth_failed') return '#icon-alert-triangle'
-  if (connectionStatus.value === 'reconnecting') return '#icon-refresh-cw'
+  if (!isOnline.value || connectivityStatus.value === 'auth_failed') return '#icon-alert-triangle'
+  if (connectivityStatus.value === 'reconnecting') return '#icon-refresh-cw'
   return '#icon-info'
 })
 const connectivityTitle = computed(() => {
   if (!isOnline.value) return 'You are offline'
-  if (connectionStatus.value === 'reconnecting') return 'Reconnecting live updates'
-  if (connectionStatus.value === 'auth_failed') return 'Session needs attention'
+  if (connectivityStatus.value === 'reconnecting') return 'Reconnecting live updates'
+  if (connectivityStatus.value === 'auth_failed') return 'Session needs attention'
   return 'Live updates paused'
 })
 const connectivityDescription = computed(() => {
-  if (!isOnline.value) return 'StreamVault will retry when your device is back online.'
-  if (connectionStatus.value === 'reconnecting') {
-    return `Attempt ${reconnectAttempt.value} of ${maxReconnectAttempts} to restore live events.`
+  if (!isOnline.value) return 'Retrying when back online.'
+  if (connectivityStatus.value === 'reconnecting') {
+    return `Attempt ${reconnectAttempt.value} of ${maxReconnectAttempts}.`
   }
-  if (connectionStatus.value === 'auth_failed') return 'Sign in again to resume notifications and realtime status.'
-  return 'Tap reconnect to retry now without refreshing the page.'
+  if (connectivityStatus.value === 'auth_failed') return 'Sign in again for live updates.'
+  return 'Reconnect for live updates.'
 })
 const canReconnectNow = computed(() => {
   return isOnline.value && (
-    connectionStatus.value === 'failed' ||
-    connectionStatus.value === 'error' ||
-    connectionStatus.value === 'disconnected'
+    connectivityStatus.value === 'failed' ||
+    connectivityStatus.value === 'error' ||
+    connectivityStatus.value === 'disconnected'
   )
 })
-const showNotifications = ref(false)
-const notificationBellRef = ref<HTMLElement | null>(null)
 const notificationPanelRef = ref<HTMLElement | null>(null)
+const backdrop = ref<HTMLElement | null>(null)
+const {
+  isOpen: showNotifications,
+  open: openNotificationPanel,
+  close: closeNotificationPanel,
+} = useModal(notificationPanelRef, { backdrop })
 
-async function logout() {
-  if (confirm('Are you sure you want to logout?')) {
-    await authLogout()
-  }
-}
-
-function setNotificationPanelOpen(open: boolean, restoreFocus = true) {
-  showNotifications.value = open
-  document.body.style.overflow = open ? 'hidden' : ''
-
-  if (open) {
-    nextTick(() => notificationPanelRef.value?.focus?.())
-  } else if (restoreFocus) {
-    notificationBellRef.value?.focus?.()
-  }
-}
 
 function toggleNotifications() {
-  setNotificationPanelOpen(!showNotifications.value)
-}
-
-async function clearAllNotifications() {
-  await notificationStore.clearAll()
-  closeNotificationPanel()
-}
-
-function markAsRead() {
-  notificationStore.markAllRead()
-}
-
-function closeNotificationPanel() {
-  if (showNotifications.value) {
-    setNotificationPanelOpen(false)
-  }
-}
-
-function handleNotificationPanelEscape(event: KeyboardEvent) {
-  if (!showNotifications.value || event.key !== 'Escape') return
-
-  event.preventDefault()
-  event.stopPropagation()
-  closeNotificationPanel()
-}
-
-function handlePanelTab(event: KeyboardEvent) {
-  if (!showNotifications.value || event.key !== 'Tab') return
-
-  const panel = notificationPanelRef.value
-  if (!panel) return
-
-  const focusable = Array.from(
-    panel.querySelectorAll<HTMLElement>(
-      'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
-    )
-  )
-
-  if (!focusable.length) {
-    event.preventDefault()
-    panel.focus()
-    return
-  }
-
-  const activeElement = document.activeElement as HTMLElement | null
-  const activeIndex = activeElement ? focusable.indexOf(activeElement) : -1
-  const fallbackIndex = event.shiftKey ? focusable.length - 1 : 0
-  const nextIndex = activeIndex === -1
-    ? fallbackIndex
-    : (activeIndex + (event.shiftKey ? -1 : 1) + focusable.length) % focusable.length
-
-  event.preventDefault()
-  focusable[nextIndex]?.focus()
-}
-
-function handleNotificationPanelKeydown(event: KeyboardEvent) {
-  if (event.key === 'Escape') {
-    handleNotificationPanelEscape(event)
-  } else if (event.key === 'Tab') {
-    handlePanelTab(event)
-  }
-}
-
-function handleClickOutside(event: MouseEvent) {
-  if (!showNotifications.value) return
-
-  const bell = notificationBellRef.value
-  const panel = notificationPanelRef.value
-
-  if (bell && bell.contains(event.target as Node)) return
-  if (panel && panel.contains(event.target as Node)) return
-
-  closeNotificationPanel()
+  if (showNotifications.value) closeNotificationPanel()
+  else openNotificationPanel()
 }
 
 watch(() => props.showShell, (showShell) => {
   if (!showShell) {
     closeNotificationPanel()
-  }
-})
-
-onMounted(() => {
-  document.addEventListener('click', handleClickOutside)
-  document.addEventListener('keydown', handleNotificationPanelKeydown, true)
-})
-
-onUnmounted(() => {
-  document.removeEventListener('click', handleClickOutside)
-  document.removeEventListener('keydown', handleNotificationPanelKeydown, true)
-  if (showNotifications.value) {
-    document.body.style.overflow = ''
   }
 })
 </script>
@@ -345,19 +198,14 @@ onUnmounted(() => {
   box-sizing: border-box;
   display: block;
   z-index: 1100;
-  background: var(--glass-bg-strong);
-  backdrop-filter: blur(var(--glass-blur-lg));
-  -webkit-backdrop-filter: blur(var(--glass-blur-lg));
-  border-bottom: 1px solid var(--glass-border);
-  box-shadow: var(--glass-shadow-sm);
-
-  @supports not (backdrop-filter: blur(1px)) {
-    background: var(--glass-bg-solid);
-  }
+  background: var(--sv-cmp-panel-background);
+  border-bottom: 1px solid var(--sv-cmp-panel-border);
+  box-shadow: none;
 }
 
 .app-header .header-content {
   display: flex;
+  flex-wrap: nowrap;
   align-items: center;
   justify-content: space-between;
   height: var(--app-header-height, 56px);
@@ -370,9 +218,15 @@ onUnmounted(() => {
 }
 
 .app-logo {
+  display: inline-flex;
+  align-items: center;
+  min-height: 44px;
+  min-width: 0;
   font-size: var(--text-base);
-  font-weight: v.$font-bold;
-  color: var(--text-primary);
+  text-decoration: none;
+  font-weight: v.$font-semibold;
+  letter-spacing: -0.025em;
+  color: var(--sv-sem-text-primary);
   line-height: 1;
   user-select: none;
   white-space: nowrap;
@@ -382,26 +236,41 @@ onUnmounted(() => {
   }
 }
 
-.header-actions {
+.shell-utilities {
   display: flex;
   align-items: center;
   gap: var(--spacing-1);
   min-width: 0;
-  padding: 4px;
-  border-radius: calc(var(--radius-full) + 4px);
-  background: rgba(255, 255, 255, 0.04);
+  flex-shrink: 0;
 
   @include m.respond-to('md') {
     gap: var(--spacing-2);
   }
 
   :deep(.theme-toggle),
-  :deep(.icon-btn),
-  :deep(.glass-btn-icon),
-  .header-utility-btn,
-  .header-logout-btn {
-    min-width: 44px !important;
-    min-height: 44px !important;
+  :deep(.queue-status-indicator) {
+    min-width: var(--sv-fdn-size-target-primary);
+    min-height: var(--sv-fdn-size-target-primary);
+    border: 1px solid transparent;
+    border-radius: var(--sv-fdn-radius-md);
+    background: transparent;
+    color: var(--sv-sem-text-secondary);
+    box-shadow: none;
+
+    &:hover {
+      background: var(--sv-sem-surface-raised);
+      color: var(--sv-sem-text-primary);
+      transform: none;
+      box-shadow: none;
+    }
+  }
+
+  :deep(.queue-status-indicator) {
+    padding-inline: var(--spacing-3);
+  }
+
+  :deep(.queue-count) {
+    color: var(--sv-sem-text-primary);
   }
 }
 
@@ -410,31 +279,58 @@ onUnmounted(() => {
   display: flex;
   align-items: center;
   min-width: 0;
-  padding: 2px;
   gap: 2px;
-  border: 1px solid var(--glass-border);
-  border-radius: var(--radius-full);
-  background: var(--glass-bg-subtle);
-}
-
-.activity-utilities {
-  box-shadow: inset 0 0 0 1px var(--glass-highlight);
 }
 
 .session-utilities {
-  border-color: transparent;
-  background: transparent;
+  padding-left: var(--spacing-2);
+  border-left: 1px solid var(--sv-sem-border-default);
 }
 
 .header-utility-btn {
+  position: relative;
+  min-width: var(--sv-fdn-size-target-primary);
+  min-height: var(--sv-fdn-size-target-primary);
   gap: var(--spacing-2);
-  padding: var(--spacing-2) !important;
+  padding: var(--spacing-2);
+  border: 1px solid transparent;
+  border-radius: var(--sv-fdn-radius-md);
+  background: transparent;
+  color: var(--sv-sem-text-secondary);
+  box-shadow: none;
+
+  &:hover {
+    background: var(--sv-sem-surface-raised);
+    color: var(--sv-sem-text-primary);
+    transform: none;
+    box-shadow: none;
+  }
+
+  &:focus-visible {
+    outline: 2px solid var(--sv-sem-action-focus);
+    outline-offset: 2px;
+  }
+
+  svg {
+    width: 20px;
+    height: 20px;
+    fill: none;
+    stroke: currentColor;
+  }
 
   .badge {
+    position: absolute;
     display: inline-grid;
     place-items: center;
-    top: 1px;
-    right: 1px;
+    top: 3px;
+    right: 2px;
+    min-width: 18px;
+    height: 18px;
+    padding-inline: var(--spacing-1);
+    background: var(--sv-sem-action-primary);
+    color: var(--sv-sem-text-inverse);
+    border-radius: var(--sv-fdn-radius-round);
+    font-size: var(--text-xs);
     line-height: 1;
   }
 
@@ -446,25 +342,23 @@ onUnmounted(() => {
   }
 
   @include m.respond-to('lg') {
-    padding: var(--spacing-2) var(--spacing-3) !important;
+    padding: var(--spacing-2) var(--spacing-3);
 
     .utility-label {
       display: inline;
+    }
+
+    .badge {
+      position: static;
     }
   }
 }
 
 .header-logout-btn {
-  padding: var(--spacing-2) !important;
   font-size: v.$text-sm;
-  background: transparent;
-  color: var(--text-secondary);
-  border-color: transparent;
 
   &:hover {
-    background: rgba(239, 68, 68, 0.14);
-    color: var(--danger-400);
-    border-color: rgba(239, 68, 68, 0.28);
+    color: var(--sv-sem-status-danger);
   }
 
   .logout-text {
@@ -474,24 +368,6 @@ onUnmounted(() => {
       display: inline;
     }
   }
-}
-
-.glass-btn-icon.has-badge svg {
-  animation: bell-shake 1s cubic-bezier(.36,.07,.19,.97) both;
-  transform-origin: top center;
-  color: var(--primary-color);
-}
-
-@keyframes bell-shake {
-  0% { transform: rotate(0); }
-  15% { transform: rotate(5deg); }
-  30% { transform: rotate(-5deg); }
-  45% { transform: rotate(4deg); }
-  60% { transform: rotate(-4deg); }
-  75% { transform: rotate(2deg); }
-  85% { transform: rotate(-2deg); }
-  92% { transform: rotate(1deg); }
-  100% { transform: rotate(0); }
 }
 
 .notification-panel {
@@ -514,9 +390,7 @@ onUnmounted(() => {
     line-height: 1.3;
   }
 
-  :deep(.notification-feed .feed-header) {
-    display: none !important;
-  }
+
 
   .notification-header-actions {
     display: flex;
@@ -524,14 +398,14 @@ onUnmounted(() => {
     gap: var(--spacing-2);
 
     .glass-btn-icon {
-      min-width: 40px;
-      min-height: 40px;
+      min-width: 44px;
+      min-height: 44px;
     }
   }
 
   .mark-read-btn,
   .clear-all-btn {
-    min-height: 40px;
+    min-height: 44px;
     background: transparent;
     border: 1px solid var(--glass-border-hover);
     color: var(--text-secondary);
@@ -586,23 +460,19 @@ onUnmounted(() => {
 }
 
 .connectivity-banner {
-  position: fixed;
-  top: calc(var(--app-header-height, 56px) + env(safe-area-inset-top, 0px) + var(--spacing-2));
-  left: max(var(--spacing-2), env(safe-area-inset-left, 0px));
-  right: max(var(--spacing-2), env(safe-area-inset-right, 0px));
-  z-index: 1090;
+  // The shared main already reserves the fixed header. Natural flow reserves
+  // this banner's real wrapped height, including its interactive retry action.
+  margin: var(--spacing-2) max(var(--spacing-2), env(safe-area-inset-right, 0px)) var(--spacing-2) max(var(--spacing-2), env(safe-area-inset-left, 0px));
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: var(--spacing-3);
   padding: var(--spacing-3) var(--spacing-4);
-  border: 1px solid var(--glass-border-hover);
-  border-radius: var(--radius-xl);
-  background: var(--glass-bg-strong);
-  color: var(--text-primary);
-  box-shadow: var(--glass-shadow-md);
-  backdrop-filter: blur(var(--glass-blur-lg));
-  -webkit-backdrop-filter: blur(var(--glass-blur-lg));
+  border: 1px solid var(--sv-sem-border-default);
+  border-radius: var(--sv-fdn-radius-md);
+  background: var(--sv-sem-surface-panel);
+  color: var(--sv-sem-text-primary);
+
 }
 
 .connectivity-banner--danger {
@@ -683,7 +553,6 @@ onUnmounted(() => {
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .glass-btn-icon.has-badge svg,
   .fade-enter-active,
   .fade-leave-active,
   .slide-up-enter-active,
@@ -708,12 +577,14 @@ onUnmounted(() => {
 
   .app-header .header-content {
     padding: 0 var(--spacing-2);
-    gap: var(--spacing-2);
+    gap: 0;
   }
 
-  .header-actions {
-    gap: 2px;
-    padding: 0;
+  .shell-utilities {
+    gap: 0;
+
+    :deep(.queue-info) { display: none; }
+    :deep(.queue-status-indicator) { padding-inline: var(--spacing-2); }
   }
 
   .app-logo {
@@ -721,9 +592,14 @@ onUnmounted(() => {
     text-overflow: ellipsis;
   }
 
+  .session-utilities {
+    padding-left: 0;
+    border-left: 0;
+  }
+
   .activity-utilities,
   .session-utilities {
-    padding: 1px;
+    gap: 0;
   }
 }
 </style>

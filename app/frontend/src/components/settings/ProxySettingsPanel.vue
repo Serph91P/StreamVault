@@ -103,7 +103,7 @@
                 <input
                   type="checkbox"
                   :checked="proxy.enabled"
-                  @change="handleToggleProxy(proxy.id, !proxy.enabled)"
+                  @change="handleToggleProxy(proxy.id)"
                 />
                 <span class="toggle-slider"></span>
               </label>
@@ -138,6 +138,14 @@
 
             <!-- Action Buttons -->
             <div class="proxy-action-buttons">
+              <button
+                @click="handleTestProxy(proxy.id)"
+                class="btn btn-sm btn-secondary"
+                :disabled="testingProxyId === proxy.id"
+              >
+                {{ testingProxyId === proxy.id ? 'Testing...' : 'Test' }}
+              </button>
+
               <button
                 @click="showPriorityDialog(proxy)"
                 class="btn btn-sm btn-secondary"
@@ -274,14 +282,6 @@
           hint="Lower numbers = higher priority (1 = highest priority)"
         />
 
-        <!-- Enabled -->
-        <div class="form-group">
-          <label class="checkbox-label">
-            <input type="checkbox" v-model="newProxy.enabled" />
-            <span>Enable immediately</span>
-          </label>
-        </div>
-
         <!-- Examples -->
         <div class="proxy-examples">
           <h2>Examples:</h2>
@@ -366,6 +366,7 @@ const {
   addProxy,
   deleteProxy,
   toggleProxy,
+  testProxy,
   updatePriority,
   updateConfig
 } = useProxySettings()
@@ -380,6 +381,7 @@ const newPriority = ref(1)
 const isAddingProxy = ref(false)
 const isUpdatingPriority = ref(false)
 const isSavingConfig = ref(false)
+const testingProxyId = ref<number | null>(null)
 
 // Local config (editable copy)
 const localConfig = ref({ ...config.value })
@@ -392,8 +394,7 @@ watch(config, (newConfig) => {
 // New proxy form
 const newProxy = ref<ProxyAddRequest>({
   proxy_url: '',
-  priority: 10,
-  enabled: true
+  priority: 10
 })
 
 // Computed
@@ -414,16 +415,6 @@ const proxyUrlError = computed(() => {
 
   return ''
 })
-
-// Helper methods
-function _getHealthBadgeClass(status: string): string {
-  switch (status) {
-    case 'healthy': return 'success'
-    case 'degraded': return 'warning'
-    case 'failed': return 'danger'
-    default: return 'secondary'
-  }
-}
 
 function getSuccessRate(proxy: ProxySettings): string {
   if (proxy.total_requests === 0) return 'N/A'
@@ -472,8 +463,7 @@ function closeAddDialog() {
   showAddDialog.value = false
   newProxy.value = {
     proxy_url: '',
-    priority: 10,
-    enabled: true
+    priority: 10
   }
 }
 
@@ -489,13 +479,26 @@ async function handleDeleteProxy(proxy: ProxySettings) {
   }
 }
 
-async function handleToggleProxy(id: number, enabled: boolean) {
+async function handleToggleProxy(id: number) {
   try {
-    await toggleProxy(id, enabled)
-    toast.success(`Proxy ${enabled ? 'enabled' : 'disabled'}`)
+    const result = await toggleProxy(id)
+    toast.success(`Proxy ${result.enabled ? 'enabled' : 'disabled'}`)
   } catch (e) {
     const errorMsg = e instanceof Error ? e.message : 'Failed to toggle proxy'
     toast.error(errorMsg)
+  }
+}
+
+async function handleTestProxy(id: number) {
+  testingProxyId.value = id
+  try {
+    await testProxy(id)
+    toast.success('Proxy health check completed')
+  } catch (e) {
+    const errorMsg = e instanceof Error ? e.message : 'Failed to test proxy'
+    toast.error(errorMsg)
+  } finally {
+    testingProxyId.value = null
   }
 }
 
@@ -812,21 +815,26 @@ async function handleSaveConfig() {
 // Toggle Switch
 .toggle-switch {
   position: relative;
-  display: inline-block;
+  display: inline-flex;
+  align-items: center;
   width: 48px;
-  height: 26px;
+  min-height: 44px;
   flex-shrink: 0;
 
   input {
+    position: absolute;
+    inset: 0;
+    z-index: 1;
     opacity: 0;
-    width: 0;
-    height: 0;
+    width: 100%;
+    height: 100%;
+    cursor: pointer;
   }
 
   .toggle-slider {
     position: absolute;
     cursor: pointer;
-    inset: 0;
+    inset: 9px 0;
     background-color: var(--background-darker);
     border: 1px solid var(--border-color);
     border-radius: 26px;
@@ -853,6 +861,11 @@ async function handleSaveConfig() {
       transform: translateX(22px);
       background-color: white;
     }
+  }
+
+  input:focus-visible + .toggle-slider {
+    outline: var(--focus-ring);
+    outline-offset: 2px;
   }
 }
 
@@ -958,6 +971,7 @@ async function handleSaveConfig() {
   align-items: center;
   gap: v.$spacing-3;
   cursor: pointer;
+  min-height: 44px;
 
   input[type="checkbox"] {
     width: 18px;
@@ -1019,94 +1033,6 @@ async function handleSaveConfig() {
 
 :deep(.form-hint) {
   color: var(--text-primary);
-}
-
-// ============================================================================
-// MODAL STYLES
-// ============================================================================
-
-.modal-overlay {
-  position: fixed;
-  inset: 0;
-  background: rgba(0, 0, 0, 0.7);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  z-index: 1000;
-  padding: v.$spacing-4;
-}
-
-.modal-card {
-  width: 100%;
-  max-width: 500px;
-  max-height: 90vh;
-  overflow-y: auto;
-}
-
-.modal-header {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  margin-bottom: v.$spacing-5;
-
-  h2 {
-    margin: 0;
-    font-size: v.$text-xl;
-    font-weight: v.$font-semibold;
-    color: var(--text-primary);
-  }
-}
-
-.btn-close {
-  background: none;
-  border: none;
-  font-size: v.$text-2xl;
-  color: var(--text-secondary);
-  cursor: pointer;
-  padding: v.$spacing-1;
-  line-height: 1;
-
-  &:hover {
-    color: var(--text-primary);
-  }
-}
-
-.modal-body {
-  .form-group {
-    margin-bottom: v.$spacing-4;
-  }
-
-  .form-label {
-    display: block;
-    font-weight: v.$font-medium;
-    color: var(--text-primary);
-    margin-bottom: v.$spacing-2;
-  }
-
-  .form-control {
-    width: 100%;
-  }
-
-  .help-text {
-    font-size: v.$text-sm;
-    color: var(--text-secondary);
-    margin-top: v.$spacing-1;
-  }
-
-  .error-text {
-    font-size: v.$text-sm;
-    color: var(--danger-color);
-    margin-top: v.$spacing-1;
-  }
-}
-
-.modal-footer {
-  display: flex;
-  justify-content: flex-end;
-  gap: v.$spacing-3;
-  margin-top: v.$spacing-5;
-  padding-top: v.$spacing-4;
-  border-top: 1px solid var(--border-color);
 }
 
 // ============================================================================

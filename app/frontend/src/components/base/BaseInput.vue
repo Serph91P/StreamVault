@@ -20,7 +20,7 @@ interface Props {
   error?: string
   /** Success message displayed below the input when no error is present. */
   success?: string
-  /** Helper text below the input (when no error or success message is present). */
+  /** Persistent format guidance, including during validation. */
   hint?: string
   required?: boolean
   disabled?: boolean
@@ -52,6 +52,7 @@ const effectiveState = computed<'default' | 'error' | 'success'>(() =>
 
 const inputClasses = computed(() => [
   'input-field',
+  'base-form-control-target',
   effectiveState.value === 'error' && 'error',
   effectiveState.value === 'success' && 'success',
 ])
@@ -60,9 +61,9 @@ const describedBy = computed(() => {
   const ids: string[] = []
   const externalDescribedBy = attrs['aria-describedby']
   if (typeof externalDescribedBy === 'string') ids.push(externalDescribedBy)
+  if (props.hint) ids.push(hintId.value)
   if (props.error) ids.push(errorId.value)
   else if (props.success) ids.push(successId.value)
-  else if (props.hint) ids.push(hintId.value)
   return ids.length ? ids.join(' ') : undefined
 })
 
@@ -89,14 +90,24 @@ function onInput(ev: Event) {
       :aria-describedby="describedBy"
       @input="onInput"
     >
-    <small v-if="error" :id="errorId" class="form-error">{{ error }}</small>
+    <small v-if="hint" :id="hintId" class="form-hint">{{ hint }}</small>
+    <small v-if="error" :id="errorId" class="form-error" role="alert">{{ error }}</small>
     <small v-else-if="success" :id="successId" class="form-success">{{ success }}</small>
-    <small v-else-if="hint" :id="hintId" class="form-hint">{{ hint }}</small>
   </div>
 </template>
 
 <style scoped lang="scss">
 @use '@/styles/variables' as v;
+
+.base-form-control-target {
+  min-height: var(--sv-fdn-size-target);
+  background: var(--sv-cmp-field-background);
+  border-color: var(--sv-cmp-field-border);
+
+  &:hover:not(:disabled) { border-color: var(--sv-cmp-field-border-hover); }
+  &:focus-visible { border-color: var(--sv-cmp-field-border-focus); }
+  &.error { border-color: var(--sv-cmp-field-error); }
+}
 
 .form-error {
   display: block;

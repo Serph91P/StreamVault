@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, useId } from 'vue'
 
 type Variant =
   | 'primary'
@@ -44,30 +44,19 @@ const props = withDefaults(defineProps<Props>(), {
   block: false,
 })
 
-const emit = defineEmits<{
-  (e: 'click', ev: MouseEvent): void
-}>()
-
+const contentId = useId()
+const isDisabled = computed(() => props.disabled || props.loading)
+const accessibleLabel = computed(() => (props.loading ? props.loadingLabel || props.ariaLabel : props.ariaLabel))
 const classes = computed(() => [
   'btn',
+  'base-button-target',
+  props.variant === 'primary' ? 'base-button-target--primary' : 'base-button-target--ordinary',
   `btn-${props.variant}`,
   props.size === 'sm' && 'btn-sm',
   props.size === 'lg' && 'btn-lg',
   props.block && 'btn-block',
   props.loading && 'is-loading',
 ])
-
-const isDisabled = computed(() => props.disabled || props.loading)
-const accessibleLabel = computed(() => (props.loading ? props.loadingLabel || props.ariaLabel : props.ariaLabel))
-
-function onClick(ev: MouseEvent) {
-  if (isDisabled.value) {
-    ev.preventDefault()
-    ev.stopPropagation()
-    return
-  }
-  emit('click', ev)
-}
 </script>
 
 <template>
@@ -77,9 +66,9 @@ function onClick(ev: MouseEvent) {
     :disabled="isDisabled"
     :aria-busy="loading || undefined"
     :aria-label="accessibleLabel"
-    @click="onClick"
+    :aria-labelledby="loading && !accessibleLabel ? contentId : undefined"
   >
-    <span class="btn-content" :class="{ 'is-hidden': loading }">
+    <span :id="contentId" class="btn-content" :class="{ 'is-hidden': loading }">
       <slot />
     </span>
     <span v-if="loading" class="btn-loader-overlay" aria-hidden="true">
@@ -91,6 +80,36 @@ function onClick(ev: MouseEvent) {
 <style scoped lang="scss">
 // All visual styles come from src/styles/_components.scss .btn
 // Only layout helpers that don't exist there live here.
+.base-button-target {
+  min-height: var(--sv-cmp-button-height);
+  min-inline-size: var(--sv-cmp-button-height);
+  transition:
+    color var(--transition-fast),
+    background-color var(--transition-fast),
+    border-color var(--transition-fast);
+
+  &:focus-visible {
+    outline: 2px solid var(--sv-cmp-button-focus);
+    outline-offset: 2px;
+  }
+}
+
+// Ordinary controls use the documented 44px target. Primary actions reserve 48px.
+.base-button-target--ordinary {
+  min-height: var(--sv-cmp-button-height);
+  min-inline-size: var(--sv-cmp-button-height);
+}
+
+.base-button-target--primary {
+  min-height: var(--sv-cmp-button-height-primary);
+  min-inline-size: var(--sv-cmp-button-height-primary);
+}
+
+.base-button-target:disabled {
+  color: var(--sv-cmp-button-disabled-foreground);
+  background: var(--sv-cmp-button-disabled-background);
+}
+
 .btn-block {
   width: 100%;
 }

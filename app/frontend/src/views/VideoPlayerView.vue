@@ -1,5 +1,6 @@
 <template>
   <div class="page-view video-player-view fade-in" :class="{ 'theater-mode': effectiveTheaterMode }">
+    <h1 v-if="isLoading || error || !chapterData">Aufnahme</h1>
     <!-- Loading State -->
     <div v-if="isLoading" class="content-state">
       <LoadingSkeleton type="video" />
@@ -12,28 +13,16 @@
         title="Failed to Load Video"
         :message="error"
         action-label="Retry"
-        @action="retryLoad"
-      />
-    </div>
-
-    <!-- No Video State -->
-    <div v-else-if="!chapterData?.video_url" class="content-state">
-      <EmptyState
-        icon="video-off"
-        title="No Video Available"
-        description="This stream doesn't have a video file or it's still being processed."
-        action-label="Refresh"
-        action-icon="refresh-cw"
-        @action="retryLoad"
+        @action="loadChapterData"
       />
     </div>
 
     <!-- Video Player - Main Content -->
-    <div v-else class="player-layout" :class="{ 'theater-mode': effectiveTheaterMode }">
+    <div v-else-if="chapterData" class="player-layout" :class="{ 'theater-mode': effectiveTheaterMode }">
       <!-- Main Content: Video + Sidebar -->
       <div class="player-main">
         <!-- Video Player with Header -->
-        <GlassCard
+        <SurfaceCard
           variant="strong"
           :padding="false"
           class="player-card"
@@ -43,7 +32,7 @@
           <div class="player-header">
             <button @click="goBack" class="back-button" aria-label="Back to previous page" v-ripple>
               <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                <path d="M19 12H5M12 19l-7-7 7-7" />
+                <use href="../assets/player-controls.svg?no-inline#back" />
               </svg>
               Back
             </button>
@@ -61,25 +50,22 @@
 
           <!-- Video Player - directly in card, no wrapper -->
           <VideoPlayer
+            :key="loadGeneration"
             ref="videoPlayerRef"
             :video-src="chapterData.video_url"
             :chapters="chapterData.chapters"
-            :stream-title="chapterData.stream_title"
-            :stream-id="parseInt(streamId)"
+            :stream-id="chapterData.stream_id"
             :theater-mode="effectiveTheaterMode"
             @chapter-change="onChapterChange"
             @video-ready="onVideoReady"
-            @video-loading="onVideoLoading"
-            @video-error="onVideoError"
-            @time-update="onTimeUpdate"
             @toggle-theater="toggleTheaterMode"
           />
-        </GlassCard>
+        </SurfaceCard>
 
         <!-- Info Sidebar -->
         <aside class="info-sidebar">
           <!-- Stream Details -->
-          <GlassCard variant="subtle" class="info-card">
+          <SurfaceCard variant="subtle" class="info-card">
             <h3 class="info-title">
               <svg class="info-icon">
                 <use href="#icon-info" />
@@ -93,7 +79,7 @@
               </div>
               <div class="info-row">
                 <span class="info-label">Stream ID</span>
-                <span class="info-value">#{{ streamId }}</span>
+                <span class="info-value">#{{ chapterData.stream_id }}</span>
               </div>
               <div class="info-row">
                 <span class="info-label">Recorded</span>
@@ -101,17 +87,13 @@
               </div>
               <div class="info-row">
                 <span class="info-label">Format</span>
-                <span class="info-value">{{ chapterData.metadata?.has_vtt ? 'VTT Chapters' : 'Standard' }}</span>
-              </div>
-              <div class="info-row">
-                <span class="info-label">Quality</span>
-                <span class="info-value">1080p60</span>
+                <span class="info-value">Backend stream</span>
               </div>
             </div>
-          </GlassCard>
+          </SurfaceCard>
 
           <!-- Chapters List -->
-          <GlassCard v-if="chapterData.chapters?.length > 0" variant="subtle" class="info-card chapters-card">
+          <SurfaceCard v-if="chapterData.chapters?.length > 0" variant="subtle" class="info-card chapters-card">
             <h3 class="info-title">
               <svg class="info-icon">
                 <use href="#icon-list" />
@@ -119,21 +101,35 @@
               Chapters ({{ chapterData.chapters.length }})
             </h3>
             <div class="chapters-list">
-              <div
-                v-for="(chapter, index) in chapterData.chapters"
+              <button
+                v-for="(chapter, index) in sidebarChapters"
                 :key="index"
+                type="button"
                 class="chapter-item"
                 :class="{ 'active': currentChapterIndex === index }"
+                :aria-current="currentChapterIndex === index ? 'true' : undefined"
                 @click="seekToChapter(chapter)"
               >
-                <span class="chapter-time">{{ chapter.start_time }}</span>
-                <span class="chapter-title">{{ chapter.title }}</span>
-              </div>
+                <div class="chapter-artwork" aria-hidden="true">
+                  <img
+                    v-if="!chapter.artwork.startsWith('icon:') && !failedChapterArtwork.has(chapter.artwork)"
+                    :src="chapter.artwork"
+                    alt=""
+                    loading="lazy"
+                    @error="failedChapterArtwork.add(chapter.artwork)"
+                  />
+                  <svg v-else viewBox="0 0 24 24" focusable="false">
+                    <use :href="`#icon-${chapter.artwork.startsWith('icon:') ? chapter.artwork.slice(5) : 'gamepad'}`" />
+                  </svg>
+                </div>
+                <span class="sr-only">Seek to </span>
+                <ChapterDetails :title="chapter.title" :category-name="chapter.category_name" :start="chapter.start" :end="chapter.end" />
+              </button>
             </div>
-          </GlassCard>
+          </SurfaceCard>
 
           <!-- Quick Actions -->
-          <GlassCard variant="subtle" class="info-card">
+          <SurfaceCard variant="subtle" class="info-card">
             <h3 class="info-title">
               <svg class="info-icon">
                 <use href="#icon-settings" />
@@ -141,21 +137,17 @@
               Actions
             </h3>
             <div class="action-buttons">
-              <button class="action-btn" @click="downloadVideo" :disabled="isDownloading" v-ripple>
+              <button class="action-btn" @click="downloadVideo" :disabled="!actionsReady || isDownloading" v-ripple>
                 <svg class="action-icon"><use href="#icon-download" /></svg>
                 {{ isDownloading ? 'Downloading...' : 'Download' }}
               </button>
-              <button class="action-btn" @click="shareVideo" :disabled="isSharing" v-ripple>
+              <button class="action-btn" @click="shareVideo" :disabled="!actionsReady || isSharing" v-ripple>
                 <svg class="action-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                  <circle cx="18" cy="5" r="3"/>
-                  <circle cx="6" cy="12" r="3"/>
-                  <circle cx="18" cy="19" r="3"/>
-                  <line x1="8.59" y1="13.51" x2="15.42" y2="17.49"/>
-                  <line x1="15.41" y1="6.51" x2="8.59" y2="10.49"/>
+                  <use href="../assets/player-controls.svg?no-inline#share" />
                 </svg>
                 {{ isSharing ? 'Generating...' : 'Share' }}
               </button>
-              <button class="action-btn danger" @click="confirmDelete" :disabled="isDeleting" v-ripple>
+              <button class="action-btn danger" @click="showDeleteModal = true" :disabled="!actionsReady || isDeleting" v-ripple>
                 <svg class="action-icon"><use href="#icon-trash-2" /></svg>
                 {{ isDeleting ? 'Deleting...' : 'Delete' }}
               </button>
@@ -163,20 +155,19 @@
 
             <!-- Share URL Display (shown after generating) -->
             <div v-if="shareUrl" class="share-url-container">
-              <p class="share-label">Share URL (expires in 24h):</p>
+              <p class="share-label">Share URL (expires in {{ shareExpiresIn }}):</p>
               <div class="share-url-box">
                 <input type="text" :value="shareUrl" readonly class="share-url-input" ref="shareUrlInput" />
                 <button class="copy-btn" @click="copyShareUrl" v-ripple>
                   <svg class="copy-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                    <rect x="9" y="9" width="13" height="13" rx="2" ry="2"/>
-                    <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>
+                    <use href="../assets/player-controls.svg?no-inline#copy" />
                   </svg>
                   {{ copied ? 'Copied!' : 'Copy' }}
                 </button>
               </div>
               <p class="share-hint">Use this URL in VLC or any media player</p>
             </div>
-          </GlassCard>
+          </SurfaceCard>
         </aside>
       </div>
     </div>
@@ -187,7 +178,7 @@
       <p class="modal-warning">All associated files including metadata, thumbnails, and chapters will be permanently deleted.</p>
       <template #footer>
         <BaseButton variant="secondary" @click="showDeleteModal = false">Cancel</BaseButton>
-        <BaseButton variant="danger" :loading="isDeleting" @click="deleteVideo">
+        <BaseButton variant="danger" :disabled="!actionsReady" :loading="isDeleting" @click="deleteVideo">
           {{ isDeleting ? 'Deleting...' : 'Delete Forever' }}
         </BaseButton>
       </template>
@@ -196,57 +187,63 @@
 </template>
 
 <script setup lang="ts">
-import { ref, onMounted, onUnmounted, computed } from 'vue'
+import { ref, onMounted, onUnmounted, computed, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
+import { returnFromVideo } from '@/composables/useNavigation'
+import { useCategoryImages } from '@/composables/useCategoryImages'
 import VideoPlayer from '@/components/VideoPlayer.vue'
 import LoadingSkeleton from '@/components/LoadingSkeleton.vue'
-import EmptyState from '@/components/EmptyState.vue'
-import GlassCard from '@/components/cards/GlassCard.vue'
+import SurfaceCard from '@/components/cards/SurfaceCard.vue'
 import BaseModal from '@/components/base/BaseModal.vue'
 import BaseButton from '@/components/base/BaseButton.vue'
 import PlayerStatus from '@/components/player/PlayerStatus.vue'
 import PlayerError from '@/components/player/PlayerError.vue'
+import ChapterDetails from '@/components/player/ChapterDetails.vue'
 import { videoApi } from '@/services/api'
+import { formatTime } from '@/utils/playerClock'
 
 interface ChapterData {
   chapters: Array<{
-    start_time: string
+    id: number
+    start: number
+    end: number
     title: string
-    type: string
+    category_name?: string | null
   }>
   stream_id: number
   stream_title: string
-  duration?: number
+  streamer_name?: string
+  recorded_at: string
+  duration: number
   video_url: string
-  video_file: string
-  metadata: {
-    has_vtt: boolean
-    has_srt: boolean
-    has_ffmpeg: boolean
-  }
+}
+
+
+interface BackendChapter {
+  id: number
+  title: string
+  start: number
+  end: number
+  category_name?: string | null
 }
 
 const route = useRoute()
 const router = useRouter()
 
-const _streamerId = computed(() => route.params.streamerId as string)
 // Support both route patterns: /videos/:id and /streamer/:streamerId/stream/:streamId/watch
-const streamId = computed(() => {
-  // Check for 'id' parameter first (from /videos/:id route)
-  if (route.params.id) {
-    return route.params.id as string
-  }
-  // Fallback to 'streamId' parameter (from legacy route)
-  return route.params.streamId as string
-})
-const streamTitle = computed(() => chapterData.value?.stream_title || (route.query.title as string) || `Stream #${streamId.value}`)
-const streamerName = computed(() => route.query.streamerName as string)
+const streamId = computed(() => (route.params.id || route.params.streamId) as string)
+const streamTitle = computed(() => chapterData.value?.stream_title || '')
+const streamerName = computed(() => chapterData.value?.streamer_name || '')
 
 const chapterData = ref<ChapterData | null>(null)
+const { getCategoryImage } = useCategoryImages()
+const failedChapterArtwork = ref(new Set<string>())
+const sidebarChapters = computed(() => chapterData.value?.chapters.map(chapter => ({
+  ...chapter,
+  artwork: chapter.category_name ? getCategoryImage(chapter.category_name) : 'icon:gamepad',
+})) ?? [])
 const isLoading = ref(true)
 const error = ref<string | null>(null)
-const playerReady = ref(false)
-const playerError = ref<string | null>(null)
 const theaterMode = ref(false)
 const isNarrowViewport = ref(false)
 
@@ -266,78 +263,100 @@ const isDownloading = ref(false)
 const isSharing = ref(false)
 const isDeleting = ref(false)
 const shareUrl = ref<string | null>(null)
+const shareExpiresIn = ref('the backend-defined period')
 const copied = ref(false)
 const showDeleteModal = ref(false)
 const shareUrlInput = ref<HTMLInputElement | null>(null)
 const videoPlayerRef = ref<InstanceType<typeof VideoPlayer> | null>(null)
+const loadGeneration = ref(0)
+const readyStreamId = ref<number | null>(null)
+const actionsReady = computed(() => !isLoading.value && !error.value &&
+  chapterData.value !== null && chapterData.value.stream_id === Number(streamId.value) &&
+  readyStreamId.value === chapterData.value.stream_id)
+let downloadTimer: ReturnType<typeof setTimeout> | undefined
+let copiedTimer: ReturnType<typeof setTimeout> | undefined
+
 
 const loadChapterData = async () => {
+  const generation = ++loadGeneration.value
+  chapterData.value = null
+  readyStreamId.value = null
+  currentChapterIndex.value = 0
+  theaterMode.value = false
+  failedChapterArtwork.value.clear()
+  showDeleteModal.value = false
+  shareUrl.value = null
+  shareExpiresIn.value = 'the backend-defined period'
+  copied.value = false
+  isDownloading.value = false
+  isSharing.value = false
+  isDeleting.value = false
+  clearTimeout(downloadTimer)
+  clearTimeout(copiedTimer)
   try {
     isLoading.value = true
     error.value = null
-    playerReady.value = false
-    playerError.value = null
 
-    // Load video chapters using the new API
-    let chapters: any[] = []
-    let videoUrl = `/api/videos/${streamId.value}/stream`
-    let resolvedTitle = (route.query.title as string) || ''
-
-    try {
-      chapters = await videoApi.getChapters(parseInt(streamId.value))
-      if (!resolvedTitle) {
-        const videos = await videoApi.getAll()
-        const videoList = Array.isArray(videos) ? videos : videos?.data || videos?.videos || []
-        const currentVideo = videoList.find((video: any) => String(video.id ?? video.stream_id) === String(streamId.value))
-        resolvedTitle = currentVideo?.title || currentVideo?.stream_title || currentVideo?.name || ''
-      }
-    } catch {
-      // If no chapters available, use mock data for development
-      chapters = [
-        { start_time: '0:00', title: 'Stream Start', type: 'chapter' },
-        { start_time: '0:05', title: 'Intro & Welcome', type: 'chapter' },
-        { start_time: '0:10', title: 'Main Gameplay', type: 'chapter' },
-        { start_time: '0:15', title: 'Epic Moment', type: 'chapter' },
-        { start_time: '0:20', title: 'Chat Interaction', type: 'chapter' },
-        { start_time: '0:25', title: 'Outro', type: 'chapter' },
-      ]
-      // Use a public sample video for demo purposes
-      videoUrl = 'https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/BigBuckBunny.mp4'
+    const selectedStreamId = Number(streamId.value)
+    if (!Number.isInteger(selectedStreamId) || selectedStreamId <= 0) {
+      throw new Error('Invalid video ID.')
     }
 
-    // Create chapter data structure compatible with the video player
-    chapterData.value = {
-      chapters: chapters.map((chapter: any) => ({
-        start_time: chapter.start_time,
-        title: chapter.title,
-        type: 'chapter'
-      })),
-      stream_id: parseInt(streamId.value),
-      stream_title: resolvedTitle || `Stream ${streamId.value}`,
-      duration: 596, // Big Buck Bunny duration
-      video_url: videoUrl,
-      video_file: '',
-      metadata: {
-        has_vtt: true,
-        has_srt: false,
-        has_ffmpeg: true
+    const [chapterResponse, currentVideo] = await Promise.all([
+      videoApi.getChapters(selectedStreamId),
+      videoApi.getMetadata(selectedStreamId)
+    ])
+    if (generation !== loadGeneration.value) return
+    if (!Array.isArray(chapterResponse)) {
+      throw new Error('Invalid chapter response.')
+    }
+
+    if (!currentVideo || currentVideo.id !== selectedStreamId) {
+      throw new Error('Video metadata unavailable.')
+    }
+
+    const title = currentVideo.title
+    const duration = Number(currentVideo.duration)
+    const recordedAt = currentVideo.created_at ?? currentVideo.started_at ?? currentVideo.recorded_at
+    if (!title || !Number.isFinite(duration) || duration < 0 || !recordedAt || Number.isNaN(Date.parse(recordedAt))) {
+      throw new Error('Video metadata is incomplete')
+    }
+
+    const chapters: BackendChapter[] = chapterResponse.map((chapter: unknown, index: number) => {
+      const candidate = chapter as Partial<BackendChapter>
+      const start = Number(candidate.start)
+      const end = Number(candidate.end)
+      if (!Number.isFinite(start) || start < 0 || !Number.isFinite(end) || end < start) {
+        throw new Error(`Chapter ${index + 1} has invalid timing.`)
       }
+      return {
+        id: Number(candidate.id ?? index + 1),
+        title: candidate.title || `Chapter ${index + 1}`,
+        category_name: candidate.category_name,
+        start,
+        end
+      }
+    })
+
+    chapterData.value = {
+      chapters,
+      stream_id: selectedStreamId,
+      stream_title: title,
+      streamer_name: currentVideo.streamer_name,
+      duration,
+      recorded_at: recordedAt,
+      video_url: videoApi.getVideoStreamUrl(selectedStreamId)
     }
   } catch (err: any) {
-    console.error('Error loading chapter data:', err)
+    if (generation !== loadGeneration.value) return
     error.value = err instanceof Error ? err.message : 'Failed to load video data. Please try again.'
   } finally {
-    isLoading.value = false
+    if (generation === loadGeneration.value) isLoading.value = false
   }
 }
 
-const retryLoad = () => {
-  loadChapterData()
-}
-
-const goBack = () => {
-  router.back()
-}
+// The shared helper validates Vue Router's previous in-app history entry.
+const goBack = () => returnFromVideo(router)
 
 // Video player event handlers
 const onChapterChange = (_chapter: any, index: number) => {
@@ -345,68 +364,30 @@ const onChapterChange = (_chapter: any, index: number) => {
 }
 
 const onVideoReady = (duration: number) => {
-  playerReady.value = true
-  playerError.value = null
-  if (chapterData.value) {
+  if (chapterData.value && chapterData.value.stream_id === Number(streamId.value) && Number.isFinite(duration) && duration >= 0) {
     chapterData.value.duration = duration
+    readyStreamId.value = chapterData.value.stream_id
   }
-}
-
-const onVideoLoading = () => {
-  playerReady.value = false
-  playerError.value = null
-}
-
-const onVideoError = (message: string) => {
-  playerReady.value = false
-  playerError.value = message
-}
-
-const onTimeUpdate = (_currentTime: number) => {
-  // Update progress or other time-based features
 }
 
 // Helper functions
-const formatDuration = (seconds: number): string => {
-  if (!seconds) return '0:00'
-  const hours = Math.floor(seconds / 3600)
-  const minutes = Math.floor((seconds % 3600) / 60)
-  const secs = Math.floor(seconds % 60)
+const formatTimestamp = (seconds: number): string => formatTime(Math.max(0, Math.floor(seconds)))
 
-  if (hours > 0) {
-    return `${hours}:${minutes.toString().padStart(2, '0')}:${secs.toString().padStart(2, '0')}`
-  }
-  return `${minutes}:${secs.toString().padStart(2, '0')}`
-}
+const formatDuration = (seconds: number) =>
+  Number.isFinite(seconds) && seconds >= 0 ? formatTimestamp(seconds) : 'Unavailable'
 
 const formattedDate = computed(() => {
-  // Mock date for now
-  return new Date().toLocaleDateString('en-US', {
-    year: 'numeric',
-    month: 'short',
-    day: 'numeric'
-  })
+  if (!chapterData.value?.recorded_at) return 'Unavailable'
+  return new Date(chapterData.value.recorded_at).toLocaleDateString('en-US', { dateStyle: 'medium' })
 })
 
 // Chapter navigation
 const currentChapterIndex = ref(0)
 
 const seekToChapter = (chapter: any) => {
-  const seconds = parseTimeToSeconds(chapter.start_time)
-  videoPlayerRef.value?.seekToChapter(seconds)
+  videoPlayerRef.value?.seekToChapter(chapter.start)
 }
 
-/** Parse time string (e.g. "1:23:45" or "5:30") to seconds */
-const parseTimeToSeconds = (timeString: string): number => {
-  if (!timeString) return 0
-  const parts = timeString.split(':')
-  if (parts.length === 2) {
-    return parseInt(parts[0]) * 60 + parseFloat(parts[1])
-  } else if (parts.length === 3) {
-    return parseInt(parts[0]) * 3600 + parseInt(parts[1]) * 60 + parseFloat(parts[2])
-  }
-  return 0
-}
 
 // ============================================================================
 // ACTION BUTTON HANDLERS
@@ -415,17 +396,15 @@ const parseTimeToSeconds = (timeString: string): number => {
 /**
  * Download the video file
  */
-const downloadVideo = async () => {
-  if (isDownloading.value) return
-
+const downloadVideo = () => {
+  if (!actionsReady.value || isDownloading.value) return
+  const id = chapterData.value!.stream_id
+  isDownloading.value = true
   try {
-    isDownloading.value = true
-
-    // Create a temporary link to trigger download
-    const downloadUrl = `/api/videos/${streamId.value}/stream`
+    const downloadUrl = chapterData.value!.video_url
     const link = document.createElement('a')
     link.href = downloadUrl
-    link.download = `${streamerName.value || 'stream'}_${streamId.value}.mp4`
+    link.download = `${streamerName.value || 'stream'}_${id}.mp4`
     link.style.display = 'none'
     document.body.appendChild(link)
     link.click()
@@ -434,50 +413,39 @@ const downloadVideo = async () => {
   } catch (err) {
     console.error('Download failed:', err)
     error.value = 'Failed to start download'
-  } finally {
-    // Reset after a short delay to show the button state change
-    setTimeout(() => {
-      isDownloading.value = false
-    }, 1000)
   }
+  downloadTimer = setTimeout(() => { isDownloading.value = false }, 1000)
 }
 
 /**
  * Generate and display a share URL for the video
  */
 const shareVideo = async () => {
-  if (isSharing.value) return
+  if (!actionsReady.value || isSharing.value) return
+  const generation = loadGeneration.value
+  const id = chapterData.value!.stream_id
 
   try {
     isSharing.value = true
     shareUrl.value = null
     copied.value = false
 
-    const response = await fetch(`/api/videos/${streamId.value}/share-token`, {
-      method: 'POST',
-      credentials: 'include',
-      headers: {
-        'Content-Type': 'application/json'
-      }
-    })
-
-    if (!response.ok) {
-      throw new Error(`Failed to generate share token: ${response.status}`)
-    }
-
-    const data = await response.json()
+    const data = await videoApi.createShareToken(id, {})
+    if (generation !== loadGeneration.value) return
 
     if (data.success && data.share_url) {
       shareUrl.value = data.share_url
+      shareExpiresIn.value = data.expires_in || 'the backend-defined period'
     } else {
       throw new Error(data.error || 'Failed to generate share URL')
     }
 
   } catch (err) {
     console.error('Share failed:', err)
+    if (generation !== loadGeneration.value) return
     error.value = err instanceof Error ? err.message : 'Failed to generate share URL'
   } finally {
-    isSharing.value = false
+    if (generation === loadGeneration.value) isSharing.value = false
   }
 }
 
@@ -485,80 +453,74 @@ const shareVideo = async () => {
  * Copy the share URL to clipboard
  */
 const copyShareUrl = async () => {
-  if (!shareUrl.value) return
+  if (!actionsReady.value || !shareUrl.value) return
+  const generation = loadGeneration.value
 
   try {
     await navigator.clipboard.writeText(shareUrl.value)
-    copied.value = true
-
-    // Reset copied state after 2 seconds
-    setTimeout(() => {
-      copied.value = false
-    }, 2000)
+    if (generation !== loadGeneration.value) return
+    markCopied()
   } catch (err) {
+    if (generation !== loadGeneration.value) return
     console.error('Copy failed:', err)
     // Fallback: select the input text
     if (shareUrlInput.value) {
       shareUrlInput.value.select()
       document.execCommand('copy')
-      copied.value = true
-      setTimeout(() => {
-        copied.value = false
-      }, 2000)
+      markCopied()
     }
   }
 }
 
-/**
- * Show delete confirmation modal
- */
-const confirmDelete = () => {
-  showDeleteModal.value = true
+const markCopied = () => {
+  copied.value = true
+  clearTimeout(copiedTimer)
+  copiedTimer = setTimeout(() => { copied.value = false }, 2000)
 }
+
 
 /**
  * Delete the video and associated files
  */
 const deleteVideo = async () => {
-  if (isDeleting.value) return
+  if (!actionsReady.value || !showDeleteModal.value || isDeleting.value) return
+  const generation = loadGeneration.value
+  const id = chapterData.value!.stream_id
 
   try {
     isDeleting.value = true
 
-    const response = await fetch(`/api/streams/${streamId.value}`, {
-      method: 'DELETE',
-      credentials: 'include',
-      headers: {
-        'Content-Type': 'application/json'
-      }
-    })
-
-    if (!response.ok) {
-      const data = await response.json().catch(() => ({}))
-      throw new Error(data.detail || `Failed to delete: ${response.status}`)
-    }
+    await videoApi.delete(id)
+    if (generation !== loadGeneration.value) return
 
     // Success - close modal and navigate back
     showDeleteModal.value = false
 
     // Navigate back to videos list or streamer page
-    router.push({ name: 'Videos' })
+    router.push({ name: 'videos' })
 
   } catch (err) {
+    if (generation !== loadGeneration.value) return
     console.error('Delete failed:', err)
     error.value = err instanceof Error ? err.message : 'Failed to delete video'
   } finally {
-    isDeleting.value = false
+    if (generation === loadGeneration.value) isDeleting.value = false
   }
 }
+
+// Invalidate old work before another click or an already-resolved promise can run.
+watch(streamId, () => { void loadChapterData() }, { immediate: true, flush: 'sync' })
 
 onMounted(() => {
   updateViewportMode()
   window.addEventListener('resize', updateViewportMode)
-  loadChapterData()
+
 })
 
 onUnmounted(() => {
+  ++loadGeneration.value
+  clearTimeout(downloadTimer)
+  clearTimeout(copiedTimer)
   window.removeEventListener('resize', updateViewportMode)
 })
 </script>
@@ -711,7 +673,7 @@ onUnmounted(() => {
   // The 16:9 stage height budget (--player-max-h) is defined in
   // _variables.scss and consumed by VideoPlayer's .video-wrapper
 
-  :deep(.glass-card-content) {
+  :deep(.surface-card-body) {
     padding: 0;
     display: flex;
     flex-direction: column;
@@ -725,13 +687,13 @@ onUnmounted(() => {
   }
 }
 
-// Mobile: player goes edge-to-edge like YouTube instead of floating in a
-// card. The 50%-50vw trick escapes every ancestor padding regardless of
-// nesting depth (the root clips overflow-x, so no scrollbar can appear).
+// Fill the available safe-area-aware shell, never escape its clip ports.
 @include m.respond-below('md') {
+  .video-player-view {
+    padding-inline: 0;
+  }
+
   .player-card {
-    width: 100vw;
-    margin-inline: calc(50% - 50vw);
     border-inline: 0;
     border-radius: 0;
   }
@@ -765,7 +727,7 @@ onUnmounted(() => {
   cursor: pointer;
   transition: all v.$duration-200 v.$ease-out;
   flex-shrink: 0;
-  min-height: 36px;
+  min-height: 44px;
 
   .icon {
     width: 14px;
@@ -832,14 +794,18 @@ onUnmounted(() => {
   display: inline-flex;
   align-items: center;
   gap: var(--spacing-1);
-  background: rgba(var(--primary-500-rgb), 0.15);
-  border: 1px solid rgba(var(--primary-500-rgb), 0.3);
+  background: var(--sv-sem-surface-raised);
+  border: 1px solid var(--sv-sem-border-strong);
   border-radius: var(--radius-pill);
   padding: var(--spacing-0-5) var(--spacing-2);
   font-size: var(--text-xs);
   font-weight: v.$font-medium;
   color: var(--primary-color);
   flex-shrink: 0;
+
+  [data-theme="light"] & {
+    color: v.$primary-700;
+  }
 
   .icon-streamer {
     width: 12px;
@@ -890,8 +856,8 @@ onUnmounted(() => {
   max-width: 100%;
   overflow: hidden;
 
-  // Ensure GlassCard content doesn't overflow
-  :deep(.glass-card-content) {
+  // Ensure SurfaceCard content doesn't overflow
+  :deep(.surface-card-body) {
     max-width: 100%;
     overflow: hidden;
   }
@@ -957,7 +923,7 @@ onUnmounted(() => {
   display: flex;
   flex-direction: column;
 
-  :deep(.glass-card-content) {
+  :deep(.surface-card-body) {
     display: flex;
     flex-direction: column;
     overflow: hidden;
@@ -994,6 +960,7 @@ onUnmounted(() => {
 
 .chapter-item {
   display: flex;
+  flex-shrink: 0;
   align-items: flex-start;
   gap: var(--spacing-2);
   padding: var(--spacing-2) var(--spacing-3);
@@ -1003,6 +970,11 @@ onUnmounted(() => {
   transition: all v.$duration-150 v.$ease-out;
   min-width: 0;
   max-width: 100%;
+  width: 100%;
+  min-height: 44px;
+  border: 0;
+  color: inherit;
+  text-align: left;
 
   &:hover {
     background: rgba(var(--primary-500-rgb), 0.15);
@@ -1013,36 +985,35 @@ onUnmounted(() => {
   }
 }
 
-.chapter-time {
-  flex-shrink: 0;
-  font-family: v.$font-mono;
-  font-size: 11px;
-  color: var(--primary-color);
-  background: rgba(var(--primary-500-rgb), 0.1);
-  padding: 2px 6px;
+
+// ============================================================================
+.chapter-artwork {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 var(--spacing-8);
+  width: var(--spacing-8);
+  height: var(--spacing-8);
   border-radius: var(--radius-sm);
-  white-space: nowrap;
-  margin-top: 2px;
-}
+  overflow: hidden;
+  color: var(--primary-color);
 
-.chapter-title {
-  font-size: var(--text-sm);
-  color: var(--text-primary);
-  line-height: 1.4;
-  min-width: 0;
-  flex: 1;
-  word-break: break-word;
+  img, svg {
+    width: 100%;
+    height: 100%;
+  }
 
-  // On desktop sidebar, truncate with ellipsis
-  @include m.respond-to('lg') {
-    font-size: var(--text-xs);
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
+  img {
+    object-fit: cover;
+  }
+
+  svg {
+    fill: none;
+    stroke: currentColor;
+    stroke-width: 2;
   }
 }
 
-// ============================================================================
 // ACTION BUTTONS
 // ============================================================================
 
@@ -1074,6 +1045,7 @@ onUnmounted(() => {
   width: 100%;
   max-width: 100%;
   box-sizing: border-box;
+  min-height: 44px;
 
   .action-icon {
     width: 16px;
@@ -1090,8 +1062,9 @@ onUnmounted(() => {
   }
 
   &.danger:hover:not(:disabled) {
-    background: var(--danger-color);
-    border-color: var(--danger-color);
+    background: var(--sv-fdn-color-red-700);
+    border-color: var(--sv-fdn-color-red-700);
+    color: var(--sv-sem-text-inverse);
   }
 
   &:disabled {
@@ -1161,6 +1134,7 @@ onUnmounted(() => {
   cursor: pointer;
   transition: var(--transition-base);
   white-space: nowrap;
+  min-height: 44px;
 
   .copy-icon {
     width: 14px;
@@ -1246,9 +1220,9 @@ onUnmounted(() => {
   }
 
   &.confirm {
-    background: var(--danger-color);
-    border: 1px solid var(--danger-color);
-    color: white;
+    background: var(--sv-fdn-color-red-700);
+    border: 1px solid var(--sv-fdn-color-red-700);
+    color: var(--sv-sem-text-inverse);
 
     &:hover:not(:disabled) {
       filter: brightness(1.1);
@@ -1361,22 +1335,24 @@ onUnmounted(() => {
 }
 
 // ============================================================================
-// LANDSCAPE MOBILE - Immersive
+// LANDSCAPE MOBILE - keep route navigation above the bounded stage
 // ============================================================================
 
 @media (max-width: 767px) and (orientation: landscape) {
-  .player-header,
   .info-sidebar {
     display: none;
   }
 
-  .player-container {
-    height: 100vh;
-    aspect-ratio: auto;
+  .player-header {
+    flex-wrap: nowrap;
   }
 
-  .modal-overlay {
-    display: none;
+  .video-title {
+    order: initial;
+    flex-basis: auto;
+    margin-top: 0;
+    -webkit-line-clamp: 1;
+    line-clamp: 1;
   }
 }
 </style>

@@ -1,7 +1,7 @@
 <template>
   <div class="video-player-container">
     <!-- Video Element -->
-    <div class="video-wrapper" ref="videoWrapper" @mouseenter="onVideoHover" @mouseleave="onVideoLeave" @mousemove="onVideoMove" @touchstart="onVideoTouch">
+    <div class="video-wrapper" ref="videoWrapper" @mouseenter="revealControls" @mouseleave="onVideoLeave" @mousemove="revealControls" @touchstart="revealControls">
       <video
         ref="videoElement"
         :src="decodedVideoSrc"
@@ -37,7 +37,7 @@
         v-show="showControls || !isPlaying"
         class="video-controls-overlay"
         @click.stop
-        @touchstart="onControlsTouch"
+        @touchstart="revealControls"
       >
         <!-- Progress Bar with Chapter Markers -->
         <div
@@ -55,7 +55,7 @@
           @keydown.end.prevent="seekToTime(videoDuration)"
         >
           <div class="progress-bar-track">
-            <!-- Chapter markers background -->
+            <!-- Chapter background segments bubble precise clicks to the slider. -->
             <div class="chapter-markers" v-if="parsedChapters.length > 0">
               <div
                 v-for="(chapter, index) in parsedChapters"
@@ -67,7 +67,6 @@
                   backgroundColor: getChapterColor(chapter.title)
                 }"
                 :title="`${chapter.title} - ${formatTime(chapter.startTime)} (${formatDuration(chapter.duration)})`"
-                @click.stop="seekToChapter(chapter.startTime)"
               ></div>
             </div>
             <div class="progress-bar-fill" :style="{ width: progressPercentage + '%' }"></div>
@@ -85,10 +84,10 @@
               :aria-label="isPlaying ? 'Pause' : 'Play'"
             >
               <svg v-if="!isPlaying" viewBox="0 0 24 24" fill="currentColor" class="control-icon">
-                <path d="M8 5v14l11-7z"/>
+                <use href="../assets/player-controls.svg?no-inline#play" />
               </svg>
               <svg v-else viewBox="0 0 24 24" fill="currentColor" class="control-icon">
-                <path d="M6 4h4v16H6V4zm8 0h4v16h-4V4z"/>
+                <use href="../assets/player-controls.svg?no-inline#pause" />
               </svg>
             </button>
 
@@ -99,13 +98,13 @@
               :aria-label="isMuted ? 'Unmute' : 'Mute'"
             >
               <svg v-if="!isMuted && volume > 0.5" viewBox="0 0 24 24" fill="currentColor" class="control-icon">
-                <path d="M3 9v6h4l5 5V4L7 9H3zm13.5 3c0-1.77-1.02-3.29-2.5-4.03v8.05c1.48-.73 2.5-2.25 2.5-4.02zM14 3.23v2.06c2.89.86 5 3.54 5 6.71s-2.11 5.85-5 6.71v2.06c4.01-.91 7-4.49 7-8.77s-2.99-7.86-7-8.77z"/>
+                <use href="../assets/player-controls.svg?no-inline#volume-high" />
               </svg>
               <svg v-else-if="!isMuted && volume > 0" viewBox="0 0 24 24" fill="currentColor" class="control-icon">
-                <path d="M7 9v6h4l5 5V4l-5 5H7z"/>
+                <use href="../assets/player-controls.svg?no-inline#volume-low" />
               </svg>
               <svg v-else viewBox="0 0 24 24" fill="currentColor" class="control-icon">
-                <path d="M16.5 12c0-1.77-1.02-3.29-2.5-4.03v2.21l2.45 2.45c.03-.2.05-.41.05-.63zm2.5 0c0 .94-.2 1.82-.54 2.64l1.51 1.51C20.63 14.91 21 13.5 21 12c0-4.28-2.99-7.86-7-8.77v2.06c2.89.86 5 3.54 5 6.71zM4.27 3L3 4.27 7.73 9H3v6h4l5 5v-6.73l4.25 4.25c-.67.52-1.42.93-2.25 1.18v2.06c1.38-.31 2.63-.95 3.69-1.81L19.73 21 21 19.73l-9-9L4.27 3zM12 4L9.91 6.09 12 8.18V4z"/>
+                <use href="../assets/player-controls.svg?no-inline#volume-muted" />
               </svg>
             </button>
 
@@ -122,14 +121,14 @@
             <template v-if="parsedChapters.length > 0">
               <!-- Previous Chapter Button -->
               <button
-                @click="previousChapter"
+                @click="seekChapterBy(-1)"
                 :disabled="currentChapterIndex <= 0"
                 class="control-button chapter-nav-button"
                 :aria-label="'Previous Chapter'"
                 :title="`Previous: ${parsedChapters[currentChapterIndex - 1]?.title || 'None'}`"
               >
                 <svg viewBox="0 0 24 24" fill="currentColor" class="control-icon">
-                  <path d="M6 6h2v12H6zm3.5 6l8.5 6V6z"/>
+                  <use href="../assets/player-controls.svg?no-inline#previous" />
                 </svg>
               </button>
 
@@ -144,25 +143,25 @@
                 @click="toggleChapterUI"
                 class="control-button chapters-button"
                 :class="{ 'active': showChapterUI }"
-                :aria-label="'Chapters'"
+                :aria-label="`Chapters ${parsedChapters.length}`"
                 :title="`${parsedChapters.length} Chapters${currentChapter ? ': ' + currentChapter.title : ''}`"
               >
                 <svg viewBox="0 0 24 24" fill="currentColor" class="control-icon">
-                  <path d="M3 13h2v-2H3v2zm0 4h2v-2H3v2zm0-8h2V7H3v2zm4 4h14v-2H7v2zm0 4h14v-2H7v2zM7 7v2h14V7H7z"/>
+                  <use href="../assets/player-controls.svg?no-inline#chapters" />
                 </svg>
                 <span class="chapter-count">{{ parsedChapters.length }}</span>
               </button>
 
               <!-- Next Chapter Button -->
               <button
-                @click="nextChapter"
+                @click="seekChapterBy(1)"
                 :disabled="currentChapterIndex >= parsedChapters.length - 1"
                 class="control-button chapter-nav-button"
                 :aria-label="'Next Chapter'"
                 :title="`Next: ${parsedChapters[currentChapterIndex + 1]?.title || 'None'}`"
               >
                 <svg viewBox="0 0 24 24" fill="currentColor" class="control-icon">
-                  <path d="M6 18l8.5-6L6 6v12zM16 6v12h2V6h-2z"/>
+                  <use href="../assets/player-controls.svg?no-inline#next" />
                 </svg>
               </button>
             </template>
@@ -175,7 +174,7 @@
               :aria-pressed="theaterMode"
             >
               <svg viewBox="0 0 24 24" fill="currentColor" class="control-icon">
-                <path d="M3 5h18v12H3V5zm2 2v8h14V7H5zm4 12h6v2H9v-2z"/>
+                <use href="../assets/player-controls.svg?no-inline#theater" />
               </svg>
             </button>
 
@@ -186,10 +185,10 @@
               :aria-label="isFullscreen ? 'Exit Fullscreen' : 'Fullscreen'"
             >
               <svg v-if="!isFullscreen" viewBox="0 0 24 24" fill="currentColor" class="control-icon">
-                <path d="M7 14H5v5h5v-2H7v-3zm-2-4h2V7h3V5H5v5zm12 7h-3v2h5v-5h-2v3zM14 5v2h3v3h2V5h-5z"/>
+                <use href="../assets/player-controls.svg?no-inline#fullscreen" />
               </svg>
               <svg v-else viewBox="0 0 24 24" fill="currentColor" class="control-icon">
-                <path d="M5 16h3v3h2v-5H5v2zm3-8H5v2h5V5H8v3zm6 11h2v-3h3v-2h-5v5zm2-11V5h-2v5h5V8h-3z"/>
+                <use href="../assets/player-controls.svg?no-inline#exit-fullscreen" />
               </svg>
             </button>
           </div>
@@ -213,17 +212,21 @@
 
       <!-- Chapter List Panel (Overlay inside video) -->
       <transition name="slide-panel">
-        <div
-          v-if="showChapterUI && parsedChapters.length > 0"
-          class="chapter-list-panel"
-          ref="chapterListPanel"
-          @scroll="handleChapterListScroll"
-        >
+        <dialog
+            v-if="showChapterUI && parsedChapters.length > 0"
+            class="chapter-list-panel"
+            ref="chapterListPanel"
+            aria-label="Chapters"
+            @cancel.prevent="closeChapterUI"
+            @keydown="containFocus($event, $event.currentTarget as HTMLDialogElement)"
+            @click.self="dismissChapterBackdrop"
+            @scroll="handleChapterListScroll"
+          >
         <div class="chapter-list-header">
           <h3>Chapters</h3>
-          <button @click="toggleChapterUI" class="close-btn" aria-label="Close chapters">x</button>
+          <button @click="closeChapterUI" class="close-btn" aria-label="Close chapters">x</button>
         </div>
-        <div class="chapter-list" ref="chapterList">
+        <div class="chapter-list">
           <button
             v-for="(chapter, index) in parsedChapters"
             :key="index"
@@ -249,19 +252,16 @@
               ></i>
             </div>
             <div class="chapter-placeholder" v-else>
-              <svg viewBox="0 0 24 24" fill="currentColor" width="24" height="24"><path d="M8 5v14l11-7z"/></svg>
+              <svg viewBox="0 0 24 24" fill="currentColor" width="24" height="24"><use href="../assets/player-controls.svg?no-inline#play" /></svg>
             </div>
 
-            <div class="chapter-info">
-              <div class="chapter-title">{{ chapter.title }}</div>
-              <div class="chapter-time">{{ formatTime(chapter.startTime) }}</div>
-              <div class="chapter-duration" v-if="chapter.duration">
-                {{ formatDuration(chapter.duration) }}
-              </div>
-            </div>
+            <ChapterDetails
+              :title="chapter.title" :category-name="chapter.categoryName"
+              :start="chapter.startTime" :end="chapter.endTime ?? chapter.startTime + chapter.duration" truncate
+            />
           </button>
         </div>
-      </div>
+        </dialog>
       </transition>
     </div>
 
@@ -269,17 +269,33 @@
 </template>
 
 <script setup lang="ts">
-import { ref, computed, onMounted, onUnmounted, watch } from 'vue'
+import { ref, computed, nextTick, onMounted, onUnmounted, watch } from 'vue'
 import { useCategoryImages } from '@/composables/useCategoryImages'
 import PlayerStatus from '@/components/player/PlayerStatus.vue'
 import PlayerError from '@/components/player/PlayerError.vue'
+import ChapterDetails from '@/components/player/ChapterDetails.vue'
+import { videoApi } from '@/services/api'
+import { containFocus } from '@/utils/focus'
+import { formatTime } from '@/utils/playerClock'
 
 interface Chapter {
   title: string
   startTime: number // in seconds
   duration: number // in seconds
+  endTime?: number
+  categoryName?: string | null
   thumbnail?: string
   gameIcon?: string
+}
+
+interface ApiChapter {
+  id?: number
+  title?: string
+  start?: number
+  end?: number
+  start_time?: string
+  category_name?: string | null
+  type?: string
 }
 
 interface Props {
@@ -287,12 +303,7 @@ interface Props {
   streamId?: number
   chaptersUrl?: string // URL to WebVTT chapter file
   autoChapters?: boolean // Auto-generate chapters from category changes
-  chapters?: Array<{
-    start_time: string
-    title: string
-    type: string
-  }> // Pre-loaded chapters from API
-  streamTitle?: string
+  chapters?: ApiChapter[] // Pre-loaded chapters from API
   theaterMode?: boolean
 }
 
@@ -304,16 +315,13 @@ const props = withDefaults(defineProps<Props>(), {
 const emit = defineEmits<{
   'chapter-change': [chapter: Chapter, index: number]
   'video-ready': [duration: number]
-  'time-update': [currentTime: number]
-  'video-loading': []
-  'video-error': [message: string]
   'toggle-theater': []
 }>()
 
 const videoElement = ref<HTMLVideoElement>()
 const videoWrapper = ref<HTMLDivElement>()
-const chapterListPanel = ref<HTMLDivElement>()
-const chapterList = ref<HTMLDivElement>()
+const chapterListPanel = ref<HTMLDialogElement>()
+
 const chapterItemRefs = ref<Record<number, HTMLElement>>({})
 const isLoading = ref(true)
 const error = ref<string>('')
@@ -426,17 +434,7 @@ const toggleFullscreen = async () => {
   }
 }
 
-const _toggleControls = () => {
-  showControls.value = !showControls.value
-  resetControlsTimeout()
-}
-
-const onControlsTouch = () => {
-  showControls.value = true
-  resetControlsTimeout()
-}
-
-const onVideoHover = () => {
+const revealControls = () => {
   showControls.value = true
   resetControlsTimeout()
 }
@@ -447,15 +445,6 @@ const onVideoLeave = () => {
   }
 }
 
-const onVideoMove = () => {
-  showControls.value = true
-  resetControlsTimeout()
-}
-
-const onVideoTouch = () => {
-  showControls.value = true
-  resetControlsTimeout()
-}
 
 const resetControlsTimeout = () => {
   if (controlsTimeout.value) {
@@ -488,30 +477,22 @@ const onPause = () => {
 
 // Event handlers
 const onVideoLoaded = () => {
-  if (videoElement.value) {
-    videoDuration.value = videoElement.value.duration
-    volume.value = videoElement.value.volume
-    isMuted.value = videoElement.value.muted
-    emit('video-ready', videoDuration.value)
-
-    // Recalculate chapter durations now that we have video duration
-    if (parsedChapters.value.length > 0) {
-      parsedChapters.value = calculateChapterDurations([...parsedChapters.value])
-    }
-  }
+  const video = videoElement.value
+  if (!video) return
+  videoDuration.value = video.duration
+  volume.value = video.volume
+  isMuted.value = video.muted
+  emit('video-ready', videoDuration.value)
+  if (parsedChapters.value.length) parsedChapters.value = calculateChapterDurations([...parsedChapters.value])
 }
 
 const onTimeUpdate = () => {
-  if (videoElement.value) {
-    currentTime.value = videoElement.value.currentTime
-    emit('time-update', currentTime.value)
-  }
+  currentTime.value = videoElement.value?.currentTime ?? 0
 }
 
 const onLoadStart = () => {
   isLoading.value = true
   error.value = ''
-  emit('video-loading')
 }
 
 const onCanPlay = () => {
@@ -521,78 +502,51 @@ const onCanPlay = () => {
 const onVideoError = () => {
   isLoading.value = false
   error.value = 'Failed to load video. Please check the video file and try again.'
-  emit('video-error', error.value)
 }
 
-const retryLoad = () => {
-  if (videoElement.value) {
-    videoElement.value.load()
-  }
-}
+const retryLoad = () => videoElement.value?.load()
 
 // Chapter navigation
 const seekToChapter = (startTime: number) => {
-  if (videoElement.value) {
-    videoElement.value.currentTime = startTime
-  }
+  if (videoElement.value) videoElement.value.currentTime = startTime
 }
 
-const previousChapter = () => {
-  if (currentChapterIndex.value > 0) {
-    seekToChapter(parsedChapters.value[currentChapterIndex.value - 1].startTime)
-  }
+const seekChapterBy = (offset: number) => {
+  const chapter = parsedChapters.value[currentChapterIndex.value + offset]
+  if (chapter) seekToChapter(chapter.startTime)
 }
 
-const nextChapter = () => {
-  if (currentChapterIndex.value < parsedChapters.value.length - 1) {
-    seekToChapter(parsedChapters.value[currentChapterIndex.value + 1].startTime)
-  }
+const closeChapterUI = () => {
+  // End modal inertness (and restore the opener) before Vue starts leaving.
+  chapterListPanel.value?.close()
+  showChapterUI.value = false
 }
 
 const toggleChapterUI = () => {
-  showChapterUI.value = !showChapterUI.value
+  if (showChapterUI.value) return closeChapterUI()
+  showChapterUI.value = true
+  void nextTick(() => {
+    // The browser top layer escapes ancestor clipping/stacking and also works
+    // inside fullscreen. A larger page z-index cannot guarantee either.
+    chapterListPanel.value?.showModal()
+    chapterListPanel.value?.focus()
+  })
+}
+
+const dismissChapterBackdrop = (event: MouseEvent) => {
+  const { left, right, top, bottom } = chapterListPanel.value!.getBoundingClientRect()
+  if (event.clientX < left || event.clientX > right || event.clientY < top || event.clientY > bottom) closeChapterUI()
 }
 
 // Chapter loading
 const loadChapters = async () => {
   // First, check if we have pre-loaded chapters from props
-  if (props.chapters && props.chapters.length > 0) {
-    parsedChapters.value = convertApiChaptersToInternal(props.chapters)
-    return
-  }
+  if (props.chapters) return // The immediate props watcher owns conversion.
 
   if (props.streamId && props.autoChapters) {
     try {
-      // Fetch chapters from StreamVault API
-      const response = await fetch(`/api/streams/${props.streamId}/chapters`, {
-        credentials: 'include' // CRITICAL: Required to send session cookie
-      })
-      if (response.ok) {
-        const chaptersData = await response.json()
-        const converted = chaptersData.map((ch: any, index: number, arr: any[]) => {
-          // Calculate duration from API data or compute from next chapter
-          let duration = ch.duration || 60
-          if (!ch.duration && index < arr.length - 1) {
-            // Calculate from next chapter's start time
-            const nextStartTime = arr[index + 1].start_time || (ch.start_time + 60)
-            duration = nextStartTime - ch.start_time
-          }
-
-          return {
-            title: ch.category_name || ch.title || 'Stream Segment',
-            startTime: ch.start_time || 0,
-            duration: duration,
-            gameIcon: getCategoryImage(ch.category_name)
-          }
-        })
-
-        // Deduplicate by startTime and title
-        parsedChapters.value = converted.filter((chapter: any, index: number, self: any[]) =>
-          index === self.findIndex((c: any) =>
-            c.startTime === chapter.startTime && c.title === chapter.title
-          )
-        )
-      }
+      const chaptersData = await videoApi.getChapters(props.streamId)
+      parsedChapters.value = convertApiChaptersToInternal(chaptersData)
     } catch (e) {
       console.warn('Failed to load auto-generated chapters:', e)
     }
@@ -615,44 +569,42 @@ const loadChapters = async () => {
 }
 
 // Convert API chapters to internal format
-const convertApiChaptersToInternal = (apiChapters: Array<{start_time: string, title: string, type: string}>) => {
-  // Convert chapters first
-  const converted = apiChapters.map((chapter, index) => ({
-    title: chapter.title || `Chapter ${index + 1}`,
-    startTime: parseTimeStringToSeconds(chapter.start_time),
-    duration: 60, // Temporary, will be calculated below
-    gameIcon: undefined
-  }))
+const convertApiChaptersToInternal = (apiChapters: ApiChapter[]): Chapter[] => {
+  const converted = apiChapters.map((chapter, index) => {
+    const startTime = typeof chapter.start === 'number'
+      ? chapter.start
+      : parseTimeStringToSeconds(chapter.start_time || '')
+    const hasEnd = typeof chapter.end === 'number' && chapter.end >= startTime
 
-  // Deduplicate by startTime and title
-  const unique = converted.filter((chapter, index, self) =>
-    index === self.findIndex(c =>
-      c.startTime === chapter.startTime && c.title === chapter.title
-    )
-  )
+    return {
+      title: chapter.title || chapter.category_name || `Chapter ${index + 1}`,
+      categoryName: chapter.category_name,
+      startTime,
+      endTime: hasEnd ? chapter.end : undefined,
+      duration: hasEnd ? chapter.end! - startTime : undefined,
+      gameIcon: chapter.category_name ? getCategoryImage(chapter.category_name) : undefined,
+    }
+  })
 
-  // Calculate actual duration between chapters
+  const unique = [...new Map(converted.map(chapter => [
+    `${chapter.startTime}:${chapter.title}`, chapter
+  ])).values()]
+
   return calculateChapterDurations(unique)
 }
 
 // Calculate chapter durations based on video metadata
-const calculateChapterDurations = (chapterList: Chapter[]): Chapter[] => {
+const calculateChapterDurations = (
+  chapterList: Array<Omit<Chapter, 'duration'> & { duration?: number }>
+): Chapter[] => {
   const videoDur = videoElement.value?.duration || videoDuration.value
-
   return chapterList.map((chapter, index) => {
-    if (index < chapterList.length - 1) {
-      // Duration = next chapter start time - current chapter start time
-      chapter.duration = chapterList[index + 1].startTime - chapter.startTime
-    } else {
-      // Last chapter: calculate to end of video
-      if (videoDur && !isNaN(videoDur) && videoDur > 0) {
-        chapter.duration = videoDur - chapter.startTime
-      } else {
-        // Video not loaded yet, use placeholder
-        chapter.duration = 60
-      }
-    }
-    return chapter
+    chapter.duration = chapter.endTime !== undefined
+      ? chapter.endTime - chapter.startTime
+      : index < chapterList.length - 1
+        ? chapterList[index + 1].startTime - chapter.startTime
+        : videoDur > 0 ? videoDur - chapter.startTime : 60
+    return chapter as Chapter
   })
 }
 
@@ -666,130 +618,55 @@ const parseTimeStringToSeconds = (timeString: string): number => {
   }
 
   // Handle HH:MM:SS.mmm or MM:SS format
-  const parts = timeString.split(':')
-  if (parts.length === 2) {
-    const [minutes, seconds] = parts
-    return parseInt(minutes) * 60 + parseFloat(seconds)
-  } else if (parts.length === 3) {
-    const [hours, minutes, seconds] = parts
-    return parseInt(hours) * 3600 + parseInt(minutes) * 60 + parseFloat(seconds)
-  }
-
-  return 0
+  const parts = timeString.split(':').map(Number)
+  if (parts.length === 2) return parts[0] * 60 + parts[1]
+  return parts.length === 3 ? parts[0] * 3600 + parts[1] * 60 + parts[2] : 0
 }
 
 const parseWebVTTChapters = (vttText: string) => {
-  const lines = vttText.split('\n')
-  const localChapters: Chapter[] = []
-
-  let i = 0
-  while (i < lines.length) {
-    const line = lines[i].trim()
-
-    // Look for timestamp line
-    const timeMatch = line.match(/(\d{2}:\d{2}:\d{2}\.\d{3})\s*-->\s*(\d{2}:\d{2}:\d{2}\.\d{3})/)
-    if (timeMatch) {
-      const startTime = parseVTTTime(timeMatch[1])
-      const endTime = parseVTTTime(timeMatch[2])
-      const duration = endTime - startTime
-
-      // Next line should be the title
-      i++
-      const title = lines[i]?.trim() || 'Chapter'
-
-      localChapters.push({
-        title,
-        startTime,
-        duration
-      })
+  const cue = /(\d{2}:\d{2}:\d{2}\.\d{3})\s*-->\s*(\d{2}:\d{2}:\d{2}\.\d{3})[^\n]*\n([^\n]*)/g
+  const chapters = Array.from(vttText.matchAll(cue), match => {
+    const startTime = parseTimeStringToSeconds(match[1])
+    return {
+      title: match[3].trim() || 'Chapter',
+      startTime,
+      endTime: parseTimeStringToSeconds(match[2]),
+      duration: parseTimeStringToSeconds(match[2]) - startTime
     }
-    i++
-  }
-
-  if (localChapters.length > 0) {
-    parsedChapters.value = localChapters
-  }
+  })
+  if (chapters.length) parsedChapters.value = chapters
 }
 
-const parseVTTTime = (timeStr: string): number => {
-  const [hours, minutes, seconds] = timeStr.split(':')
-  return parseInt(hours) * 3600 + parseInt(minutes) * 60 + parseFloat(seconds)
-}
 
 // Utility functions
-const formatTime = (seconds: number): string => {
-  const hrs = Math.floor(seconds / 3600)
-  const mins = Math.floor((seconds % 3600) / 60)
-  const secs = Math.floor(seconds % 60)
-
-  if (hrs > 0) {
-    return `${hrs}:${mins.toString().padStart(2, '0')}:${secs.toString().padStart(2, '0')}`
-  }
-  return `${mins}:${secs.toString().padStart(2, '0')}`
-}
-
 const formatDuration = (seconds: number): string => {
-  const mins = Math.floor(seconds / 60)
-  const secs = Math.floor(seconds % 60)
-
-  if (mins > 60) {
-    const hrs = Math.floor(mins / 60)
-    const remainingMins = mins % 60
-    return `${hrs}h ${remainingMins}m`
-  }
-  return `${mins}m ${secs}s`
+  const minutes = Math.floor(seconds / 60)
+  return minutes > 60
+    ? `${Math.floor(minutes / 60)}h ${minutes % 60}m`
+    : `${minutes}m ${Math.floor(seconds % 60)}s`
 }
 
-const getChapterColor = (title: string): string => {
-  // Generate consistent colors for different game categories
-  let hash = 0
-  for (let i = 0; i < title.length; i++) {
-    hash = title.charCodeAt(i) + ((hash << 5) - hash)
-  }
-
-  const hue = Math.abs(hash % 360)
-  return `hsl(${hue}, 70%, 60%)`
-}
+const getChapterColor = (title: string) => `hsl(${title.length * 47 % 360}, 70%, 60%)`
 
 // Scroll indicator management for chapter list
 const handleChapterListScroll = (event: Event) => {
   const element = event.target as HTMLElement
   if (!element) return
 
-  const scrollTop = element.scrollTop
-  const scrollHeight = element.scrollHeight
-  const clientHeight = element.clientHeight
-
-  // Add/remove classes for scroll indicators
-  if (scrollTop > 10) {
-    element.classList.add('scrolled-top')
-  } else {
-    element.classList.remove('scrolled-top')
-  }
-
-  if (scrollTop < scrollHeight - clientHeight - 10) {
-    element.classList.add('scrolled-bottom')
-  } else {
-    element.classList.remove('scrolled-bottom')
-  }
+  element.classList.toggle('scrolled-top', element.scrollTop > 10)
+  element.classList.toggle(
+    'scrolled-bottom',
+    element.scrollTop < element.scrollHeight - element.clientHeight - 10
+  )
 }
 
 // Auto-scroll to keep active chapter centered
 const scrollToActiveChapter = (index: number) => {
-  if (!chapterListPanel.value || !chapterItemRefs.value[index]) return
-
   const panel = chapterListPanel.value
-  const item = chapterItemRefs.value[index] as HTMLElement
-
-  // Calculate position to center the active item
-  const itemTop = item.offsetTop
-  const itemHeight = item.offsetHeight
-  const panelHeight = panel.clientHeight
-  const scrollPosition = itemTop - (panelHeight / 2) + (itemHeight / 2)
-
-  // Smooth scroll to position
+  const item = chapterItemRefs.value[index]
+  if (!panel || !item) return
   panel.scrollTo({
-    top: scrollPosition,
+    top: item.offsetTop - panel.clientHeight / 2 + item.offsetHeight / 2,
     behavior: 'smooth'
   })
 }
@@ -812,26 +689,13 @@ watch(currentChapterIndex, (newIndex, oldIndex) => {
 const onKeyDown = (event: KeyboardEvent) => {
   if (!videoElement.value) return
 
-  switch (event.key) {
-    case 'ArrowLeft':
-      if (event.ctrlKey || event.metaKey) {
-        event.preventDefault()
-        previousChapter()
-      }
-      break
-    case 'ArrowRight':
-      if (event.ctrlKey || event.metaKey) {
-        event.preventDefault()
-        nextChapter()
-      }
-      break
-    case 'c':
-    case 'C':
-      if (!event.ctrlKey && !event.metaKey) {
-        event.preventDefault()
-        toggleChapterUI()
-      }
-      break
+  const modified = event.ctrlKey || event.metaKey
+  if (modified && (event.key === 'ArrowLeft' || event.key === 'ArrowRight')) {
+    event.preventDefault()
+    seekChapterBy(event.key === 'ArrowLeft' ? -1 : 1)
+  } else if (!modified && event.key.toLowerCase() === 'c') {
+    event.preventDefault()
+    toggleChapterUI()
   }
 }
 
@@ -861,8 +725,9 @@ onUnmounted(() => {
 
 // Watch for changes in chapters prop
 watch(() => props.chapters, (newChapters) => {
-  if (newChapters && newChapters.length > 0) {
+  if (newChapters) {
     parsedChapters.value = convertApiChaptersToInternal(newChapters)
+    if (!newChapters.length) closeChapterUI()
   }
 }, { immediate: true })
 
@@ -877,6 +742,7 @@ defineExpose({ seekToChapter })
    ============================================================================ */
 
 .video-player-container {
+  container: player / inline-size;
   position: relative;
   width: 100%;
   max-width: 100%;
@@ -888,9 +754,14 @@ defineExpose({ seekToChapter })
   }
 }
 
+// Progress plus two possible control rows must retain their 44px targets.
+$min-stage-height: calc(132px + var(--spacing-8));
+
 .video-wrapper {
+  container: video-stage / inline-size;
   position: relative;
   width: 100%;
+  min-height: $min-stage-height;
   background: var(--background-darker);
   overflow: hidden;
 
@@ -900,7 +771,7 @@ defineExpose({ seekToChapter })
   @include m.respond-to('md') {  // >= 768px
     aspect-ratio: 16/9;
     max-height: var(--player-max-h, none);
-    width: min(100%, calc(var(--player-max-h, 9999px) * 16 / 9));
+    width: min(100%, calc(max(var(--player-max-h, 9999px), #{$min-stage-height}) * 16 / 9));
     margin-inline: auto;
   }
 
@@ -931,11 +802,11 @@ defineExpose({ seekToChapter })
   }
 }
 
-// Mobile Landscape: Immersive fullscreen mode
+// Normal landscape reserves room for app chrome and route navigation.
 @media (max-width: 767px) and (orientation: landscape) {
   .video-wrapper {
-    height: 100vh;
-    width: auto;
+    height: var(--player-max-h);
+    width: 100%;
     aspect-ratio: auto;
     margin: 0;
   }
@@ -963,6 +834,10 @@ defineExpose({ seekToChapter })
   color: white;
   z-index: 20;
   gap: var(--spacing-4);  /* 16px */
+}
+
+.error-overlay {
+  z-index: 30;
 }
 
 .spinner {
@@ -1041,39 +916,40 @@ defineExpose({ seekToChapter })
   white-space: nowrap;
 }
 
-/* Chapter List Panel - Overlay positioned inside video */
+/* Chapter List Panel - bounded, opaque overlay above the player. */
+.chapter-list-panel::backdrop {
+  background: rgba(0, 0, 0, 0.32);
+}
+
 .chapter-list-panel {
-  /* Glassmorphism panel design */
-  background: rgba(var(--background-card-rgb), 0.97);
+  margin: 0;
+  padding: 0;
+  color: inherit;
+  top: auto;
+  left: auto;
+  background: var(--background-card);
   border: 1px solid rgba(255, 255, 255, 0.15);
   border-radius: var(--radius-lg);  /* 12px */
   box-shadow: var(--shadow-2xl), 0 0 40px rgba(0, 0, 0, 0.5);
-  max-height: 500px;
+  max-height: calc(100dvh - 80px - var(--spacing-4) - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px));
   overflow-y: auto;
-  position: absolute;  /* Position inside video wrapper */
+  overscroll-behavior-y: contain;
+  position: fixed;
   bottom: 80px;  /* Above video controls */
-  right: var(--spacing-4);  /* 16px from right edge */
-  width: 400px;  /* Fixed width for desktop */
-  max-width: calc(100% - 32px);  /* Responsive on mobile */
-  z-index: 20;  /* Above controls overlay */
+  right: max(var(--spacing-4), env(safe-area-inset-right, 0px));
+  width: 44rem;
+  max-width: calc(100% - max(var(--spacing-4), env(safe-area-inset-left, 0px)) - max(var(--spacing-4), env(safe-area-inset-right, 0px)));
   /* Animation now handled by Vue transition (see .slide-panel-* classes) */
 
   @include m.respond-below('md') {  // < 768px (mobile)
-    width: calc(100% - 32px);  /* Full width on mobile with padding */
-    bottom: 100px;  /* More space above controls */
-    right: var(--spacing-4);
-    left: var(--spacing-4);  /* Center horizontally */
-    max-height: 50vh;  /* Responsive height - prevent cut-off */
+    top: max(var(--spacing-2), env(safe-area-inset-top, 0px));
+    bottom: max(var(--spacing-2), env(safe-area-inset-bottom, 0px));
+    right: max(var(--spacing-2), env(safe-area-inset-right, 0px));
+    left: max(var(--spacing-2), env(safe-area-inset-left, 0px));
+    width: auto;
+    height: fit-content;
+    max-height: calc(100dvh - max(var(--spacing-2), env(safe-area-inset-top, 0px)) - max(var(--spacing-2), env(safe-area-inset-bottom, 0px)));
     max-width: none;  /* Override desktop constraint */
-  }
-
-  @include m.respond-below('sm') {  // < 480px (small mobile)
-    bottom: 80px;
-    left: var(--spacing-2);
-    right: var(--spacing-2);
-    width: calc(100% - 16px);
-    max-height: 45vh;  /* Smaller on very small screens */
-    border-radius: var(--radius-md);
   }
 }
 
@@ -1108,18 +984,6 @@ defineExpose({ seekToChapter })
 .slide-panel-leave-to {
   opacity: 0;
   transform: translateX(20px);
-}
-
-/* Legacy animation (kept for backwards compatibility) */
-@keyframes slideInRight {
-  from {
-    opacity: 0;
-    transform: translateX(20px);
-  }
-  to {
-    opacity: 1;
-    transform: translateX(0);
-  }
 }
 
 /* Custom scrollbar for chapter list with glass effect */
@@ -1224,10 +1088,6 @@ defineExpose({ seekToChapter })
   }
 }
 
-.chapter-item.active .chapter-time,
-.chapter-item.active .chapter-duration {
-  color: rgba(255, 255, 255, 0.9);
-}
 
 .chapter-thumbnail,
 .chapter-icon,
@@ -1252,61 +1112,6 @@ defineExpose({ seekToChapter })
   }
 }
 
-.chapter-info {
-  flex: 1;
-  min-width: 0;
-  padding-right: 40px;  /* Space for play icon on active items */
-
-  @include m.respond-below('sm') {
-    padding-right: 24px;
-  }
-}
-
-.chapter-title {
-  font-weight: var(--font-semibold);  /* 600 */
-  color: var(--text-primary);
-  font-size: 15px;  /* Desktop: 15px */
-  margin-bottom: var(--spacing-1);  /* 4px */
-  line-height: var(--leading-snug);
-  display: -webkit-box;
-  -webkit-line-clamp: 2;
-  line-clamp: 2;
-  -webkit-box-orient: vertical;
-  overflow: hidden;
-
-  @include m.respond-below('md') {  // < 768px
-    font-size: 14px;  /* Mobile: Slightly smaller */
-    font-weight: var(--font-semibold);
-    -webkit-line-clamp: 2;  /* Allow 2 lines on mobile */
-  }
-
-  @include m.respond-below('sm') {  // < 480px
-    font-size: 13px;
-    margin-bottom: var(--spacing-0-5);
-  }
-}
-
-.chapter-time {
-  font-size: 14px;  /* Desktop: 14px */
-  color: var(--text-secondary);
-  font-family: var(--font-mono);
-  font-weight: var(--font-medium);  /* 500 */
-  margin-bottom: var(--spacing-0-5);  /* 2px */
-
-  @include m.respond-below('md') {  // < 768px
-    font-size: 16px;  /* Mobile: Larger timestamps */
-    font-weight: var(--font-semibold);  /* Bolder for contrast */
-  }
-}
-
-.chapter-duration {
-  font-size: var(--text-xs);  /* 12px */
-  color: var(--text-secondary);
-
-  @include m.respond-below('md') {  // < 768px
-    font-size: 14px;  /* Mobile: Larger subtitle text */
-  }
-}
 
 /* Scroll Indicators - Top and Bottom Fade Gradients */
 .chapter-list-panel::before,
@@ -1360,12 +1165,17 @@ defineExpose({ seekToChapter })
 /* Progress Bar Container */
 .progress-container {
   margin-bottom: var(--spacing-3);  /* 12px */
+  margin-inline: var(--spacing-2);  /* Keep the thumb inside both clipped edges. */
   padding: var(--spacing-2) 0;  /* Extended tap area */
   cursor: pointer;
+  min-height: 44px;
+  display: flex;
+  align-items: center;
 }
 
 .progress-bar-track {
   position: relative;
+  flex: 1;  /* Absolute marker/fill children otherwise collapse this flex item to 0px. */
   height: 8px;  /* Desktop height */
   background: rgba(255, 255, 255, 0.3);
   border-radius: var(--radius-full);
@@ -1494,16 +1304,8 @@ defineExpose({ seekToChapter })
   padding: 0;
   transition: all var(--duration-200) var(--ease-out);
 
-  /* Desktop: 40px (standard size) */
-  width: 40px;
-  height: 40px;
-
-  @include m.respond-below('md') {  // < 768px (mobile)
-    /* Mobile: 48px (touch-friendly) */
-    width: 48px;
-    height: 48px;
-    border-width: 2px;
-  }
+  width: 44px;
+  height: 44px;
 }
 
 .control-button:hover {
@@ -1530,12 +1332,6 @@ defineExpose({ seekToChapter })
   /* Desktop: 48px (primary control) */
   width: 48px;
   height: 48px;
-
-  @include m.respond-below('md') {  // < 768px (mobile)
-    /* Mobile: 56px (extra large for primary action) */
-    width: 56px;
-    height: 56px;
-  }
 }
 
 .play-pause-button:hover {
@@ -1572,10 +1368,6 @@ defineExpose({ seekToChapter })
   padding: 0 var(--spacing-2);  /* Horizontal padding for count */
   width: auto;  /* Auto width to fit content */
   min-width: 48px;  /* Minimum touch target */
-
-  @include m.respond-below('md') {  // < 768px (mobile)
-    min-width: 56px;
-  }
 }
 
 .chapters-button.active {
@@ -1611,20 +1403,12 @@ defineExpose({ seekToChapter })
   width: 24px;
   height: 24px;
 
-  @include m.respond-below('md') {  // < 768px (mobile)
-    width: 28px;  /* Larger icons on mobile */
-    height: 28px;
-  }
 }
 
 .play-pause-button .control-icon {
   width: 28px;
   height: 28px;
 
-  @include m.respond-below('md') {  // < 768px (mobile)
-    width: 32px;  /* Even larger for primary button */
-    height: 32px;
-  }
 }
 
 /* Time Display */
@@ -1647,8 +1431,11 @@ defineExpose({ seekToChapter })
   opacity: 0.7;
 }
 
-/* Mobile Optimizations */
-@include m.respond-below('md') {  // < 768px
+/* Adapt to the actual stage width, including height-capped landscape players. */
+@mixin compact-controls {
+  .control-icon { width: 20px; height: 20px; }
+  .play-pause-button .control-icon { width: 24px; height: 24px; }
+  .current-chapter-inline { display: none; }
   .video-controls-overlay {
     padding: var(--spacing-2);  /* Reduce all padding to prevent overflow */
     padding-bottom: env(safe-area-inset-bottom, var(--spacing-2));  /* Account for safe area */
@@ -1660,29 +1447,57 @@ defineExpose({ seekToChapter })
     margin-bottom: var(--spacing-2);  /* Reduce spacing */
   }
 
-  /* Ensure controls don't overflow */
+  // Never hide an action to make an overfull row appear to fit.
   .controls-bottom {
-    flex-wrap: nowrap;  /* Prevent wrapping */
-    overflow-x: visible;  /* Allow horizontal visibility */
-    min-width: 0;  /* Allow flex items to shrink */
+    flex-wrap: wrap;
+    gap: var(--spacing-1);
   }
 
   .controls-left,
   .controls-right {
-    min-width: 0;  /* Allow flex items to shrink */
-    flex-shrink: 1;  /* Allow shrinking when needed */
+    gap: var(--spacing-1);
+    flex-shrink: 0;
   }
 
-  /* Time display can shrink if needed */
+  // A long recording needs two compact clock lines, not an overflowing label.
   .time-display {
-    flex-shrink: 2;  /* Can shrink more than buttons */
-    min-width: 0;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 0;
+    line-height: var(--leading-tight);
   }
 
-  /* Hide chapter toggle button on very small screens to save space */
-  @media (max-width: 400px) {
-    .chapters-button {
-      display: none;  /* Hide on tiny screens - users can see chapters in extension */
+  .time-separator {
+    display: none;
+  }
+
+  // Keep all capabilities at 320px while retaining 44px targets.
+  .control-button,
+  .chapters-button,
+  .play-pause-button {
+    width: 44px;
+    min-width: 44px;
+    height: 44px;
+    flex-shrink: 0;
+  }
+
+  .chapters-button { padding: 0; }
+}
+
+@container video-stage (max-width: 767px) {
+  @include compact-controls;
+}
+
+// Short landscape needs the available width, not a miniature stage derived
+// from the depleted height budget. Only use a one-row minimum when it fits;
+// the rem threshold preserves room at enlarged text sizes.
+@media (max-height: 480px) and (orientation: landscape) {
+  .video-wrapper { width: 100%; }
+  @include compact-controls;
+
+  @container player (min-width: 30rem) {
+    .video-wrapper {
+      min-height: calc(44px + max(44px, 2 * var(--text-sm) * var(--leading-tight)) + var(--spacing-4) + env(safe-area-inset-bottom, 0px));
     }
   }
 }
@@ -1695,17 +1510,12 @@ defineExpose({ seekToChapter })
 
   .controls-left,
   .controls-right {
-    gap: var(--spacing-2);  /* 8px */
+    gap: var(--spacing-1);
   }
 
   .control-button {
     width: 44px;  /* Minimum touch target */
     height: 44px;
-  }
-
-  .play-pause-button {
-    width: 52px;  /* Slightly smaller but still prominent */
-    height: 52px;
   }
 }
 
@@ -1732,9 +1542,6 @@ defineExpose({ seekToChapter })
     text-align: left;
   }
 
-  .chapter-list-panel {
-    max-height: 300px;
-  }
 }
 
 /* Very small screens */

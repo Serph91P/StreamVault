@@ -1,15 +1,15 @@
 <template>
 
     <div v-if="isLoading" class="loading-message">
-      Loading recording settings...
+      Aufnahmeeinstellungen werden geladen...
     </div>
 
     <div v-else-if="error" class="error-message">
-      Error loading settings: {{ error }}
+      Einstellungen konnten nicht geladen werden: {{ error }}
     </div>
       <!-- Recording and Storage are separate settings sections now; this
            component renders one half, selected via the `section` prop -->
-      <div class="tab-content">
+      <fieldset v-if="context === 'global'" class="tab-content" :disabled="saveState === 'pending'" aria-label="Globale Aufnahmevorgaben">
         <div v-if="section === 'recording'" class="tab-panel">
           <!-- Basic Recording Settings Section -->
           <div class="panel-block">
@@ -17,46 +17,31 @@
               <svg class="section-icon">
                 <use href="#icon-video" />
               </svg>
-              <h3 class="section-title">Basic Recording Settings</h3>
+              <h3 class="section-title">Globale Aufnahmevorgaben</h3>
             </div>
 
             <div class="form-group">
-              <label>
+              <label class="checkbox-target">
                 <input type="checkbox" v-model="data.enabled" />
-                Enable Recording
+                Automatische Aufnahme aktivieren
               </label>
               <div class="help-text">
-                Master toggle for all recording functionality. When disabled, no streams will be recorded regardless of individual streamer settings.
+                Hauptschalter für Aufnahmen. Ausgeschaltet werden keine Streams aufgenommen, unabhängig von den Einstellungen einzelner Kanäle.
               </div>
             </div>
 
-            <div class="form-group">
-              <label>Default Quality:</label>
-              <select v-model="data.default_quality" class="form-control">
-                <option v-for="option in QUALITY_OPTIONS" :key="option.value" :value="option.value">
-                  {{ option.label }}
-                </option>
-              </select>
-              <div class="help-text">
-                Default quality setting for new streamers. Individual streamers can override this setting.
-              </div>
-            </div>
+            <BaseDropdown v-model="data.default_quality" label="Standardqualität:" :options="QUALITY_OPTIONS" hint="Standardqualität für neue Kanäle. Einzelne Kanäle können diese Vorgabe überschreiben." />
 
             <div class="form-group">
-              <label>Filename Template:</label>
-              <select v-model="data.filename_preset" class="form-control" @change="updateFilenameFromPreset" :disabled="presetsLoading">
-                <option value="" v-if="presetsLoading">Loading presets...</option>
+              <BaseDropdown v-model="data.filename_preset" label="Dateinamenvorlage:" @change="updateFilenameFromPreset" :disabled="presetsLoading" :error="presetsError ? `Vorlagen konnten nicht geladen werden: ${presetsError}` : undefined">
+                <option value="" v-if="presetsLoading">Vorlagen werden geladen...</option>
                 <option v-for="preset in FILENAME_PRESETS" :key="preset.value" :value="preset.value">
                   {{ preset.label }}
                 </option>
-              </select>
-              <div v-if="presetsError" class="error-text">
-                Failed to load presets: {{ presetsError }}
-              </div>
-              <input ref="filenameTemplateInput" v-model="data.filename_template" class="form-control" style="margin-top: 10px;" />
+              </BaseDropdown>
+              <BaseInput ref="filenameTemplateField" v-model="data.filename_template" label="Eigene Dateinamenvorlage:" hint="Eine Vorlage wählen oder die Dateinamenvorlage anpassen." />
               <div class="help-text">
-                Choose a preset or customize the filename template.
-                <br><strong>Available variables (click to insert):</strong>
+                <strong>Verfügbare Variablen (zum Einfügen anklicken):</strong>
                 <div class="variables-container">
                   <button
                     v-for="variable in FILENAME_VARIABLES"
@@ -69,32 +54,32 @@
                     {{ variable.key }}
                   </button>
                 </div>
-                <br><br><strong>Example output: </strong>
+                <br><br><strong>Beispiel: </strong>
                 <code class="example-output">Streamername - S202506E01 - Just Chatting Stream.mp4</code>
-                <br><small>Episode numbers (E01, E02, E03) are based on stream order within the month, not date.</small>
-                <br><br><strong>💡 Advanced formatting:</strong>
-                <br><small>Use <code>{episode:02d}</code> to format numbers with leading zeros (01, 02, 03...)
-                <br>Use <code>{episode}</code> for simple numbers without padding (1, 2, 3...)</small>
+                <br><small>Episodennummern (E01, E02, E03) folgen der Streamreihenfolge im Monat, nicht dem Datum.</small>
+                <br><br><strong>Erweiterte Formatierung:</strong>
+                <br><small><code>{episode:02d}</code> erzeugt führende Nullen (01, 02, 03...).
+                <br><code>{episode}</code> erzeugt einfache Nummern (1, 2, 3...).</small>
               </div>
             </div>
 
             <div class="form-group">
-              <label>
+              <label class="checkbox-target">
                 <input type="checkbox" v-model="data.use_chapters" />
-                Create Chapters From Stream Events
+                Kapitel aus Streamereignissen erzeugen
               </label>
               <div class="help-text">
-                Create chapters in the recording based on stream title and game changes.
+                Bei Titel- und Spielwechseln Kapitelmarken in der Aufnahme setzen.
               </div>
             </div>
 
             <div class="form-group">
-              <label>
+              <label class="checkbox-target">
                 <input type="checkbox" v-model="data.use_category_as_chapter_title" />
-                Use Category as Chapter Title
+                Kategorie als Kapiteltitel verwenden
               </label>
               <div class="help-text">
-                When enabled, chapter titles will use the game/category name instead of the stream title.
+                Den Spiel- oder Kategorienamen anstelle des Streamtitels als Kapiteltitel verwenden.
               </div>
             </div>
 
@@ -103,25 +88,24 @@
               <svg class="section-icon">
                 <use href="#icon-settings" />
               </svg>
-              <h3 class="section-title">Advanced Codec Settings</h3>
+              <h3 class="section-title">Video-Codecs</h3>
             </div>
             <div class="form-group">
-              <label>Supported Codecs:</label>
-              <select v-model="data.supported_codecs" class="form-control">
-                <option value="h264">📺 H.264 Only - 1080p60 max, highest compatibility</option>
-                <option value="h265">🎬 H.265/HEVC Only - 1440p60, modern hardware required</option>
-                <option value="av1">🚀 AV1 Only - Experimental, newest hardware required</option>
-                <option value="h264,h265">⭐ H.264 + H.265 (RECOMMENDED) - Best balance, auto-fallback</option>
-                <option value="h264,h265,av1">🔮 All Codecs (Future-proof) - Maximum quality</option>
-              </select>
+              <BaseDropdown v-model="data.supported_codecs" label="Erlaubte Codecs:">
+                <option value="h264">Nur H.264 - bis 1080p60, höchste Kompatibilität</option>
+                <option value="h265">Nur H.265/HEVC - 1440p60, moderne Hardware erforderlich</option>
+                <option value="av1">Nur AV1 - experimentell, aktuelle Hardware erforderlich</option>
+                <option value="h264,h265">H.264 + H.265 (empfohlen) - automatischer Rückfall</option>
+                <option value="h264,h265,av1">Alle Codecs - maximale Qualität</option>
+              </BaseDropdown>
               <div class="help-text">
-                Configure video codec support for higher quality recordings (up to 1440p60).
-                <br><br><strong>ℹ️ Important Notes:</strong>
+                Codec-Unterstützung für hochauflösende Aufnahmen bis 1440p60 einstellen.
+                <br><br><strong>Hinweise:</strong>
                 <ul style="margin-top: 0.5rem; margin-bottom: 0;">
-                  <li>Higher quality streams depend on <strong>broadcaster settings</strong> (not all streamers support H.265/AV1)</li>
-                  <li>Most channels still stream in H.264 only</li>
-                  <li>H.265/AV1 decode requires modern hardware (2020+) and compatible players</li>
-                  <li>If broadcaster doesn't support selected codec, Streamlink will auto-fallback to available codec</li>
+                  <li>Die verfügbaren Codecs hängen von den <strong>Einstellungen des Senders</strong> ab.</li>
+                  <li>Die meisten Kanäle senden nur in H.264.</li>
+                  <li>H.265 und AV1 benötigen moderne Hardware und kompatible Player.</li>
+                  <li>Ist der gewählte Codec nicht verfügbar, verwendet Streamlink automatisch einen verfügbaren Codec.</li>
                 </ul>
               </div>
             </div>
@@ -135,114 +119,126 @@
               <svg class="section-icon">
                 <use href="#icon-server" />
               </svg>
-              <h3 class="section-title">Storage & Cleanup Management</h3>
+              <h3 class="section-title">Speicher und Aufbewahrung</h3>
             </div>
             <p class="section-description">
-              Configure automatic cleanup policies to manage storage space and organize your recordings efficiently.
+              Automatische Bereinigung und Schutzregeln für alle Kanäle festlegen. Einzelne Kanäle können diese Vorgabe erben oder eigene Regeln verwenden.
             </p>
 
             <CleanupPolicyEditor
               :is-global="true"
-              title="Global Cleanup Policy"
-              @saved="handleCleanupPolicySaved"
+              title="Globale Aufbewahrung"
             />
           </div>
         </div>
-      </div>
+      </fieldset>
 
       <!-- Save Button (recording settings only; cleanup policies save themselves) -->
-      <div v-if="section === 'recording'" class="form-actions">
-        <button @click="saveSettings" class="btn btn-primary" :disabled="isSaving">
-          {{ isSaving ? 'Saving...' : 'Save Settings' }}        </button>
+      <div v-if="context === 'global' && section === 'recording'" class="form-actions">
+        <EmptyState v-if="saveState" :state="saveState" :description="saveMessage" variant="inline" />
+        <BaseButton @click="saveSettings" variant="primary" :loading="saveState === 'pending'" loading-label="Wird gespeichert...">
+          Einstellungen speichern
+        </BaseButton>
       </div>
 
     <!-- Active Recordings -->
-    <div v-if="section === 'recording' && activeRecordings.length > 0" class="active-recordings panel-block">
-      <h3>Active Recordings</h3>
+    <div v-if="context !== 'global' && activeRecordings.length > 0" class="active-recordings panel-block">
+      <h3>Laufende Aufnahmen</h3>
       <div class="recordings-grid">
         <div v-for="recording in activeRecordings" :key="recording.streamer_id" class="recording-card">
           <div class="recording-header">
             <span class="streamer-name">{{ recording.streamer_name }}</span>
-            <span class="recording-indicator">RECORDING</span>
+            <span class="recording-indicator">AUFNAHME LÄUFT</span>
           </div>
           <div class="recording-details">
-            <div><strong>Started:</strong> {{ formatDate(recording.started_at) }}</div>
-            <div><strong>Duration:</strong> {{ formatDuration(recording.duration) }}</div>
+            <div><strong>Gestartet:</strong> {{ formatDate(recording.started_at) }}</div>
+            <div><strong>Dauer:</strong> {{ formatDuration(recording.duration) }}</div>
             <div><strong>Status:</strong> {{ recording.status }}</div>
-            <div class="output-path"><strong>Output:</strong> {{ recording.file_path || recording.output_path }}</div>
+            <div><strong>Twitch-Zugang:</strong> {{ recording.effective_auth_mode || 'unknown' }}</div>
+            <div v-if="recordingStatus(recording).handoff" class="warning-message">
+              {{ recordingStatus(recording).handoff }}
+            </div>
+            <div v-if="recordingStatus(recording).partialWarning" class="warning-message">
+              {{ recordingStatus(recording).partialWarning }}
+            </div>
+            <div class="output-path"><strong>Datei:</strong> {{ recording.file_path || recording.output_path }}</div>
           </div>
           <button @click="stopRecording(recording.streamer_id)" class="btn btn-danger" :disabled="isLoading">
-            Stop Recording
+            Aufnahme stoppen
           </button>
         </div>
       </div>
     </div>
     <!-- Streamer Settings -->
-    <div v-if="section === 'recording'" class="streamer-settings panel-block">
-      <h3>Streamer Recording Settings</h3>
+    <div v-if="context !== 'global'" class="streamer-settings panel-block">
+      <h3>{{ context === 'manage' ? 'Aufnahmen für alle Kanäle' : 'Aufnahme für diesen Kanal' }}</h3>
 
       <div v-if="!streamerSettings || streamerSettings.length === 0" class="no-streamers-message">
-        <p>No streamers found. Add streamers in the Streamers section to configure recording settings.</p>
+        <p>Keine Kanäle vorhanden. Füge zuerst einen Kanal hinzu.</p>
       </div>
         <template v-else>
-        <div class="table-controls">
-          <button @click="toggleAllStreamers(true)" class="btn btn-secondary">Enable All</button>
-          <button @click="toggleAllStreamers(false)" class="btn btn-secondary">Disable All</button>
+        <div v-if="context === 'manage'" class="table-controls">
+          <button @click="toggleAllStreamers(true)" class="btn btn-secondary">Aufnahme für alle aktivieren</button>
+          <button @click="toggleAllStreamers(false)" class="btn btn-secondary">Aufnahme für alle deaktivieren</button>
         </div>
 
-        <div class="table-wrapper">
+        <div v-if="context === 'channel'" class="table-wrapper">
           <table class="data-table">
             <thead>
               <tr>
-                <th>Streamer</th>
-                <th>
+                <th>Kanal</th>
+                <th v-if="showOverrides">
                   <span class="th-content">
-                    Record
+                    Aufnehmen
                     <span class="th-tooltip-wrapper">
                       <svg class="info-icon">
                         <use href="#icon-info" />
                       </svg>
                       <span class="tooltip-wrapper">
-                        <span class="tooltip">Enable/disable recording for this streamer</span>
+                        <span class="tooltip">Aufnahme für diesen Kanal aktivieren oder deaktivieren</span>
+                      </span>
+                    </span>
+                  </span>
+                </th>
+                <th v-if="showOverrides">
+                  <span class="th-content">
+                    Qualität
+                    <span class="th-tooltip-wrapper">
+                      <svg class="info-icon">
+                        <use href="#icon-info" />
+                      </svg>
+                      <span class="tooltip-wrapper">
+                        <span class="tooltip">Aufnahmequalität wählen oder die globale Vorgabe verwenden</span>
+                      </span>
+                    </span>
+                  </span>
+                </th>
+                <!-- Dormant Twitch-auth priority control retained for a future
+                     product decision; intentionally not rendered:
+                <th>Auth priority</th>
+                -->
+                <th v-if="showOverrides">
+                  <span class="th-content">
+                    Eigener Dateiname
+                    <span class="th-tooltip-wrapper">
+                      <svg class="info-icon">
+                        <use href="#icon-info" />
+                      </svg>
+                      <span class="tooltip-wrapper">
+                        <span class="tooltip">Optionale eigene Dateinamenvorlage für diesen Kanal</span>
                       </span>
                     </span>
                   </span>
                 </th>
                 <th>
                   <span class="th-content">
-                    Quality
+                    Aktionen
                     <span class="th-tooltip-wrapper">
                       <svg class="info-icon">
                         <use href="#icon-info" />
                       </svg>
                       <span class="tooltip-wrapper">
-                        <span class="tooltip">Select recording quality (defaults to global setting if empty)</span>
-                      </span>
-                    </span>
-                  </span>
-                </th>
-                <th>
-                  <span class="th-content">
-                    Custom Filename
-                    <span class="th-tooltip-wrapper">
-                      <svg class="info-icon">
-                        <use href="#icon-info" />
-                      </svg>
-                      <span class="tooltip-wrapper">
-                        <span class="tooltip">Optional custom filename template for this streamer</span>
-                      </span>
-                    </span>
-                  </span>
-                </th>
-                <th>
-                  <span class="th-content">
-                    Actions
-                    <span class="th-tooltip-wrapper">
-                      <svg class="info-icon">
-                        <use href="#icon-info" />
-                      </svg>
-                      <span class="tooltip-wrapper">
-                        <span class="tooltip">Test, stop, or clean up recordings</span>
+                        <span class="tooltip">Aufnahme stoppen und Aufbewahrung bearbeiten</span>
                       </span>
                     </span>
                   </span>
@@ -255,42 +251,53 @@
                   <div class="streamer-avatar" v-if="streamer.profile_image_url">
                     <img :src="streamer.profile_image_url" :alt="streamer.username || ''" />
                   </div>
-                  <span class="streamer-name">{{ streamer.username || 'Unknown Streamer' }}</span>
+                  <span class="streamer-name">{{ streamer.username || 'Unbekannter Kanal' }}</span>
                 </td>
-                <td data-label="Record">
-                  <input type="checkbox" v-model="streamer.enabled"
+                <td v-if="showOverrides" data-label="Aufnehmen">
+                  <label :for="`${controlId}-${streamer.streamer_id}-enabled`">Aufnahme für {{ streamer.username || 'Kanal' }}</label>
+                  <input :id="`${controlId}-${streamer.streamer_id}-enabled`" type="checkbox" v-model="streamer.enabled"
+                    :aria-label="`Aufnahme für ${streamer.username || 'Kanal'}`"
                     @change="updateStreamerSetting(streamer.streamer_id, { enabled: streamer.enabled })" />
                 </td>
-                <td data-label="Quality">
-                  <select v-model="streamer.quality"
+                <td v-if="showOverrides" data-label="Qualität">
+                  <label :for="`${controlId}-${streamer.streamer_id}-quality`">Qualität für {{ streamer.username || 'Kanal' }}</label>
+                  <select :id="`${controlId}-${streamer.streamer_id}-quality`" v-model="streamer.quality"
                     @change="updateStreamerSetting(streamer.streamer_id, { quality: streamer.quality })"
                     class="form-control form-control-sm">
-                    <option value="">Use global default</option>
+                    <option value="">Globale Vorgabe verwenden</option>
                     <option v-for="option in QUALITY_OPTIONS" :key="option.value" :value="option.value">
                       {{ option.label }}
                     </option>
                   </select>
                 </td>
-                <td data-label="Custom Filename">
-                  <input type="text" v-model="streamer.custom_filename"
-                    @change="updateStreamerSetting(streamer.streamer_id, { custom_filename: streamer.custom_filename })"
-                    placeholder="Use global template" class="form-control form-control-sm" />
+                <!-- Former compatibility-only editor (intentionally inactive):
+                <td data-label="Auth priority">
+                  <input type="number" :value="streamer.twitch_auth_priority ?? 0"
+                    min="-1000" max="1000" step="1"
+                    @change="updateTwitchAuthPriority(streamer, $event)" />
                 </td>
-                <td data-label="Actions" class="actions-cell">
+                -->
+                <td v-if="showOverrides" data-label="Eigener Dateiname">
+                  <label :for="`${controlId}-${streamer.streamer_id}-filename`">Eigener Dateiname für {{ streamer.username || 'Kanal' }}</label>
+                  <input :id="`${controlId}-${streamer.streamer_id}-filename`" type="text" v-model="streamer.custom_filename"
+                    @change="updateStreamerSetting(streamer.streamer_id, { custom_filename: streamer.custom_filename })"
+                    placeholder="Globale Vorlage verwenden" class="form-control form-control-sm" />
+                </td>
+                <td data-label="Aktionen" class="actions-cell">
                   <div class="actions-group">
                     <button
                       v-if="isActiveRecording(streamer.streamer_id)"
                       @click="stopRecording(streamer.streamer_id)"
                       class="btn btn-danger btn-sm"
                       :disabled="isLoading">
-                      Stop
+                      Stoppen
                     </button>
                     <button
                       @click="openCleanupPolicyEditor(streamer)"
-                      class="btn btn-info btn-sm"
+                      class="btn btn-secondary btn-sm"
                       :disabled="isLoading"
-                      title="Configure cleanup policy for this streamer">
-                      Policy
+                      title="Aufbewahrung für diesen Kanal konfigurieren">
+                      Aufbewahrung
                     </button>
                   </div>
                 </td>
@@ -318,25 +325,37 @@
 </template>
 
 <script setup lang="ts">
-import { ref, computed, watch, nextTick } from 'vue';
+import { ref, watch, nextTick, useId } from 'vue';
 import { useRecordingSettings } from '@/composables/useRecordingSettings';
 import { useFilenamePresets } from '@/composables/useFilenamePresets';
 import { useToast } from '@/composables/useToast';
+import { toRecordingStatusSummary } from '@/services/recording-status';
 import { QUALITY_OPTIONS, FILENAME_VARIABLES } from '@/types/recording';
-import type { RecordingSettings, StreamerRecordingSettings } from '@/types/recording';
+import type { ActiveRecording, RecordingSettings, StreamerRecordingSettings } from '@/types/recording';
 import CleanupPolicyEditor from '@/components/CleanupPolicyEditor.vue';
 import BaseModal from '@/components/base/BaseModal.vue';
+import BaseDropdown from '@/components/base/BaseDropdown.vue';
+import BaseInput from '@/components/base/BaseInput.vue';
+import BaseButton from '@/components/base/BaseButton.vue';
+import EmptyState from '@/components/EmptyState.vue';
+import type { PresentationState } from '@/types/presentation';
 
 const props = withDefaults(defineProps<{
   settings: RecordingSettings | null;
   streamerSettings: StreamerRecordingSettings[];
-  activeRecordings: any[];
+  activeRecordings: ActiveRecording[];
   /** Which settings page this instance renders: recording quality/behavior
    *  or the storage/cleanup half. Each is its own sidebar section now -
    *  the old in-panel tab bar is gone. */
   section?: 'recording' | 'storage';
+  context?: 'global' | 'channel' | 'manage';
+  showOverrides?: boolean;
+  saveState?: PresentationState;
+  saveMessage?: string;
 }>(), {
-  section: 'recording'
+  section: 'recording',
+  context: 'global',
+  showOverrides: true
 });
 
 const emits = defineEmits<{
@@ -347,6 +366,7 @@ const emits = defineEmits<{
 
 const { isLoading, error } = useRecordingSettings();
 const toast = useToast();
+const controlId = useId();
 
 // Filename presets from API
 const { presets: FILENAME_PRESETS, isLoading: presetsLoading, error: presetsError } = useFilenamePresets();
@@ -362,12 +382,13 @@ const detectPresetFromTemplate = (template: string): string => {
 };
 
 // Create a copy of the settings for editing
-const filenameTemplateInput = ref<HTMLInputElement | null>(null);
+const filenameTemplateField = ref<InstanceType<typeof BaseInput> | null>(null);
 const data = ref<RecordingSettings>({
   enabled: props.settings?.enabled ?? false,
   filename_template: props.settings?.filename_template ?? '{streamer}/{streamer}_{year}{month}-{day}_{hour}-{minute}_{title}_{game}',
   filename_preset: props.settings?.filename_preset || detectPresetFromTemplate(props.settings?.filename_template ?? ''),
   default_quality: props.settings?.default_quality ?? 'best',
+  max_streams_per_streamer: props.settings?.max_streams_per_streamer,
   use_chapters: props.settings?.use_chapters ?? true,
   use_category_as_chapter_title: props.settings?.use_category_as_chapter_title ?? false,
   // Codec preferences (Migration 024) - H.265/AV1 Support
@@ -375,16 +396,9 @@ const data = ref<RecordingSettings>({
   prefer_higher_quality: props.settings?.prefer_higher_quality !== false
 });
 
-const _updateFilenameTemplate = () => {
-  const preset = FILENAME_PRESETS.find((p: any) => p.value === data.value.filename_preset);
-  if (preset) {
-    data.value.filename_template = preset.description;
-  }
-};
-
 // Update local data when props change
 watch(() => props.settings, (newSettings: RecordingSettings | null) => {
-  if (newSettings) {
+  if (newSettings && props.saveState !== 'pending') {
     data.value = {
       ...newSettings,
       filename_preset: newSettings.filename_preset || detectPresetFromTemplate(newSettings.filename_template ?? '')
@@ -392,46 +406,7 @@ watch(() => props.settings, (newSettings: RecordingSettings | null) => {
   }
 }, { deep: true });
 
-const isSaving = ref(false);
 
-// Preview filename with example data
-const _previewFilename = computed(() => {
-  if (!data.value.filename_template) return '';
-
-  const now = new Date();
-  const year = now.getFullYear().toString();
-  const month = (now.getMonth() + 1).toString().padStart(2, '0');
-  const day = now.getDate().toString().padStart(2, '0');
-  const hour = now.getHours().toString().padStart(2, '0');
-  const minute = now.getMinutes().toString().padStart(2, '0');
-  const second = now.getSeconds().toString().padStart(2, '0');
-
-  let filename = data.value.filename_template;
-
-  // Replace variables
-  filename = filename
-    .replace(/{streamer}/g, 'example_streamer')
-    .replace(/{title}/g, 'Example Stream Title')
-    .replace(/{game}/g, 'Example Game')
-    .replace(/{twitch_id}/g, '123456789')
-    .replace(/{year}/g, year)
-    .replace(/{month}/g, month)
-    .replace(/{day}/g, day)
-    .replace(/{hour}/g, hour)
-    .replace(/{minute}/g, minute)
-    .replace(/{second}/g, second)
-    .replace(/{timestamp}/g, `${year}${month}${day}_${hour}${minute}${second}`)
-    .replace(/{datetime}/g, `${year}-${month}-${day}_${hour}-${minute}-${second}`)
-    .replace(/{id}/g, 'stream_12345')
-    .replace(/{season}/g, `S${year}-${month}`)
-    .replace(/{episode}/g, '01');
-
-  // Add .mp4 if not present
-  if (!filename.toLowerCase().endsWith('.mp4')) {
-    filename += '.mp4';
-  }
-  return filename;
-});
 
 // Update filename template when preset changes
 const updateFilenameFromPreset = () => {
@@ -444,7 +419,7 @@ const updateFilenameFromPreset = () => {
 // Function to insert variable at cursor position
 const insertVariable = (variableKey: string) => {
   const currentTemplate = data.value.filename_template || '';
-  const inputElement = filenameTemplateInput.value;
+  const inputElement = filenameTemplateField.value?.$el.querySelector('input') as HTMLInputElement | null;
 
   // Get the actual cursor position from the input element
   let cursorPosition = currentTemplate.length; // Default to end
@@ -472,7 +447,6 @@ const insertVariable = (variableKey: string) => {
 
 const saveSettings = async () => {
   try {
-    isSaving.value = true;
 
     // Save recording settings
     emits('update', {
@@ -480,6 +454,7 @@ const saveSettings = async () => {
       filename_template: data.value.filename_template,
       filename_preset: data.value.filename_preset,
       default_quality: data.value.default_quality,
+      max_streams_per_streamer: data.value.max_streams_per_streamer,
       use_chapters: data.value.use_chapters,
       use_category_as_chapter_title: data.value.use_category_as_chapter_title,
       // Codec preferences (Migration 024)
@@ -490,8 +465,6 @@ const saveSettings = async () => {
   } catch (error) {
     console.error('Failed to save settings:', error);
     toast.error('Failed to save settings. Please try again.');
-  } finally {
-    isSaving.value = false;
   }
 };
 
@@ -499,6 +472,21 @@ const updateStreamerSetting = (streamerId: number, settings: Partial<StreamerRec
   emits('updateStreamer', streamerId, settings);
 };
 
+/* Dormant UI mutation path retained while Twitch-auth priority is disabled:
+const updateTwitchAuthPriority = (
+  streamer: StreamerRecordingSettings,
+  event: Event
+) => {
+  const input = event.target as HTMLInputElement;
+  const rawPriority = input.value.trim();
+  const priority = Number(rawPriority);
+  if (!rawPriority || !Number.isInteger(priority) || priority < -1000 || priority > 1000) {
+    input.value = String(streamer.twitch_auth_priority ?? 0);
+    return;
+  }
+  updateStreamerSetting(streamer.streamer_id, { twitch_auth_priority: priority });
+};
+*/
 const toggleAllStreamers = async (enabled: boolean) => {
   if (!props.streamerSettings) return;
 
@@ -513,8 +501,12 @@ const stopRecording = (streamerId: number) => {
 };
 
 const isActiveRecording = (streamerId: number): boolean => {
-  return props.activeRecordings.some((rec: any) => rec.streamer_id === streamerId);
+  return props.activeRecordings.some((rec) => rec.streamer_id === streamerId);
 };
+
+const recordingStatus = (recording: ActiveRecording) => (
+  toRecordingStatusSummary(recording)
+);
 
 const formatDate = (date: string) => {
   return new Date(date).toLocaleString();
@@ -526,19 +518,6 @@ const formatDuration = (seconds: number) => {
   return `${hours}h ${minutes}m`;
 };
 
-const _toggleStreamerRecording = (_streamerId: number, _enabled: boolean) => {
-  // updateStreamerSetting(streamerId, { enabled });
-};
-
-const handleCleanupPolicySaved = (policy: any) => {
-  if (props.settings) {
-    const updatedSettings = {
-      ...props.settings,
-      cleanup_policy: policy
-    };
-    emits('update', updatedSettings);
-  }
-};
 
 // Methods for per-streamer cleanup policy editor
 const openCleanupPolicyEditor = (streamer: StreamerRecordingSettings) => {
@@ -561,11 +540,10 @@ const handleStreamerPolicySaved = (_policy: any) => {
 @use '@/styles/variables' as v;
 @use '@/styles/mixins' as m;
 
-.settings-panel {
-  display: flex;
-  flex-direction: column;
-  gap: var(--spacing-7, 28px);
-}
+fieldset.tab-content { border: 0; padding: 0; margin: 0; min-width: 0; }
+.form-actions { align-items: start; }
+.form-actions > .empty-state { flex: 1 0 100%; }
+
 
 // Match the shared .settings-group look so recording blocks read as the
 // same "these belong together" containers as every other settings page
@@ -622,7 +600,6 @@ const handleStreamerPolicySaved = (_policy: any) => {
 
 /* Mobile-First-Ansatz - Basis-Styles für mobile Geräte */
 
-.settings-form,
 .active-recordings,
 .streamer-settings {
   margin-bottom: 0;
@@ -655,226 +632,21 @@ const handleStreamerPolicySaved = (_policy: any) => {
   background-color: rgba(239, 68, 68, 0.1);
 }
 
-// ============================================================================
-// CODEC SELECTION - Component specific
-// ============================================================================
 
-.codec-selection {
-  display: flex;
-  gap: v.$spacing-2;
-  flex-wrap: wrap;
-
-  label {
-    display: flex;
-    align-items: center;
-    gap: v.$spacing-2;
-    padding: v.$spacing-2 v.$spacing-3;
-    background: var(--background-card);
-    border: 2px solid var(--border-color);
-    border-radius: var(--radius-md);
-    cursor: pointer;
-    transition: v.$transition-all;
-
-    &:hover {
-      border-color: var(--primary-color);
-      background: var(--background-hover);
-    }
-
-    input[type="checkbox"] {
-      margin: 0;
-    }
-
-    &:has(input:checked) {
-      border-color: var(--primary-color);
-      background: var(--primary-bg);
-      color: var(--primary-color);
-      font-weight: v.$font-medium;
-    }
-  }
-}
-
-// ============================================================================
-// ACTIVE RECORDINGS SECTION
-// ============================================================================
-
-.active-recordings-list {
-  display: flex;
-  flex-direction: column;
-  gap: v.$spacing-4;
-}
-
-.recording-item {
-  display: flex;
-  justify-content: space-between;
+.checkbox-target {
+  display: inline-flex;
   align-items: center;
-  padding: v.$spacing-4;
-  background: var(--background-hover);
-  border: 1px solid var(--border-color);
-  border-radius: var(--radius-md);
-  transition: v.$transition-all;
-
-  &:hover {
-    border-color: var(--primary-color);
-  }
-
-  @include m.respond-below('md') {
-    flex-direction: column;
-    gap: v.$spacing-3;
-    align-items: flex-start;
-  }
+  gap: var(--spacing-2);
+  min-height: 44px;
+  cursor: pointer;
 }
 
-.recording-info {
-  flex: 1;
-
-  .streamer-name {
-    font-weight: v.$font-semibold;
-    color: var(--text-primary);
-    font-size: v.$text-base;
-  }
-
-  .recording-meta {
-    font-size: v.$text-sm;
-    color: var(--text-secondary);
-    margin-top: v.$spacing-1;
-  }
+.data-table td > input[type="checkbox"] {
+  width: 44px;
+  height: 44px;
+  cursor: pointer;
 }
 
-.recording-actions {
-  display: flex;
-  gap: v.$spacing-2;
-
-  @include m.respond-below('md') {
-    width: 100%;
-    justify-content: flex-end;
-  }
-}
-
-// ============================================================================
-// STREAMER SETTINGS TABLE
-// ============================================================================
-
-.streamer-table {
-  width: 100%;
-  border-collapse: collapse;
-
-  thead {
-    background: var(--background-hover);
-
-    th {
-      padding: v.$spacing-3;
-      text-align: left;
-      font-weight: v.$font-semibold;
-      color: var(--text-primary);
-      border-bottom: 2px solid var(--border-color);
-
-      @include m.respond-below('md') {
-        display: none;
-      }
-    }
-  }
-
-  tbody {
-    tr {
-      border-bottom: 1px solid var(--border-color);
-      transition: v.$transition-colors;
-
-      &:hover {
-        background: var(--background-hover);
-      }
-
-      @include m.respond-below('md') {
-        display: block;
-        margin-bottom: v.$spacing-4;
-        border: 1px solid var(--border-color);
-        border-radius: var(--radius-md);
-        padding: v.$spacing-3;
-      }
-    }
-
-    td {
-      padding: v.$spacing-3;
-      color: var(--text-primary);
-
-      @include m.respond-below('md') {
-        display: block;
-        text-align: right;
-        padding: v.$spacing-2 0;
-        border: none;
-
-        &:before {
-          content: attr(data-label);
-          float: left;
-          font-weight: v.$font-semibold;
-          color: var(--text-secondary);
-        }
-      }
-    }
-  }
-}
-
-// ============================================================================
-// PROXY CONFIGURATION (if present in this panel)
-// ============================================================================
-
-.proxy-configuration {
-  .proxy-info-card {
-    background: var(--info-bg-color);
-    border: 1px solid var(--info-border-color);
-    border-radius: var(--radius-md);
-    padding: v.$spacing-4;
-    margin-bottom: v.$spacing-4;
-
-    h5, h6 {
-      color: var(--text-primary);
-      margin-bottom: v.$spacing-2;
-    }
-
-    h5 {
-      font-size: v.$text-base;
-      font-weight: v.$font-semibold;
-    }
-
-    h6 {
-      font-size: v.$text-sm;
-      font-weight: v.$font-medium;
-    }
-  }
-
-  .proxy-examples-list,
-  .proxy-tips {
-    list-style: none;
-    padding: 0;
-
-    li {
-      padding: v.$spacing-2 0;
-      color: var(--text-secondary);
-      font-size: v.$text-sm;
-
-      code {
-        background: var(--background-darker);
-        padding: v.$spacing-1 v.$spacing-2;
-        border-radius: var(--radius-sm);
-        font-family: var(--font-mono);
-        font-size: v.$text-xs;
-        color: var(--primary-color);
-      }
-    }
-  }
-
-  .example-item {
-    padding: v.$spacing-3;
-    margin-bottom: v.$spacing-2;
-    background: var(--background-card);
-    border-radius: var(--radius-sm);
-
-    code {
-      display: block;
-      word-break: break-all;
-      margin-top: v.$spacing-1;
-    }
-  }
-}
 
 // ============================================================================
 // TABLE HEADER TOOLTIPS
@@ -950,20 +722,6 @@ const handleStreamerPolicySaved = (_policy: any) => {
   }
 }
 
-// ============================================================================
-// RESPONSIVE MOBILE OPTIMIZATIONS
-// ============================================================================
-
-@include m.respond-below('md') {
-  .form-actions {
-    flex-direction: column;
-    gap: v.$spacing-3;
-
-    .btn {
-      width: 100%;
-    }
-  }
-}
 
 // ============================================================================
 // VARIABLE TAGS (Filename template variables)

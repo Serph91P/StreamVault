@@ -14,6 +14,8 @@ FIX: Now sends:
 """
 
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import asyncio
+import importlib
 import logging
 from pathlib import Path
 import subprocess
@@ -24,7 +26,17 @@ from urllib.parse import urlsplit
 
 import pytest
 from app.utils import streamlink_utils
-from app.utils.streamlink_utils import get_streamlink_command
+from app.utils.streamlink_utils import (
+    get_streamlink_clip_command,
+    get_streamlink_command,
+    get_streamlink_vod_command,
+)
+
+
+def _authenticated_proxy_url(
+    scheme: str, username: str, password: str, endpoint: str
+) -> str:
+    return f"{scheme}://{username}{chr(58)}{password}{chr(64)}{endpoint}"
 
 
 def test_oauth_token_format():
@@ -94,6 +106,103 @@ def test_proxy_format():
 
 
 @pytest.mark.parametrize(
+    ("factory", "kwargs"),
+    [
+        (
+            get_streamlink_command,
+            {
+                "streamer_name": "test_streamer",
+                "quality": "best",
+                "output_path": "/tmp/recording.ts",
+            },
+        ),
+        (
+            get_streamlink_vod_command,
+            {
+                "video_id": "123456",
+                "quality": "best",
+                "output_path": "/tmp/vod.ts",
+            },
+        ),
+        (
+            get_streamlink_clip_command,
+            {
+                "clip_url": "https://clips.twitch.tv/FixtureClip",
+                "quality": "best",
+                "output_path": "/tmp/clip.ts",
+            },
+        ),
+    ],
+)
+def test_new_child_commands_use_one_effective_http_proxy(factory, kwargs):
+    proxy_url = _authenticated_proxy_url(
+        "http", "fixture-child", "fixture-value", "child.invalid:8080"
+    )
+
+    command = factory(proxy_settings={"http": proxy_url}, **kwargs)
+
+    assert [arg for arg in command if arg.startswith("--http-proxy=")] == [
+        f"--http-proxy={proxy_url}"
+    ]
+    assert "--http-proxy" not in command
+    assert not any(
+        arg == "--https-proxy" or arg.startswith("--https-proxy=") for arg in command
+    )
+
+
+def test_add_proxy_settings_replaces_existing_proxy_idempotently():
+    old_http_proxy = _authenticated_proxy_url(
+        "http", "fixture-old", "fixture-value", "old.invalid:8080"
+    )
+    old_https_proxy = _authenticated_proxy_url(
+        "https", "fixture-old", "fixture-value", "old.invalid:8443"
+    )
+    new_http_proxy = _authenticated_proxy_url(
+        "http", "fixture-new", "fixture-value", "new.invalid:8080"
+    )
+    fallback_proxy = _authenticated_proxy_url(
+        "https", "fixture-fallback", "fixture-value", "fallback.invalid:8443"
+    )
+    command = [
+        "streamlink",
+        "--http-proxy",
+        old_http_proxy,
+        f"--https-proxy={old_https_proxy}",
+        "--stream-timeout",
+        "42",
+    ]
+    proxy_settings = {
+        "http": new_http_proxy,
+        "https": fallback_proxy,
+    }
+
+    for _ in range(2):
+        command = streamlink_utils._add_proxy_settings(
+            command, proxy_settings, force_mode=False
+        )
+
+    assert [arg for arg in command if arg.startswith("--http-proxy=")] == [
+        f"--http-proxy={new_http_proxy}"
+    ]
+    assert "--http-proxy" not in command
+    assert not any(
+        arg == "--https-proxy" or arg.startswith("--https-proxy=") for arg in command
+    )
+    timeout_index = command.index("--stream-timeout")
+    assert command[timeout_index + 1] == "42"
+    for option in (
+        "--stream-segment-timeout",
+        "--stream-timeout",
+        "--stream-segmented-queue-deadline",
+        "--stream-segment-attempts",
+        "--ringbuffer-size",
+        "--hls-segment-stream-data",
+        "--hls-playlist-reload-time",
+    ):
+        assert command.count(option) == 1
+
+
+@pytest.mark.parametrize(
     ("proxy_settings", "expected_proxy"),
     [
         (
@@ -133,7 +242,9 @@ def test_proxy_probe_and_stream_info_use_one_http_proxy_argument(
         assert not any(arg.startswith("--https-proxy=") for arg in command)
 
 
-def test_proxy_diagnostics_retain_only_host_port(monkeypatch, caplog, tmp_path: Path):
+def test_proxy_command_diagnostics_do_not_log_configured_url(
+    monkeypatch, caplog, tmp_path: Path
+):
     proxy_url = (
         "https://user:password@proxy.example:8443/signed/path?token=secret#fragment"
     )
@@ -167,8 +278,10 @@ def test_proxy_diagnostics_retain_only_host_port(monkeypatch, caplog, tmp_path: 
         if "proxy" in record.getMessage().lower()
     )
     diagnostics = f"{diagnostics}\n{exc_info.value}"
-    assert "proxy.example:8443" in diagnostics
+    assert "Using HTTPS proxy via --http-proxy" in diagnostics
+    assert "HTTP proxy URL must start with" in diagnostics
     for secret in (
+        "proxy.example:8443",
         "user",
         "password",
         "signed",
@@ -223,11 +336,188 @@ def test_proxy_request_profile_uses_one_bounded_block(force_mode: bool):
     assert "--stream-segment-threads" not in cmd
 
 
+@pytest.mark.parametrize(
+    ("recording_settings", "pool_proxy", "stored_http", "stored_https", "expected"),
+    [
+        (
+            SimpleNamespace(enable_proxy=True, fallback_to_direct_connection=True),
+            _authenticated_proxy_url(
+                "http", "fixture-pool", "fixture-value", "pool.invalid:8080"
+            ),
+            _authenticated_proxy_url(
+                "http", "fixture-stored", "fixture-value", "stored.invalid:8080"
+            ),
+            _authenticated_proxy_url(
+                "https", "fixture-stored", "fixture-value", "stored.invalid:8443"
+            ),
+            _authenticated_proxy_url(
+                "http", "fixture-pool", "fixture-value", "pool.invalid:8080"
+            ),
+        ),
+        (
+            SimpleNamespace(enable_proxy=True, fallback_to_direct_connection=True),
+            None,
+            _authenticated_proxy_url(
+                "http", "fixture-stored", "fixture-value", "stored.invalid:8080"
+            ),
+            _authenticated_proxy_url(
+                "https", "fixture-stored", "fixture-value", "stored.invalid:8443"
+            ),
+            None,
+        ),
+        (
+            SimpleNamespace(enable_proxy=False, fallback_to_direct_connection=True),
+            None,
+            _authenticated_proxy_url(
+                "http", "fixture-stored", "fixture-value", "stored.invalid:8080"
+            ),
+            _authenticated_proxy_url(
+                "https", "fixture-stored", "fixture-value", "stored.invalid:8443"
+            ),
+            _authenticated_proxy_url(
+                "http", "fixture-stored", "fixture-value", "stored.invalid:8080"
+            ),
+        ),
+        (
+            None,
+            None,
+            None,
+            _authenticated_proxy_url(
+                "https", "fixture-stored", "fixture-value", "stored.invalid:8443"
+            ),
+            _authenticated_proxy_url(
+                "https", "fixture-stored", "fixture-value", "stored.invalid:8443"
+            ),
+        ),
+    ],
+)
+def test_recording_new_child_selects_pool_or_stored_proxy(
+    monkeypatch,
+    recording_settings,
+    pool_proxy,
+    stored_http,
+    stored_https,
+    expected,
+):
+    from app import database
+    from app.models import GlobalSettings, RecordingSettings, StreamerRecordingSettings
+    from app.services.notifications import external_notification_service
+    from app.services.proxy import proxy_health_service as proxy_health_module
+    from app.services.system import twitch_token_service
+
+    process_manager_module = importlib.import_module(
+        "app.services.recording.process_manager"
+    )
+    global_settings = SimpleNamespace(
+        http_proxy=stored_http,
+        https_proxy=stored_https,
+        supported_codecs="h264",
+    )
+    original_settings = vars(global_settings).copy()
+
+    class Query:
+        def __init__(self, model):
+            self.model = model
+
+        def filter(self, *_args):
+            return self
+
+        def first(self):
+            if self.model is RecordingSettings:
+                return recording_settings
+            if self.model is GlobalSettings:
+                return global_settings
+            if self.model is StreamerRecordingSettings:
+                return None
+            raise AssertionError(f"Unexpected model query: {self.model}")
+
+    class Database:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def query(self, model):
+            return Query(model)
+
+    class TokenService:
+        def __init__(self, _db):
+            pass
+
+        async def resolve_recording_token(self):
+            return SimpleNamespace(token=None, source=None, stored_version=None)
+
+    class NotificationService:
+        async def send_recording_notification(self, **_kwargs):
+            return None
+
+    class Process:
+        returncode = None
+        pid = 123
+
+    pool_calls = 0
+
+    async def get_best_proxy():
+        nonlocal pool_calls
+        pool_calls += 1
+        return pool_proxy
+
+    commands = []
+
+    async def create_subprocess_exec(*command, **_kwargs):
+        commands.append(list(command))
+        return Process()
+
+    async def immediate_sleep(_delay):
+        return None
+
+    monkeypatch.setattr(database, "SessionLocal", Database)
+    monkeypatch.setattr(twitch_token_service, "TwitchTokenService", TokenService)
+    monkeypatch.setattr(proxy_health_module, "get_best_proxy", get_best_proxy)
+    monkeypatch.setattr(
+        external_notification_service,
+        "ExternalNotificationService",
+        NotificationService,
+    )
+    monkeypatch.setattr(
+        process_manager_module.asyncio,
+        "create_subprocess_exec",
+        create_subprocess_exec,
+    )
+    monkeypatch.setattr(process_manager_module.asyncio, "sleep", immediate_sleep)
+
+    manager = object.__new__(process_manager_module.ProcessManager)
+    manager.logging_service = None
+    manager.active_processes = {}
+    manager.long_stream_processes = {}
+    manager.lock = asyncio.Lock()
+    manager._track_segment_completion = lambda _process: None
+    stream = SimpleNamespace(
+        id=7,
+        streamer_id=11,
+        streamer=SimpleNamespace(username="streamer"),
+        title="fixture title",
+        category_name="fixture category",
+    )
+    segment_info = {"segment_count": 1, "total_segments": []}
+
+    asyncio.run(manager._start_segment(stream, "/tmp/segment.ts", "best", segment_info))
+
+    proxy_args = [arg for arg in commands[0] if arg.startswith("--http-proxy=")]
+    assert proxy_args == ([f"--http-proxy={expected}"] if expected else [])
+    assert not any(arg.startswith("--https-proxy=") for arg in commands[0])
+    assert pool_calls == (
+        1 if recording_settings and recording_settings.enable_proxy else 0
+    )
+    assert vars(global_settings) == original_settings
+
+
 def test_streamlink_840_segment_attempts_cap_http_requests(monkeypatch):
     streamlink = pytest.importorskip("streamlink")
     hls = pytest.importorskip("streamlink.stream.hls")
     streamlink_http = pytest.importorskip("streamlink.session.http")
-    assert streamlink.__version__ == "8.4.0"
+    assert streamlink.__version__ == "8.6.3"
 
     cmd = get_streamlink_command(
         streamer_name="test_streamer",
@@ -312,7 +602,7 @@ def test_streamlink_840_retry_max_caps_missing_stream_resolution_attempts(
     streamlink = pytest.importorskip("streamlink")
     streamlink_cli = pytest.importorskip("streamlink_cli.main")
     plugin_module = pytest.importorskip("streamlink.plugin")
-    assert streamlink.__version__ == "8.4.0"
+    assert streamlink.__version__ == "8.6.3"
 
     with patch("pathlib.Path.exists", return_value=True):
         from app.services.system.streamlink_config_service import (
@@ -410,26 +700,8 @@ def test_generated_config_uses_bounded_central_request_profile(tmp_path: Path):
     } <= config_lines
 
 
-@pytest.mark.parametrize(
-    ("http_proxy", "https_proxy", "expected_proxy"),
-    [
-        (
-            "http://preferred.example.com:8080",
-            "https://fallback.example.com:8443",
-            "http-proxy=http://preferred.example.com:8080",
-        ),
-        (
-            None,
-            "https://fallback.example.com:8443",
-            "http-proxy=https://fallback.example.com:8443",
-        ),
-    ],
-)
-def test_generated_config_selects_one_http_proxy(
+def test_generated_config_replaces_legacy_credentials_with_static_options(
     tmp_path: Path,
-    http_proxy: str | None,
-    https_proxy: str,
-    expected_proxy: str,
 ):
     with patch("pathlib.Path.exists", return_value=True):
         from app.services.system.streamlink_config_service import (
@@ -439,18 +711,67 @@ def test_generated_config_selects_one_http_proxy(
     service = StreamlinkConfigService.__new__(StreamlinkConfigService)
     service.config_dir = tmp_path
     service.twitch_config_path = tmp_path / "config.twitch"
-
-    assert service.generate_twitch_config(
-        http_proxy=http_proxy,
-        https_proxy=https_proxy,
+    old_http_proxy = _authenticated_proxy_url(
+        "http", "fixture-old", "fixture-old-value", "proxy.invalid:8080"
+    )
+    old_https_proxy = _authenticated_proxy_url(
+        "https", "fixture-old", "fixture-old-value", "proxy.invalid:8443"
+    )
+    current_http_proxy = _authenticated_proxy_url(
+        "http", "fixture-current", "fixture-value", "proxy.invalid:8080/path"
+    )
+    fallback_proxy = _authenticated_proxy_url(
+        "https", "fixture-fallback", "fixture-value", "proxy.invalid:8443"
+    )
+    service.twitch_config_path.write_text(
+        f"http-proxy={old_http_proxy}\n"
+        f"https-proxy={old_https_proxy}\n"
+        "twitch-api-header=Authorization=OAuth fixture-old-oauth\n"
     )
 
-    proxy_lines = [
-        line
-        for line in service.twitch_config_path.read_text().splitlines()
-        if line.startswith(("http-proxy=", "https-proxy="))
-    ]
-    assert proxy_lines == [expected_proxy]
+    assert service.generate_twitch_config(
+        oauth_token="fixture-current-oauth",
+        http_proxy=current_http_proxy,
+        https_proxy=fallback_proxy,
+    )
+
+    config = service.twitch_config_path.read_text()
+    assert "http-proxy" not in config
+    assert "https-proxy" not in config
+    assert "twitch-api-header=" not in config
+    assert "fixture-old" not in config
+    assert "fixture-current" not in config
+    assert "fixture-fallback" not in config
+    assert "fixture-value" not in config
+
+
+def test_generated_anonymous_config_cannot_inherit_static_authentication(
+    tmp_path: Path,
+):
+    with patch("pathlib.Path.exists", return_value=True):
+        from app.services.system.streamlink_config_service import (
+            StreamlinkConfigService,
+        )
+
+    service = StreamlinkConfigService.__new__(StreamlinkConfigService)
+    service.config_dir = tmp_path
+    service.twitch_config_path = tmp_path / "config.twitch"
+    anonymous_path = tmp_path / "config.twitch-anonymous"
+    anonymous_path.write_text(
+        "twitch-api-header=Authorization=OAuth stale-secret\n"
+        "twitch-supported-codecs=av1,h265,h264\n"
+    )
+
+    assert service.generate_twitch_config(oauth_token="current-secret")
+
+    config = anonymous_path.read_text()
+    assert not any(
+        line.startswith("twitch-api-header=") for line in config.splitlines()
+    )
+    assert "stale-secret" not in config
+    assert "current-secret" not in config
+    assert "twitch-supported-codecs=h264" in config
+    assert "retry-streams=10" in config
 
 
 def test_no_space_in_critical_arguments():
@@ -513,6 +834,36 @@ def test_command_structure():
     output_idx = cmd.index("-o") if "-o" in cmd else None
     if output_idx:
         assert cmd[output_idx + 1] == "/tmp/test.ts"
+
+
+def test_streamlink_children_do_not_receive_logfile_arguments():
+    commands = [
+        get_streamlink_command("test_streamer", "best", "/tmp/test.ts"),
+        get_streamlink_vod_command("123456", "best", "/tmp/vod.ts"),
+        get_streamlink_clip_command(
+            "https://clips.twitch.tv/FixtureClip", "best", "/tmp/clip.ts"
+        ),
+    ]
+
+    assert all("--logfile" not in command for command in commands)
+    assert all(not any("streamlink_" in arg for arg in command) for command in commands)
+
+
+def test_closed_world_streamlink_sinks_use_shared_boundary():
+    root = Path(__file__).parents[1]
+    logging_source = (root / "app/services/system/logging_service.py").read_text()
+    command_source = (root / "app/utils/streamlink_utils.py").read_text()
+    streamlink_sinks = logging_source[
+        logging_source.index("    def log_streamlink_output(") : logging_source.index(
+            "    def log_ffmpeg_start("
+        )
+    ]
+
+    assert logging_source.count("sanitize_streamlink_output(") >= 3
+    assert "stdout_text}" not in streamlink_sinks
+    assert "stderr_text}" not in streamlink_sinks
+    assert "{error_message}" not in streamlink_sinks
+    assert "--logfile" not in command_source
 
 
 if __name__ == "__main__":

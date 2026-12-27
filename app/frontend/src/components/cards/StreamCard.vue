@@ -1,48 +1,65 @@
 <template>
-  <GlassCard
+  <SurfaceCard
+    tag="article"
     variant="subtle"
-    hoverable
+    :padding="false"
     class="stream-card"
     :class="{
-      'is-expanded': isExpanded,
-      'is-recording': isRecording
+      'is-expanded': isExpanded
     }"
   >
     <div class="stream-card-content">
       <!-- Compact View (Always Visible) -->
-      <div class="stream-compact" @click="toggleExpand">
-        <!-- Stream Title -->
-        <h3 class="stream-title">
-          {{ stream.title || 'Untitled Stream' }}
-        </h3>
-
-        <!-- Category Badge -->
-        <div v-if="stream.category_name" class="category-badge">
-          <svg class="icon">
-            <use href="#icon-gamepad" />
-          </svg>
-          {{ stream.category_name }}
+      <div class="stream-compact">
+        <div class="stream-summary">
+          <h3 class="stream-title">
+            {{ stream.title || 'Untitled Stream' }}
+          </h3>
+          <div class="stream-meta">
+            <time class="stream-start" :datetime="stream.started_at || undefined">
+              {{ formatDateShort(stream.started_at) }}
+            </time>
+            <span class="meta-separator" aria-hidden="true">&middot;</span>
+            <span class="stream-duration">{{ formatDuration(stream.started_at, stream.ended_at) }}</span>
+            <template v-if="stream.category_name">
+              <span class="meta-separator" aria-hidden="true">&middot;</span>
+              <span class="category-badge">
+                <svg class="icon" aria-hidden="true">
+                  <use href="#icon-gamepad" />
+                </svg>
+                {{ stream.category_name }}
+              </span>
+            </template>
+          </div>
         </div>
 
-        <!-- Recording Status Badge (Pulsing if recording) -->
-        <StatusBadge
-          v-if="isRecording"
-          class="stream-recording-badge"
-          tone="recording"
-          size="sm"
-          dot
-          pulse
-          aria-label="Stream status: recording"
-        >
-          RECORDING
-        </StatusBadge>
+        <div class="stream-status" :aria-label="statusSummary">
+          <StatusBadge
+            class="stream-lifecycle"
+            :tone="isLive ? 'live' : 'neutral'"
+            size="sm"
+            :dot="isLive"
+            :pulse="isLive"
+            :uppercase="false"
+          >
+            {{ isLive ? 'In progress' : 'Ended' }}
+          </StatusBadge>
+          <span class="stream-recording-availability">
+            {{ hasRecording ? 'Recording available' : 'Recording unavailable' }}
+          </span>
+        </div>
 
         <!-- Expand Icon -->
         <button
           class="expand-btn"
           :class="{ rotated: isExpanded }"
           :aria-label="isExpanded ? 'Collapse stream details' : 'Expand stream details'"
-          @click.stop="toggleExpand"
+          :aria-expanded="isExpanded"
+          :aria-controls="detailsId"
+          type="button"
+          @click="toggleExpand"
+          @keydown.enter.stop
+          @keydown.space.stop
         >
           <svg class="icon">
             <use href="#icon-chevron-down" />
@@ -52,7 +69,13 @@
 
       <!-- Expanded View (Collapsible) -->
       <transition name="expand">
-        <div v-if="isExpanded" class="stream-expanded">
+        <div
+          v-if="isExpanded"
+          :id="detailsId"
+          class="stream-expanded"
+          role="region"
+          :aria-label="`Details for ${stream.title || 'Untitled Stream'}`"
+        >
           <!-- Stream Information Panel -->
           <div class="info-panel">
             <h4 class="panel-title">Stream Information</h4>
@@ -127,11 +150,11 @@
             </div>
           </div>
 
-          <!-- Watch Button (if recording finished) -->
           <button
-            v-if="hasRecording && !isRecording"
+            v-if="hasRecording && !isLive"
             @click.stop="handleWatch"
             class="btn-watch"
+            type="button"
           >
             <svg class="icon">
               <use href="#icon-play" />
@@ -139,20 +162,20 @@
             Watch Recording
           </button>
 
-          <div class="expanded-actions" aria-label="Stream actions">
-            <button v-if="isRecording || isLive" @click.stop="handleWatchLive" class="action-item">
+          <div class="expanded-actions" role="group" aria-label="Stream actions">
+            <button v-if="isLive" @click.stop="handleWatchLive" class="action-item" type="button">
               <svg class="icon">
                 <use href="#icon-external-link" />
               </svg>
               Watch Live
             </button>
-            <button v-if="!isRecording && isLive" @click.stop="handleForceRecord" class="action-item">
+            <button v-if="isLive" @click.stop="handleForceRecord" class="action-item" type="button">
               <svg class="icon">
                 <use href="#icon-video" />
               </svg>
               Force Record
             </button>
-            <button @click.stop="handleDelete" class="action-item action-danger">
+            <button @click.stop="handleDelete" class="action-item action-danger" type="button">
               <svg class="icon">
                 <use href="#icon-trash" />
               </svg>
@@ -162,56 +185,47 @@
         </div>
       </transition>
     </div>
-  </GlassCard>
+  </SurfaceCard>
 </template>
 
 <script setup lang="ts">
-import { ref, computed } from 'vue'
+import { computed, ref, useId } from 'vue'
+import { formatRecordingDuration as formatDuration } from '@/utils/recordingDuration'
+import type { Stream, StreamEvent } from '@/types/streams'
 import StatusBadge from '@/components/base/StatusBadge.vue'
-import GlassCard from './GlassCard.vue'
-
-interface StreamEvent {
-  id: number
-  event_type: string
-  title?: string
-  category_name?: string
-  language?: string
-  timestamp?: string
-}
-
-interface Stream {
-  id: number
-  streamer_id: number
-  started_at?: string
-  ended_at?: string
-  title?: string
-  category_name?: string
-  language?: string
-  twitch_stream_id?: string
-  recording_path?: string
-  episode_number?: number
-  events?: StreamEvent[]
-  is_recording?: boolean
-  is_live?: boolean
-}
+import SurfaceCard from './SurfaceCard.vue'
 
 interface Props {
   stream: Stream
+  expanded?: boolean
 }
 
-const props = defineProps<Props>()
+const props = withDefaults(defineProps<Props>(), { expanded: undefined })
 const emit = defineEmits<{
+  'update:expanded': [expanded: boolean]
   'watch-live': [stream: Stream]
   'force-record': [stream: Stream]
   watch: [stream: Stream]
   delete: [stream: Stream]
 }>()
 
-const isExpanded = ref(false)
+const localExpanded = ref(false)
+const isExpanded = computed({
+  get: () => props.expanded ?? localExpanded.value,
+  set: (expanded: boolean) => {
+    if (props.expanded === undefined) localExpanded.value = expanded
+    emit('update:expanded', expanded)
+  },
+})
+const detailsId = useId()
 
-const isRecording = computed(() => props.stream.is_recording || false)
-const isLive = computed(() => props.stream.is_live || false)
-const hasRecording = computed(() => !!props.stream.recording_path)
+const isLive = computed(() => props.stream.ended_at == null)
+const hasRecording = computed(() => Boolean(props.stream.recording_path?.trim()))
+const statusSummary = computed(() => {
+  const lifecycle = isLive.value ? 'in progress' : 'ended'
+  const availability = hasRecording.value ? 'recording available' : 'recording unavailable'
+  return `Stream ${lifecycle}, ${availability}`
+})
 
 // Filter category change events
 const categoryEvents = computed(() => {
@@ -226,24 +240,8 @@ function toggleExpand() {
   isExpanded.value = !isExpanded.value
 }
 
-function formatDuration(start?: string, end?: string) {
-  if (!start) return '-'
 
-  const startDate = new Date(start)
-  const endDate = end ? new Date(end) : new Date()
-
-  const diffMs = endDate.getTime() - startDate.getTime()
-  const diffMins = Math.floor(diffMs / 60000)
-  const hours = Math.floor(diffMins / 60)
-  const mins = diffMins % 60
-
-  if (hours > 0) {
-    return `${hours}h ${mins}m`
-  }
-  return `${mins}m`
-}
-
-function formatDate(dateStr?: string) {
+function formatDate(dateStr: string | null) {
   if (!dateStr) return '-'
 
   const date = new Date(dateStr)
@@ -256,30 +254,21 @@ function formatDate(dateStr?: string) {
   })
 }
 
+function formatDateShort(dateStr: string | null) {
+  if (!dateStr) return 'Start unavailable'
+
+  return new Date(dateStr).toLocaleDateString('en-US', {
+    month: 'short',
+    day: 'numeric',
+    year: 'numeric',
+  })
+}
+
 function formatEventDuration(event: StreamEvent, index: number) {
   if (!event.timestamp) return ''
 
-  const eventDate = new Date(event.timestamp)
   const nextEvent = categoryEvents.value[index + 1]
-
-  let endDate: Date
-  if (nextEvent && nextEvent.timestamp) {
-    endDate = new Date(nextEvent.timestamp)
-  } else if (props.stream.ended_at) {
-    endDate = new Date(props.stream.ended_at)
-  } else {
-    endDate = new Date()
-  }
-
-  const diffMs = endDate.getTime() - eventDate.getTime()
-  const diffMins = Math.floor(diffMs / 60000)
-  const hours = Math.floor(diffMins / 60)
-  const mins = diffMins % 60
-
-  if (hours > 0) {
-    return `${hours}h ${mins}m`
-  }
-  return `${mins}m`
+  return formatDuration(event.timestamp, nextEvent?.timestamp || props.stream.ended_at)
 }
 
 function handleWatchLive() {
@@ -304,21 +293,11 @@ function handleDelete() {
 @use '@/styles/mixins' as m;
 
 .stream-card {
-  :deep(.glass-card-content) {
+  touch-action: pan-y;
+
+  :deep(.surface-card-body) {
     padding: 0;
     overflow: hidden;
-  }
-
-  // Pulsing ring on a pseudo-element animating only opacity/transform
-  // (compositor-friendly) instead of a per-frame box-shadow repaint.
-  &.is-recording::after {
-    content: '';
-    position: absolute;
-    inset: 0;
-    border: 2px solid rgba(239, 68, 68, 0.7);
-    border-radius: var(--radius-xl);
-    pointer-events: none;
-    animation: pulse-recording 2s ease-in-out infinite;
   }
 
   &.actions-open {
@@ -331,32 +310,55 @@ function handleDelete() {
   display: flex;
   flex-direction: column;
   position: relative;
+  touch-action: pan-y;
 }
 
 /* Compact View */
 .stream-compact {
+  min-height: 72px;
   padding: var(--spacing-4);
   display: grid;
-  grid-template-columns: minmax(0, 1fr) auto auto auto;
+  grid-template-columns: minmax(0, 1fr) auto 48px;
   align-items: center;
   gap: var(--spacing-3);
-  cursor: pointer;
-  transition: background v.$duration-200 v.$ease-out;
+  touch-action: pan-y;
+}
 
-  &:hover {
-    background: rgba(var(--primary-500-rgb), 0.05);
-  }
+.stream-summary {
+  min-width: 0;
 }
 
 .stream-title {
-  flex: 1;
   font-size: var(--text-lg);
   font-weight: v.$font-semibold;
   color: var(--text-primary);
   margin: 0;
   overflow: hidden;
-  text-overflow: ellipsis;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
+  line-height: 1.25;
+}
+
+.stream-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--spacing-1);
+  min-width: 0;
+  margin-top: var(--spacing-1);
+  color: var(--text-secondary);
+  font-size: var(--text-xs);
+}
+
+.stream-start,
+.stream-duration {
   white-space: nowrap;
+}
+
+.meta-separator {
+  color: var(--text-tertiary);
 }
 
 .category-badge {
@@ -364,12 +366,7 @@ function handleDelete() {
   align-items: center;
   gap: var(--spacing-1);
   max-width: 220px;
-  padding: var(--spacing-1) var(--spacing-2);
-  background: rgba(var(--primary-500-rgb), 0.1);
-  border: 1px solid rgba(var(--primary-500-rgb), 0.22);
-  border-radius: var(--radius-sm);
-  font-size: var(--text-sm);
-  color: var(--primary-color);
+  color: var(--text-secondary);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -382,9 +379,23 @@ function handleDelete() {
   }
 }
 
+.stream-status {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: var(--spacing-1);
+  flex-shrink: 0;
+}
+
+.stream-recording-availability {
+  color: var(--text-secondary);
+  font-size: var(--text-xs);
+  white-space: nowrap;
+}
+
 .expand-btn {
-  width: 32px;
-  height: 32px;
+  width: 48px;
+  height: 48px;
   padding: 0;
   background: transparent;
   border: 1px solid var(--border-color);
@@ -412,7 +423,7 @@ function handleDelete() {
     border-color: var(--primary-color);
 
     .icon {
-      stroke: var(--primary-color);
+      stroke: var(--sv-sem-action-foreground);
     }
   }
 }
@@ -424,6 +435,7 @@ function handleDelete() {
   flex-direction: column;
   gap: var(--spacing-4);
   padding-top: var(--spacing-4);
+  border-top: 1px solid var(--sv-sem-border-default);
 }
 
 .expand-enter-active,
@@ -449,9 +461,7 @@ function handleDelete() {
 /* Info Panel */
 .info-panel,
 .categories-panel {
-  background: rgba(var(--background-darker-rgb), 0.5);
-  border-radius: var(--radius-md);
-  padding: var(--spacing-3);
+  padding: 0;
 }
 
 .panel-title {
@@ -478,7 +488,7 @@ function handleDelete() {
 .info-icon {
   width: 18px;
   height: 18px;
-  stroke: var(--primary-color);
+  stroke: var(--sv-sem-action-foreground);
   fill: none;
   flex-shrink: 0;
   margin-top: 2px;
@@ -518,9 +528,7 @@ function handleDelete() {
   align-items: center;
   gap: var(--spacing-2);
   padding: var(--spacing-2);
-  background: rgba(var(--primary-500-rgb), 0.05);
-  border-radius: var(--radius-sm);
-  border-left: 3px solid var(--primary-color);
+  border-left: 2px solid var(--sv-sem-border-default);
 }
 
 .category-icon {
@@ -529,14 +537,14 @@ function handleDelete() {
   display: flex;
   align-items: center;
   justify-content: center;
-  background: rgba(var(--primary-500-rgb), 0.1);
+  background: var(--sv-sem-surface-raised);
   border-radius: var(--radius-sm);
   flex-shrink: 0;
 
   .icon {
     width: 18px;
     height: 18px;
-    stroke: var(--primary-color);
+    stroke: var(--sv-sem-action-foreground);
     fill: none;
   }
 }
@@ -567,8 +575,9 @@ function handleDelete() {
   align-items: center;
   justify-content: center;
   gap: var(--spacing-2);
+  min-height: 44px;
   padding: var(--spacing-3) var(--spacing-4);
-  background: var(--primary-color);
+  background: var(--sv-sem-action-primary);
   border: none;
   border-radius: var(--radius-md);
   font-size: var(--text-base);
@@ -585,14 +594,9 @@ function handleDelete() {
   }
 
   &:hover {
-    background: var(--primary-600);
-    transform: translateY(-2px);
-    box-shadow: var(--shadow-md);
+    background: var(--sv-sem-action-primary-hover);
   }
 
-  &:active {
-    transform: translateY(0);
-  }
 }
 
 .expanded-actions {
@@ -604,7 +608,7 @@ function handleDelete() {
 
 .expanded-actions .action-item {
   width: auto;
-  min-height: 40px;
+  min-height: 44px;
   border: 1px solid var(--border-color);
   background: var(--background-darker);
 }
@@ -646,78 +650,33 @@ function handleDelete() {
   }
 }
 
-/* Animations */
-@keyframes pulse-live {
-  0%,
-  100% {
-    opacity: 1;
-    transform: scale(1);
-  }
-  50% {
-    opacity: 0.7;
-    transform: scale(1.2);
-  }
-}
-
-@keyframes pulse-recording {
-  0% {
-    opacity: 0.9;
-    transform: scale(1);
-  }
-  50% {
-    opacity: 0;
-    transform: scale(1.025);
-  }
-  100% {
-    opacity: 0;
-    transform: scale(1);
-  }
-}
-
 /* Mobile Responsive */
 @include m.respond-below('sm') {
   .stream-compact {
+    min-height: 80px;
+    grid-template-columns: minmax(0, 1fr) 48px;
+    padding: var(--spacing-3);
+  }
+
+  .expand-btn {
+    grid-column: 2;
+    grid-row: 1;
+  }
+
+  .stream-status {
+    grid-column: 1 / -1;
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
     flex-wrap: wrap;
-    cursor: pointer;  /* Make entire area tappable */
-    transition: background-color v.$duration-200 v.$ease-out;
-    border-radius: var(--radius-md);
-    margin: calc(-1 * var(--spacing-2));
-    padding: var(--spacing-2);
-
-    /* Add subtle indicator that card is expandable */
-    &::after {
-      content: 'Tap to expand';
-      display: block;
-      flex-basis: 100%;
-      font-size: var(--text-xs);
-      color: var(--text-muted);
-      text-align: center;
-      margin-top: var(--spacing-2);
-      opacity: 0.6;
-    }
-
-    /* Visual feedback on touch - shows user it's tappable */
-    &:active {
-      background: rgba(var(--primary-500-rgb), 0.15);
-    }
   }
 
-  /* Hide hint when expanded */
-  .stream-card.is-expanded .stream-compact::after {
-    display: none;
-  }
-
-  .stream-title {
-    flex-basis: 100%;
+  .stream-recording-availability {
+    white-space: normal;
   }
 
   .info-grid {
     grid-template-columns: 1fr;
-  }
-
-  /* Hide expand button on mobile - card tap expands instead */
-  .expand-btn {
-    display: none;
   }
 }
 </style>

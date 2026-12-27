@@ -7,54 +7,98 @@
     "dev": "vite",
     "dev:mock": "VITE_USE_MOCK_DATA=true vite",
     "dev:live": "VITE_USE_MOCK_DATA=false vite",
-    "build": "run-p type-check \"build-only {@}\" --",
+    "build": "npm run type-check && npm run build-only",
     "preview": "vite preview",
     "build-only": "vite build",
-    "type-check": "vue-tsc --build",
-    "lint": "eslint . --fix",
+    "type-check": "vue-tsc --noEmit -p tsconfig.json && tsc --noEmit -p tsconfig.node.json",
+    "lint:check": "eslint . --max-warnings 167",
+    "test:build-output": "node scripts/check-build-output.mjs",
+    "test:precache-integrity": "node scripts/check-precache-integrity.mjs",
+    "test:ux06-loading": "node scripts/check-ux06-loading.mjs",
+    "test:output-budgets": "node scripts/check-output-budgets.mjs --budget scripts/build-output-budgets.json",
+    "test:foundation-gates": "vitest run scripts/__tests__/foundation-gates.spec.ts scripts/__tests__/build-artifact-provenance.spec.ts scripts/__tests__/output-budgets.spec.ts tests/unit/gateEvidence.spec.ts src/components/base/__tests__",
+    "test:foundation-browser": "playwright test --config tests/fixtures/foundation.playwright.config.ts",
+    "test:foundation-capture-integration": "node scripts/test-foundation-evidence-flow.mjs",
+    "capture:foundation-evidence": "node scripts/package-foundation-evidence.mjs",
+    "inventory": "node scripts/inventory-frontend.mjs",
+    "test:unit": "vitest run",
+    "test:e2e": "playwright test",
+    "test:baseline": "playwright test tests/e2e/frontend-baseline.spec.ts",
+    "test:performance": "VITE_USE_MOCK_DATA=true npm run build && NODE_OPTIONS=--max-old-space-size=1400 VITE_USE_MOCK_DATA=true node scripts/collect-lighthouse-baseline.mjs",
+    "test:a11y": "playwright test tests/e2e/frontend-baseline.spec.ts --grep 'a11y tree'",
+    "test:touch-targets": "playwright test tests/e2e/frontend-baseline.spec.ts --grep 'viewport matrix'",
+    "lint": "npm run lint:check",
     "lint:tokens": "node scripts/check-design-tokens.cjs",
+    "generate:responsive": "node scripts/generate-responsive-tokens.mjs",
+    "check:responsive": "node scripts/generate-responsive-tokens.mjs --check",
+    "generate:foundation": "node scripts/generate-responsive-tokens.mjs",
+    "check:foundation": "node scripts/generate-responsive-tokens.mjs --check",
     "format": "prettier --write src/",
     "update-browsers": "npx update-browserslist-db@latest"
   },
   "dependencies": {
-    "@vueuse/core": "^14.4.0",
-    "hls.js": "^1.7.1",
-    "pinia": "^4.0.3",
-    "vue": "^3.5.41",
-    "vue-router": "^5.2.0"
+    "@vueuse/core": "^15.1.0",
+    "hls.js": "^1.7.5",
+    "pinia": "^4.1.1",
+    "vue": "^3.5.48",
+    "vue-router": "^5.7.6"
   },
   "devDependencies": {
-    "@tsconfig/node24": "^24.0.5",
-    "@types/node": "^26.2.0",
-    "@vitejs/plugin-vue": "^6.0.8",
+    "@playwright/test": "^1.66.1",
+    "@swc/core": "1.16.32",
+    "@tsconfig/node24": "^24.0.6",
+    "@types/node": "^26.6.12",
+    "@vitejs/plugin-vue": "^6.1.2",
     "@vue/eslint-config-prettier": "^10.2.0",
-    "@vue/eslint-config-typescript": "^14.9.0",
+    "@vue/test-utils": "^2.6.0",
     "@vue/tsconfig": "^0.9.1",
-    "axe-core": "^4.13.0",
-    "esbuild": "^0.28.2",
-    "eslint": "^10.8.1",
-    "eslint-plugin-vue": "^10.10.0",
-    "npm-run-all2": "^9.0.3",
+    "axe-core": "^4.14.1",
+    "eslint": "^10.17.0",
+    "eslint-plugin-vue": "^10.14.0",
+    "jsdom": "^31.3.0",
+    "lighthouse": "13.9.1",
+    "npm-run-all2": "^9.1.0",
     "playwright": "^1.62.1",
-    "prettier": "^3.9.6",
-    "sass": "^1.103.1",
+    "prettier": "^3.10.3",
+    "rolldown": "1.5.1",
+    "sass": "^1.109.0",
     "typescript": "~6.0.3",
-    "vite": "^8.2.2",
-    "vite-plugin-pwa": "^1.3.0",
-    "vite-plugin-vue-devtools": "^8.2.1",
-    "vue-tsc": "^3.3.11"
+    "typescript-eslint": "^8.77.0",
+    "vite": "^8.4.5",
+    "vite-plugin-pwa": "^2.0.0",
+    "vitest": "^5.1.2",
+    "vue-eslint-parser": "^10.5.1",
+    "vue-tsc": "^3.4.4"
   },
   "overrides": {
-    "serialize-javascript": "^7.0.3",
     "vite-plugin-pwa": {
       "vite": "$vite"
     },
     "@babel/core": "7.29.7",
-    "fast-uri": "3.1.5",
+    "browserslist": "4.28.8",
+    "@humanfs/node": "0.16.8",
     "immutable": "5.1.9",
-    "shell-quote": "1.10.0",
-    "brace-expansion@5": "5.0.9",
+    "shell-quote": "1.12.0",
+    "brace-expansion@5": "5.0.12",
+    "source-map-js": "1.2.2",
     "nanoid": "3.3.18",
-    "jake": "12.10.1"
+    "jake": "12.10.1",
+    "workbox-build": {
+      "glob": "14.0.6"
+    },
+    "js-beautify": {
+      "glob": "14.0.6"
+    },
+    "editorconfig": {
+      "minimatch": "11.0.10"
+    },
+    "filelist": {
+      "minimatch": "11.0.10"
+    },
+    "semver@6": "6.3.2",
+    "semver@7": "7.8.6"
+  },
+  "allowScripts": {
+    "@parcel/watcher@2.5.6": true
   }
 }

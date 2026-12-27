@@ -4,6 +4,8 @@
       title="Admin"
       icon="settings"
       subtitle="Monitor system health, services, connections, and background jobs."
+      back-to="/system"
+      back-label="Back to System"
     >
       <template #status>
         <span class="diag-status" :class="diagStatusClass">
@@ -28,7 +30,7 @@ const diagStatusLabel = 'Admin tools'
 @use '@/styles/mixins' as m;
 
 .admin-view {
-  min-height: 100vh;
+  min-height: 0;
   background: var(--color-background);
   color: var(--color-text);
 }
@@ -57,7 +59,7 @@ const diagStatusLabel = 'Admin tools'
 }
 
 .status-healthy {
-  color: var(--success-color);
+  color: var(--text-primary);
   border-color: var(--success-color);
 
   .diag-dot {
@@ -66,7 +68,7 @@ const diagStatusLabel = 'Admin tools'
 }
 
 .status-warning {
-  color: var(--warning-color);
+  color: var(--text-primary);
   border-color: var(--warning-color);
 
   .diag-dot {
