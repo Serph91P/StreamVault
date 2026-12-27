@@ -531,14 +531,91 @@ StreamVault uses a background task queue for post-processing:
 
 ### Database Backups
 
-Backup your database regularly to prevent data loss:
+#### 1. Take a private pre-upgrade backup
+
+Use Bash and GNU coreutils on the Docker host. `app` and `db` are the **Compose service names** in the shipped files; use your actual service names if you renamed them. Set `SOURCE_PROJECT`, `SOURCE_COMPOSE_FILE`, `SOURCE_ENV_FILE` and `SOURCE_DB` to the verified source project, absolute Compose and environment file paths, and configured database name (not a connection string). Set `DB_ROLE` to the configured PostgreSQL bootstrap role (`POSTGRES_USER` in the shipped files), not a guessed login. The commands use the stock PostgreSQL container's local socket. If local authentication requires a password, use the container's existing private PostgreSQL credential configuration; never put passwords in the commands or paste the resolved Compose environment into logs.
+
+Verify the running `db` service's data-volume mount belongs to the source before stopping anything. Record its PostgreSQL **Database system identifier** as `SOURCE_CLUSTER_ID`: in that verified container, run `LC_ALL=C pg_controldata "$PGDATA"` and read the named field. Set `BACKUP_ROOT` to an existing absolute path owned by you, mode `0700`, with no inherited/default ACLs granting other users access. Stop all other writers (external workers, jobs and direct clients) and keep them stopped; the block stops the source `app` before dumping. Keep the original data volume and record the exact pre-upgrade database and app images for recovery.
 
 ```bash
-# Backup database
-docker exec streamvault_db pg_dump -U streamvault streamvault > backup.sql
+(
+  set -euo pipefail
+  umask 077
+  source_compose() {
+    docker compose -p "${SOURCE_PROJECT:?}" -f "${SOURCE_COMPOSE_FILE:?}" --env-file "${SOURCE_ENV_FILE:?}" "$@"
+  }
+  source_id=$(source_compose exec -T db psql -X -w -U "${DB_ROLE:?}" \
+    -h /var/run/postgresql -d "${SOURCE_DB:?}" -At -v ON_ERROR_STOP=1 \
+    -c 'SELECT system_identifier FROM pg_control_system()')
+  if [[ "$source_id" != "${SOURCE_CLUSTER_ID:?}" ]]; then
+    printf 'Refusing backup: unexpected source cluster.\n' >&2
+    exit 1
+  fi
+  source_compose stop app
 
-# Restore database
-docker exec -i streamvault_db psql -U streamvault streamvault < backup.sql
+  backup_dir=$(mktemp -d "${BACKUP_ROOT:?}/streamvault-pre-upgrade.XXXXXXXX")
+  cd "$backup_dir"
+  install -m 600 /dev/null database.sql.partial
+  source_compose exec -T db pg_dump -w -U "$DB_ROLE" -h /var/run/postgresql \
+    -d "$SOURCE_DB" --format=plain > database.sql.partial
+  test -s database.sql.partial
+  mv -- database.sql.partial database.sql
+  install -m 600 /dev/null source-system-id
+  install -m 600 /dev/null SHA256SUMS
+  printf '%s\n' "$source_id" > source-system-id
+  sha256sum database.sql source-system-id > SHA256SUMS
+  sha256sum --check --strict SHA256SUMS
+  printf 'Backup directory: %s\n' "$backup_dir"
+)
 ```
 
-Store backups securely off-site.
+Use only a directory from a successful run. If any step fails or is interrupted, do not use that attempt; retry into a new directory. No attempt replaces a previous backup. Keep the dump, source identifier and checksum manifest together in protected off-site storage and verify a recovery on a disposable destination before relying on it. The checksum detects corruption, not an untrusted replacement of the dump and manifest. Treat the dump as sensitive: it contains database data and may contain application keys. It does **not** include cluster-wide roles, recordings/media, files in app volumes, external configuration or environment overrides (for example `AUTH_JWT_SECRET`); preserve those separately, along with their permissions. With writers stopped, record the source's migration revision/ledger, representative row counts and relationships, and relevant sequence states for comparison.
+
+#### 2. Restore to a new database on a separate cluster
+
+Use only your verified, complete plain dump from step 1 (no `--create`, `--clean`, transaction control added by hand or arbitrary SQL). Check PostgreSQL client/server and dump compatibility first, including any required extensions and roles/owners. Initialize a separate recovery cluster on a **new data volume**, with the same configured role available. Start **only** its `db` service. Keep the source and recovery apps and all other writers stopped. A different project name alone is not isolation: use a distinct container name if the Compose file pins it, and verify the actual container and mounted data volume before proceeding. Record the system identifier of this independently verified new volume as `TARGET_CLUSTER_ID` in the same way as for the source; do not derive it from an unverified endpoint.
+
+Set `TARGET_PROJECT`, `TARGET_COMPOSE_FILE` and `TARGET_ENV_FILE` to that recovery project and its absolute file paths. Set `BACKUP_DIR` to the verified backup directory's absolute path and choose `RESTORE_DB`, a **new** database name (lowercase letters, digits and underscores, beginning with a letter; not `postgres`). Initialize the target cluster with a different initial database so that `RESTORE_DB` does not already exist. Do not select or reuse an existing database, even if it looks empty. `createdb` rejects existing names and creates the new database from `template0`, not a potentially customized `template1`. Keep the target isolated: do not switch mounts or allow other clients to use the target during recovery.
+
+```bash
+(
+  set -euo pipefail
+  target_compose() {
+    docker compose -p "${TARGET_PROJECT:?}" -f "${TARGET_COMPOSE_FILE:?}" --env-file "${TARGET_ENV_FILE:?}" "$@"
+  }
+  cd "${BACKUP_DIR:?}"
+  if ! sha256sum database.sql source-system-id | cmp -s - SHA256SUMS; then
+    printf 'Refusing restore: backup checksum verification failed.\n' >&2
+    exit 1
+  fi
+  if [[ ! ${RESTORE_DB:?} =~ ^[a-z][a-z0-9_]{0,62}$ || $RESTORE_DB == postgres ]]; then
+    printf 'Refusing restore: invalid destination database name.\n' >&2
+    exit 1
+  fi
+  target_id=$(target_compose exec -T db psql -X -w -U "${DB_ROLE:?}" \
+    -h /var/run/postgresql -d postgres -At -v ON_ERROR_STOP=1 \
+    -c 'SELECT system_identifier FROM pg_control_system()')
+  if [[ "$target_id" != "${TARGET_CLUSTER_ID:?}" || "$target_id" == "$(<source-system-id)" ]]; then
+    printf 'Refusing restore: destination is not the verified recovery cluster.\n' >&2
+    exit 1
+  fi
+  target_compose exec -T db createdb -w -U "$DB_ROLE" -h /var/run/postgresql \
+    --maintenance-db=postgres --template=template0 --owner="$DB_ROLE" -- "$RESTORE_DB"
+  target_compose exec -T db psql -X -w -U "$DB_ROLE" -h /var/run/postgresql \
+    -d "$RESTORE_DB" --set=ON_ERROR_STOP=1 --single-transaction --file=- < database.sql
+)
+```
+
+If any check or command fails, **do not start the app**. Diagnose the failure privately; an SQL error stops the import and rolls back the transaction. A failed import can leave the newly created database in place. Keep it separate for diagnosis and retry only with a new database name on a verified target. Never restore over the source, remove its volume or pipe an unverified dump directly into a running application database.
+
+#### 3. Validate before resuming service, or roll back
+
+A zero exit status is not enough. Before starting StreamVault, compare the restored `alembic_version`, migration ledger, representative rows/counts and their relationships, and relevant sequence values and `is_called` flags with the pre-upgrade records. Do not manually stamp revisions or change the ledger. Configure the recovery app's database connection (`DATABASE_URL` in the shipped files, built from the configured database settings) to point to the verified recovery `db` and `RESTORE_DB` with the original identity configuration.
+
+**Before starting a recovery or rollback app, isolate its writable mounts.** Retention can delete recordings at startup, even with no incoming traffic. Restore the matching media, app data and configuration backups into separate target directories or volumes, preserving ownership and permissions. Do not use the original locations or link the copies back to them. A different Compose project does not isolate relative bind mounts such as `./recordings` and `./config/streamlink` when the Compose files are in the same directory.
+
+With the same verified target project, Compose file and env file as in step 2, create the app container without starting it (`docker compose … up --no-start --no-deps app`). Get the stopped source and target app container IDs with `docker compose … ps -aq app` in their respective projects. Run `docker inspect --type container --format '{{json .Mounts}}'` with those IDs to compare mounts without printing the containers' environments. Check that the actual backing locations for **all** writable target mounts, including `/recordings`, `/app/data` and `/app/config/streamlink`, do not overlap any source app mount. Resolve bind paths on the Docker host and check the backing storage of named or external volumes, not just their names. **If a mount is shared or you cannot verify isolation, do not start the app.** Correct the mounts and repeat the inspection.
+
+Start only the inspected target container with `docker start` and its verified ID. Keep normal traffic and external writers off. Check startup/migration logs and `/api/health/live`, verify an existing session still authenticates and saved proxy settings are usable, without printing keys or tokens. Check a representative authenticated read and a controlled write that gets a non-conflicting sequence ID. Restart and confirm health and the write persist before reopening service. If any check fails, stop the recovery app and keep both databases intact.
+
+To return to the pre-upgrade point, stop the upgraded app and writers and preserve the upgraded data separately. Restore the **same verified pre-upgrade backup** into another new database on a separate cluster running the previous PostgreSQL version (use its `psql` and repeat the destination checks). Before starting the previous app image, repeat the mount checks above: the rollback app must use separate copies that cannot write to either the original or the upgraded app's files. Repeat the same application validation before resuming service. This is a return to the backup snapshot: database writes made after the backup will not appear in the rollback database, and files/configuration are recoverable only from their separate backups.
