@@ -67,12 +67,14 @@ Run the backend commands from the repository root. The examples use Bash on Linu
    one, and edit it for local development. Set `DATABASE_URL` to the host-reachable
    development database, including its database name, and ensure the shell does
    not export a conflicting `DATABASE_URL`. The sample's `POSTGRES_*` variables do
-   not identify a host endpoint. Set `ENVIRONMENT=development`, set
-   `BASE_URL` to `http://127.0.0.1:8000` for the server below, and set
-   `RECORDING_DIRECTORY` and `ARTWORK_BASE_PATH` to writable local paths. Before
-   starting the server in step 6, set `LOGS_BASE_DIR` to a writable local directory
-   (for example, `LOGS_BASE_DIR=./logs` when running from the repository root) so
-   the app does not fall back to `/app/logs`. Never commit `.env`.
+   not identify a host endpoint. Set `ENVIRONMENT=development` and `BASE_URL` to
+   `http://127.0.0.1:8000` for the server below. Replace the sample Twitch
+   credentials with your development app's `TWITCH_APP_ID` and `TWITCH_APP_SECRET`;
+   both settings are required. Set `RECORDING_DIRECTORY` and `ARTWORK_BASE_PATH`
+   to absolute local paths writable by the user running Python. Before starting
+   the server in step 6, set `LOGS_BASE_DIR` to a writable local directory (for
+   example, `LOGS_BASE_DIR=./logs` when running from the repository root) so the
+   app does not fall back to `/app/logs`. Never commit `.env`.
 
 5. **Run migrations**:
 ```bash
@@ -220,20 +222,30 @@ clean environment with FFmpeg on `PATH`. This is not a substitute for the opt-in
 
 ### Optional PostgreSQL Tests
 
-Use a separate, empty, disposable PostgreSQL database for each run, not the
-development database or an existing deployment. The recording contract tests
-create and drop tables. The test role needs schema creation and teardown rights.
-In a clean shell, set `STREAMVAULT_POSTGRES_TEST_URL` to the disposable database's
-SQLAlchemy `postgresql+psycopg://` URL (including the database name), then run from
-the repository root with the backend environment activated:
+For each run, use a freshly created, empty, disposable PostgreSQL database that
+you own, never the development database or an existing deployment. The recording
+contract tests create and drop tables. Give the database a name starting with
+`streamvault_test_` and connect as its owner, a dedicated role with exactly the
+same name as the database.
+
+Use a clean shell and a checkout without an app `.env` or exported app settings.
+Set `STREAMVAULT_POSTGRES_TEST_URL` to the test database's SQLAlchemy
+`postgresql+psycopg://` URL, including its database name, with a literal loopback
+IP (`127.0.0.1` or `[::1]` in the URL) and no query options. Set
+`STREAMVAULT_POSTGRES_TEST_DISPOSABLE` to the exact database name to explicitly
+confirm it is your empty disposable database. Neither setting belongs in your
+development `.env`. Run from the repository root with the backend environment
+activated:
 
 ```bash
 STREAMVAULT_POSTGRES_TEST_URL="${STREAMVAULT_POSTGRES_TEST_URL:?Set the disposable PostgreSQL test URL first}" \
+STREAMVAULT_POSTGRES_TEST_DISPOSABLE="${STREAMVAULT_POSTGRES_TEST_DISPOSABLE:?Confirm the exact disposable PostgreSQL database name first}" \
   python -m pytest -q tests/test_recording_postgres_contract.py
 ```
 
-The command above requires the URL. If pytest collects the recording contract
-tests without it, their fixture skips them; a skip is not PostgreSQL coverage. The
+The command does not start pytest unless both settings are non-empty. If pytest
+collects the recording contract tests directly without the URL, their fixture
+skips them; a skip is not PostgreSQL coverage. The
 [Tests workflow](.github/workflows/test.yml) separately runs Docker integration
 checks with a built application image and fresh PostgreSQL.
 
