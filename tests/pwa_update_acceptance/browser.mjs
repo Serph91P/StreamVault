@@ -3,6 +3,7 @@ import { readFile, writeFile, symlink, rename } from 'node:fs/promises'
 import { createHash } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import path from 'node:path'
+import { requestFactoryControl } from './control.mjs'
 
 const origin = process.env.PWA_TEST_ORIGIN
 const output = process.env.PWA_TEST_OUTPUT
@@ -14,21 +15,14 @@ async function selectBuild(dist) {
   await symlink(dist, target + '.next')
   await rename(target + '.next', target)
   if (process.env.PWA_BACKEND_SWITCH) {
-    const request = `${Date.now()}-${dist === process.env.PWA_TEST_OLD ? 'old' : 'new'}`
-    await writeFile(process.env.PWA_BACKEND_SWITCH, request)
-    await expect.poll(async () => {
-      try { return await readFile(process.env.PWA_BACKEND_SWITCH + '.ready', 'utf8') }
-      catch { return '' }
-    }).toBe(request)
+    await requestFactoryControl(process.env.PWA_BACKEND_SWITCH,
+      dist === process.env.PWA_TEST_OLD ? 'old' : 'new',
+      Number(process.env.PWA_FACTORY_CONTROL_TIMEOUT_MS))
   }
 }
 async function setFactoryNetwork(online) {
-  const request = `${Date.now()}-${online ? 'online' : 'offline'}`
-  await writeFile(process.env.PWA_NETWORK_CONTROL, request)
-  await expect.poll(async () => {
-    try { return await readFile(process.env.PWA_NETWORK_CONTROL + '.ready', 'utf8') }
-    catch { return '' }
-  }).toBe(request)
+  await requestFactoryControl(process.env.PWA_NETWORK_CONTROL,
+    online ? 'online' : 'offline', Number(process.env.PWA_FACTORY_CONTROL_TIMEOUT_MS))
 }
 async function verifyFactory(context, dist) {
   const compiled = await readFile(path.join(dist, 'sw.js'), 'utf8')

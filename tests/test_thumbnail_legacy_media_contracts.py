@@ -9,7 +9,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
-from PIL import Image
+from tests.image_fixtures import inspect_image, rgb_png, solid_jpeg
 
 from app import dependencies
 from app.models import Stream, StreamMetadata
@@ -95,8 +95,7 @@ async def test_legacy_video_entrypoints_publish_real_frames_and_plex_copies(
     assert result is not None
     result = Path(result)
     assert result.is_file() and result.stat().st_size > 1000
-    with Image.open(result) as image:
-        assert image.format == "JPEG" and image.size == (320, 180)
+    assert inspect_image(result) == ("JPEG", (320, 180))
     with database.sync_session_factory() as session:
         assert session.get(StreamMetadata, 1).thumbnail_path == str(result)
     assert (root / "fixture-thumb.jpg").read_bytes() == result.read_bytes()
@@ -135,7 +134,7 @@ async def test_cached_legacy_thumbnail_is_returned_without_rewriting(
 ):
     service, database, root, _ = legacy_thumbnail_catalogue
     path = root / "fixture-thumb.jpg"
-    Image.new("RGB", (320, 180), "blue").save(path)
+    path.write_bytes(solid_jpeg(320, 180, "blue"))
     before = path.read_bytes()
     assert await service.download_thumbnail(70, str(root)) == str(path)
     assert path.read_bytes() == before
@@ -172,8 +171,7 @@ async def test_legacy_http_download_writes_actual_image_and_persists_source(
         session.commit()
     result = await service.download_thumbnail(70, str(root))
     assert result is not None
-    with Image.open(result) as image:
-        assert image.format == "PNG" and image.size == (128, 128)
+    assert inspect_image(result) == ("PNG", (128, 128))
     with database.sync_session_factory() as session:
         row = session.query(StreamMetadata).filter_by(stream_id=70).one()
         assert (
@@ -188,8 +186,14 @@ async def test_legacy_http_download_writes_actual_image_and_persists_source(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("endpoint", ["/denied", "/placeholder"])
 async def test_legacy_http_rejection_preserves_catalogue_and_output(
-    legacy_thumbnail_catalogue, image_applications, image_origin, monkeypatch
+    legacy_thumbnail_catalogue,
+    image_applications,
+    image_origin,
+    monkeypatch,
+    endpoint,
+    caplog,
 ):
     service, database, root, _ = legacy_thumbnail_catalogue
     apps, _, _, _ = image_applications
@@ -202,30 +206,28 @@ async def test_legacy_http_rejection_preserves_catalogue_and_output(
     )
 
     async def source(*_args):
-        return base + "/denied"
+        return base + endpoint
 
     monkeypatch.setattr(service, "get_stream_thumbnail", source)
     (root / "fixture-thumb.jpg").unlink()
     assert await service.download_thumbnail(70, str(root)) is None
     assert not (root / "fixture-thumb.jpg").exists()
+    if endpoint == "/placeholder":
+        assert "is a placeholder image, skipping" in caplog.text
     with database.sync_session_factory() as session:
         assert (
             session.query(StreamMetadata).filter_by(stream_id=70).one().thumbnail_path
             is None
         )
-    assert [path for path, *_ in seen] == ["/denied"]
+    assert [path for path, *_ in seen] == [endpoint]
     assert database.sync_engine.pool.checkedout() == 0
 
 
 @pytest.mark.asyncio
 async def test_legacy_placeholder_heuristic_and_invalid_image_are_nonfatal():
-    import io
-
     service = ThumbnailService()
-    image = Image.new("L", (128, 128), 100)
-    output = io.BytesIO()
-    image.save(output, format="PNG")
-    assert await service._is_placeholder_image(output.getvalue()) is True
+    image = rgb_png(128, 128, bytes([100]) * (128 * 128), grayscale=True)
+    assert await service._is_placeholder_image(image) is True
     assert await service._is_placeholder_image(b"not-a-decodable-image") is False
     url = await service.get_stream_thumbnail("fixture", width=320, height=180)
     assert url.startswith(
@@ -246,7 +248,7 @@ async def test_legacy_stored_thumbnail_fallback_preserves_image_and_optional_cop
 
     service, database, root, _ = legacy_thumbnail_catalogue
     stored = root / "stored.jpg"
-    Image.new("RGB", (320, 180), "blue").save(stored)
+    stored.write_bytes(solid_jpeg(320, 180, "blue"))
     original = stored.read_bytes()
     folder = root / "without-mp4"
     folder.mkdir()
@@ -292,7 +294,7 @@ async def test_legacy_missing_mp4_attempts_real_media_fallback_without_false_cat
     base, seen = image_origin
     path = root / "fixture-thumb.jpg"
     if cached:
-        Image.new("RGB", (320, 180), "blue").save(path)
+        path.write_bytes(solid_jpeg(320, 180, "blue"))
         original = path.read_bytes()
     else:
         path.unlink()

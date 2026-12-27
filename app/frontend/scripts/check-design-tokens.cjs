@@ -116,7 +116,7 @@ function countMatches(src, pattern) {
 function countNonsemanticClickSurfaces(src) {
   const templateMatch = src.match(/<template\b[^>]*>([\s\S]*?)<\/template>/);
   const template = stripComments(templateMatch?.[1] || '');
-  const matches = template.match(/<(?:div|span)\b[^>]*@click(?:\.[^=\s]+)*\s*=/g) || [];
+  const matches = template.match(/<(?:div|span)\b[^>]*@click(?:\.[^.=\s]+)*\s*=/g) || [];
   return matches.filter((match) => {
     if (/\brole\s*=/.test(match)) return false;
     return !/\bclass\s*=\s*["'][^"']*(?:glass-popup-backdrop|video-modal-overlay|sheet-backdrop|modal-overlay)/.test(match);

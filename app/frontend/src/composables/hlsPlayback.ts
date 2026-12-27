@@ -12,8 +12,8 @@ export type HlsPlaybackEngine =
   | { mode: 'hls.js'; Hls: HlsConstructor }
 
 export const loadFullHlsJs: HlsImporter = async () => {
-  // Use the upstream full minified ESM build, not the feature-reduced light build.
-  const module = await import('hls.js/dist/hls.min.mjs')
+  // Let the production pipeline minify the full ESM build, not the light build.
+  const module = await import('hls.js')
   return module.default
 }
 
