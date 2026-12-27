@@ -2,23 +2,20 @@
 
 import errno
 from dataclasses import replace
-import io
 import os
 from pathlib import Path
 
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-from PIL import Image
+from tests.image_fixtures import inspect_image, solid_jpeg
 
 
 from app.services.migration import image_migration_service as migration
 
 
 def jpeg(color):
-    output = io.BytesIO()
-    Image.new("RGB", (3, 3), color).save(output, format="JPEG")
-    return output.getvalue()
+    return solid_jpeg(3, 3, color)
 
 
 OLD_IMAGE = jpeg("red")
@@ -80,7 +77,7 @@ async def test_failed_replacement_preserves_images_and_retries(
     assert source.read_bytes() == NEW_IMAGE
     if existing_target:
         assert target.read_bytes() == OLD_IMAGE
-        Image.open(target).verify()
+        assert inspect_image(target) == ("JPEG", (3, 3))
     else:
         assert not target.exists()
     assert result == {"images_moved": 0, "duplicates_found": 0, "errors": 1}
@@ -94,7 +91,7 @@ async def test_failed_replacement_preserves_images_and_retries(
     retry = await service.migrate_streamer_images(streamer)
     assert retry == {"images_moved": 1, "duplicates_found": 0, "errors": 0}
     assert target.read_bytes() == NEW_IMAGE
-    Image.open(target).verify()
+    assert inspect_image(target) == ("JPEG", (3, 3))
     assert not source.exists()
     assert await service.migrate_streamer_images(streamer) == {
         "images_moved": 0,

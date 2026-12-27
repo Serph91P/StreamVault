@@ -183,6 +183,16 @@ describe('foundation gates fail closed', () => {
     expect(result.stderr).toContain('hex')
   })
 
+  it('bounds token lint when a long malformed click modifier has no equals sign', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'streamvault-token-click-'))
+    await writeFile(join(directory, 'Malformed.vue'), '<template><div @click' + '.a'.repeat(40) + '></div></template>')
+    const result = spawnSync(process.execPath, [resolve(frontendRoot, 'scripts/check-design-tokens.cjs'), '--root', directory], {
+      cwd: frontendRoot, encoding: 'utf8', timeout: 10000,
+    })
+    expect(result.error).toBeUndefined()
+    expect(result.status).toBe(0)
+  })
+
   it('keeps emitted app custom properties in the theme stylesheet', async () => {
     const directory = await mkdtemp(join(tmpdir(), 'streamvault-token-owner-'))
     await mkdir(join(directory, 'styles'), { recursive: true })

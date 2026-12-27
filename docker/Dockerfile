@@ -19,7 +19,7 @@ ENV STREAMVAULT_VERSION=${VERSION} \
     STREAMVAULT_COMMIT_SHA=${COMMIT_SHA}
 
 # Install system dependencies with security updates in a single layer
-# Grouped by purpose for better readability and caching
+# Validate Node in the apk layer so pre-check install layers cannot be reused.
 RUN apk update && apk upgrade && \
     apk add --no-cache \
     # Core utilities
@@ -45,6 +45,14 @@ RUN apk update && apk upgrade && \
     # Additional tools
     wget \
     git \
+    && node_version="$(node --version)" \
+    && python -c 'import re, sys; \
+        version = sys.argv[1]; \
+        match = re.fullmatch(r"v(24|26)\.([0-9]+)\.([0-9]+)", version); \
+        minimum = {"24": (24, 0), "26": (15, 1)}; \
+        (match and tuple(map(int, match.group(2, 3))) >= minimum[match[1]]) \
+            or sys.exit(f"Unsupported Node.js {version!r}; need 24.24.0+ (24.x) or 26.15.1+ (26.x)")' "$node_version" \
+    && echo "Using Node.js $node_version" \
     && rm -rf /var/cache/apk/*
 
 # Create non-root user and set up directories
@@ -146,7 +154,7 @@ RUN mkdir -p \
 # RUN apk del gcc g++ python3-dev musl-dev cmake
 
 # Switch to non-root user for security
-USER appuser
+USER 1000:1000
 
 # Labels for image metadata (OCI standard)
 LABEL org.opencontainers.image.title="StreamVault" \
@@ -160,7 +168,7 @@ LABEL org.opencontainers.image.title="StreamVault" \
 # Health check for container orchestration
 # Uses the /api/health/live endpoint for lightweight liveness checks
 HEALTHCHECK --interval=30s --timeout=10s --start-period=40s --retries=3 \
-    CMD python -m app.healthcheck
+    CMD ["python", "-m", "app.healthcheck"]
 
 EXPOSE 7000
 
@@ -206,7 +214,7 @@ RUN mkdir -p /recordings && \
     chown -R appuser:appuser /recordings && \
     chmod 775 /recordings
 
-USER appuser
+USER 1000:1000
 WORKDIR /app
 
 # Labels for image metadata (OCI standard)
@@ -220,7 +228,7 @@ LABEL org.opencontainers.image.title="StreamVault" \
 
 # Health check for container orchestration
 HEALTHCHECK --interval=30s --timeout=10s --start-period=40s --retries=3 \
-    CMD python -m app.healthcheck
+    CMD ["python", "-m", "app.healthcheck"]
 
 EXPOSE 7000
 
