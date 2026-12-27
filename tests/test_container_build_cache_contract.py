@@ -27,5 +27,12 @@ def test_container_build_cache_bypasses_base_and_runtime_layers(
     assert len(matches) == 1, f"expected exactly one step named {step_name!r}"
     cache_settings = matches[0]["with"]
     assert cache_settings["cache-from"] == "type=gha"
-    assert cache_settings["cache-to"] == "type=gha,mode=max"
+    if job_name == "build-and-push":
+        assert cache_settings["cache-to"] == (
+            "${{ github.event_name == 'push' && "
+            "(github.ref == 'refs/heads/main' || github.ref == 'refs/heads/develop') "
+            "&& 'type=gha,mode=min' || '' }}"
+        )
+    else:
+        assert "cache-to" not in cache_settings
     assert cache_settings["no-cache-filters"] == "base,runtime"

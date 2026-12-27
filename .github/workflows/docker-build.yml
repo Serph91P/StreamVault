@@ -136,7 +136,6 @@ jobs:
           load: true
           tags: streamvault:pr-${{ github.event.pull_request.number }}
           cache-from: type=gha
-          cache-to: type=gha,mode=max
           no-cache-filters: base,runtime
 
       - name: Run Trivy vulnerability scanner
