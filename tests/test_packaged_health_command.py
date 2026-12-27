@@ -1,5 +1,6 @@
 """#941: execute both shipped health commands against real HTTPS host policy."""
 
+import json
 import os
 from pathlib import Path
 import socket
@@ -20,7 +21,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 @pytest.mark.parametrize("secure", [True, False])
-@pytest.mark.parametrize("source", ["docker", "compose"])
+@pytest.mark.parametrize("source", ["final", "runtime", "compose"])
 def test_packaged_health_command_obeys_host_policy(monkeypatch, secure, source):
     from app import middleware_all
 
@@ -51,20 +52,19 @@ def test_packaged_health_command_obeys_host_policy(monkeypatch, secure, source):
         while not server.started and thread.is_alive() and time.monotonic() < deadline:
             time.sleep(0.01)
         assert server.started
-        if source == "docker":
-            command = (
-                (ROOT / "docker/Dockerfile")
-                .read_text()
-                .rsplit("\n    CMD ", 1)[1]
-                .splitlines()[0]
-            )
-            arguments = ["/bin/sh", "-c", command]
-        else:
+        if source == "compose":
             command = yaml.safe_load((ROOT / "docker/docker-compose.yml").read_text())[
                 "services"
             ]["app"]["healthcheck"]["test"]
             assert command[0] == "CMD"
             arguments = command[1:]
+        else:
+            dockerfile = (ROOT / "docker/Dockerfile").read_text()
+            stage = dockerfile.split(f" AS {source}\n", 1)[1].split("\nFROM ", 1)[0]
+            command = stage.split("\n    CMD ", 1)[1].splitlines()[0]
+            assert command.startswith("["), f"{source} healthcheck must use exec form"
+            arguments = json.loads(command)
+            assert arguments == ["python", "-m", "app.healthcheck"]
         result = subprocess.run(
             arguments,
             cwd=ROOT,

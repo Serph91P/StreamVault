@@ -138,14 +138,10 @@ async def test_distinct_ipv6_clients_keep_independent_rate_buckets(trusted_proxy
         path="/api/status",
         method="GET",
         client_ip=first,
-        auth_header=None,
-        api_key=None,
     )
     await limiter.acquire(
         path="/api/status",
         method="GET",
         client_ip=second,
-        auth_header=None,
-        api_key=None,
     )
     assert len(limiter._buckets) == 2

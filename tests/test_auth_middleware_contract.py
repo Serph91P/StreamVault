@@ -189,6 +189,73 @@ def _set_jwt_auth(client: TestClient, settings, user_id: int, mode: str) -> dict
     }
 
 
+def test_rate_limit_budget_binds_to_verified_owner_across_credentials(
+    auth_stack, monkeypatch
+):
+    from app.config.settings import settings as limiter_settings
+    from app.middleware_all import AdaptiveLimiter, rate_limit_middleware
+
+    _, token_settings, session_factory, user_id, legacy, api_key = auth_stack
+    with session_factory() as db:
+        service = AuthService(db, settings=token_settings)
+        another = User(
+            username="second-limiter-user",
+            password=service.hash_password("other horse"),
+            is_admin=True,
+            is_active=True,
+        )
+        db.add(another)
+        db.commit()
+        _, another_key = ApiKeyService(db).create(another.id, "second owner")
+
+    monkeypatch.setattr(limiter_settings, "RATE_LIMIT_ENABLED", True)
+    monkeypatch.setattr(limiter_settings, "RATE_LIMIT_MAX_WAIT_MS", 0)
+
+    app = FastAPI()
+
+    @app.get("/api/rate-limit-probe")
+    async def probe():
+        return {"ok": True}
+
+    limiter = AdaptiveLimiter()
+    monkeypatch.setattr(limiter, "_route_params", lambda path, method: (1, 0.001))
+    app.state.rate_limiter = limiter
+    app.middleware("http")(rate_limit_middleware)
+    app.add_middleware(AuthMiddleware)
+
+    with TestClient(app, client=("198.51.100.8", 50000)) as client:
+        assert (
+            client.get(
+                "/api/rate-limit-probe", headers={"X-API-Key": api_key}
+            ).status_code
+            == 200
+        )
+        assert (
+            client.get(
+                "/api/rate-limit-probe",
+                headers={
+                    "Authorization": f"Bearer {_access_token(token_settings, user_id)}"
+                },
+            ).status_code
+            == 429
+        )
+        assert (
+            client.get(
+                "/api/rate-limit-probe", headers={"Authorization": f"Bearer {legacy}"}
+            ).status_code
+            == 429
+        )
+        assert (
+            client.get(
+                "/api/rate-limit-probe",
+                headers={"Authorization": f"ApiKey {another_key}"},
+            ).status_code
+            == 200
+        )
+
+    assert len(limiter._buckets) == 2
+
+
 @pytest.mark.parametrize("mode", ["cookie", "bearer"])
 def test_jwt_can_list_api_keys(auth_stack, mode):
     app, settings, _SessionFactory, user_id, _legacy_token, _api_key = auth_stack

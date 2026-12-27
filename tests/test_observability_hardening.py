@@ -173,20 +173,17 @@ def test_rate_limiter_returns_retry_after_and_bounds_client_bucket_growth(
             path="/api/auth/login",
             method="POST",
             client_ip="198.51.100.1",
-            auth_header=None,
         )
         second = await limiter.acquire(
             path="/api/auth/login",
             method="POST",
             client_ip="198.51.100.1",
-            auth_header=None,
         )
         for suffix in ("2", "3", "4"):
             await limiter.acquire(
                 path="/api/auth/login",
                 method="POST",
                 client_ip=f"198.51.100.{suffix}",
-                auth_header=None,
             )
         return first, second
 
