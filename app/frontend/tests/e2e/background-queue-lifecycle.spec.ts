@@ -37,10 +37,8 @@ async function fixture(page: Page) {
     return route.fulfill({ status: reply.status, json: reply.body })
   })
   await page.routeWebSocket(/.*/, socket => socket.close({ code: 1000, reason: 'Synthetic HTTP lifecycle fixture' }))
-  await page.clock.install()
   await page.goto('/system')
   await expect(page.locator('.system-hub-card[href="/admin"]')).toBeVisible()
-  await page.clock.pauseAt(await page.evaluate(() => Date.now() + 100))
   return {
     count: () => requests.filter(request => request === `GET ${statusPath}`).length,
     fail: (code: number) => { statusCode = code },
@@ -69,7 +67,6 @@ for (const width of [1440, 390]) {
     }))
     await page.route('**/api/background-queue/active-tasks', route => route.fulfill({ json: active }))
     await page.route('**/api/background-queue/recent-tasks*', route => route.fulfill({ json: recent }))
-    await page.clock.resume()
     await page.getByRole('button', { name: /Open background queue/ }).click()
     const preview = page.getByRole('dialog', { name: 'Background Queue' })
     await expect(preview.locator('.active-tasks-section .task-item')).toHaveCount(3)
@@ -99,23 +96,37 @@ for (const width of [1440, 390]) {
   }
 }
 
-async function enterAdmin(page: Page) {
-  // Let the existing route transition finish before controlling polling time.
-  await page.clock.resume()
-  await page.locator('.system-hub-card[href="/admin"]').click()
-  await expect(page.locator('.background-queue-admin')).toBeAttached()
-  await page.locator('summary').filter({ hasText: 'Background Queue Tools' }).click()
-  await page.clock.pauseAt(await page.evaluate(() => Date.now() + 100))
-}
-async function leaveAdmin(page: Page) {
-  await page.clock.resume()
-  await page.getByRole('link', { name: 'Back to System', exact: true }).click()
-  await expect(page).toHaveURL(/\/system$/)
-  await expect(page.locator('.background-queue-admin')).toHaveCount(0)
-  await page.clock.pauseAt(await page.evaluate(() => Date.now() + 100))
+const lifecycleTest = test.extend({
+  reducedMotion: 'reduce',
+  context: async ({ context }, use) => {
+    // Queue timing is manual from the first document: no running page to race.
+    const time = new Date('2026-01-01T00:00:00Z')
+    await context.clock.install({ time })
+    await context.clock.pauseAt(time)
+    await use(context)
+  },
+})
+
+async function finishRouteLeave(page: Page) {
+  await expect(page.locator('.page-leave-active')).toBeAttached()
+  // Vue waits two frames plus a transition-end fallback (0.001 ms + 1 ms with reduced motion).
+  await page.clock.runFor(2 * 16 + 2)
 }
 
-test('admin navigation retains one active poller and no requests after leaving', async ({ page }) => {
+async function enterAdmin(page: Page) {
+  await page.locator('.system-hub-card[href="/admin"]').click()
+  await finishRouteLeave(page)
+  await expect(page.locator('.background-queue-admin')).toBeAttached()
+  await page.locator('summary').filter({ hasText: 'Background Queue Tools' }).click()
+}
+async function leaveAdmin(page: Page) {
+  await page.getByRole('link', { name: 'Back to System', exact: true }).click()
+  await expect(page).toHaveURL(/\/system$/)
+  await finishRouteLeave(page)
+  await expect(page.locator('.background-queue-admin')).toHaveCount(0)
+}
+
+lifecycleTest('admin navigation retains one active poller and no requests after leaving', async ({ page }) => {
   const api = await fixture(page)
   for (let visit = 1; visit <= 3; visit++) {
     await enterAdmin(page)
@@ -131,7 +142,7 @@ test('admin navigation retains one active poller and no requests after leaving',
   api.assertClean()
 })
 
-test('leaving after cleanup cancels its delayed refresh', async ({ page }) => {
+lifecycleTest('leaving after cleanup cancels its delayed refresh', async ({ page }) => {
   const api = await fixture(page)
   await enterAdmin(page)
   await page.getByRole('button', { name: /Fix All Issues$/ }).click()
@@ -142,7 +153,7 @@ test('leaving after cleanup cancels its delayed refresh', async ({ page }) => {
   api.assertClean()
 })
 
-test('failed polling recovers and leaving aborts an in-flight status fetch', async ({ page }) => {
+lifecycleTest('failed polling recovers and leaving aborts an in-flight status fetch', async ({ page }) => {
   const api = await fixture(page)
   api.fail(500)
   await enterAdmin(page)
