@@ -1,4 +1,6 @@
+import os
 from pathlib import Path
+import subprocess
 
 import pytest
 import yaml
@@ -29,3 +31,108 @@ def test_container_build_cache_bypasses_base_and_runtime_layers(
     assert cache_settings["cache-from"] == "type=gha"
     assert cache_settings["cache-to"] == "type=gha,mode=max"
     assert cache_settings["no-cache-filters"] == "base,runtime"
+
+
+def pr_docker_build():
+    workflow = yaml.safe_load(
+        (REPO_ROOT / ".github/workflows/docker-build.yml").read_text(encoding="utf-8")
+    )
+    return workflow["jobs"]["build"]
+
+
+def test_pr_docker_build_only_caches_npm_downloads_and_always_builds_frontend():
+    job = pr_docker_build()
+    steps = job["steps"]
+    setup = next(
+        step for step in steps if step.get("uses", "").startswith("actions/setup-node@")
+    )
+    frontend = next(step for step in steps if step.get("name") == "Build Frontend")
+    buildx = next(
+        step
+        for step in steps
+        if step.get("uses", "").startswith("docker/setup-buildx-action@")
+    )
+    docker = next(
+        step
+        for step in steps
+        if step.get("name") == "Build Docker image (validation only)"
+    )
+
+    assert setup["with"]["cache"] == "npm"
+    assert setup["with"]["cache-dependency-path"] == "app/frontend/package-lock.json"
+    assert "if" not in frontend, "an npm cache hit must not skip the frontend build"
+    assert not any(step.get("uses", "").startswith("actions/cache") for step in steps)
+    assert (
+        steps.index(setup)
+        < steps.index(frontend)
+        < steps.index(buildx)
+        < steps.index(docker)
+    )
+    assert not job.get("continue-on-error", False)
+    assert not frontend.get("continue-on-error", False)
+    assert "if" not in buildx and "if" not in docker, (
+        "Docker must use the default success gate"
+    )
+
+
+@pytest.mark.parametrize(
+    ("seed_dist", "failure", "exit_code"),
+    [
+        (False, "", 0),
+        (True, "", 0),
+        (True, "ci", 71),
+        (True, "cleanup", 72),
+        (True, "build", 73),
+    ],
+    ids=["empty-dist", "stale-dist", "install-fails", "cleanup-fails", "build-fails"],
+)
+def test_pr_frontend_shell_replaces_dist_or_fails_closed(
+    tmp_path, seed_dist, failure, exit_code
+):
+    step = next(
+        step
+        for step in pr_docker_build()["steps"]
+        if step.get("name") == "Build Frontend"
+    )
+    assert step["working-directory"] == "app/frontend"
+    assert step.get("shell", "bash") == "bash"
+    frontend = tmp_path / step["working-directory"]
+    frontend.mkdir(parents=True)
+    stale = frontend / "dist/stale.txt"
+    if seed_dist:
+        stale.parent.mkdir()
+        stale.write_text("old output")
+
+    # Stand in for network/build work and inject failures into the actual workflow shell.
+    npm = tmp_path / "npm"
+    npm.write_text(
+        """#!/bin/bash -e
+case "$*" in
+  ci) test "$FAILURE" != ci || exit 71; touch .installed ;;
+  'run build') test -f .installed; test "$FAILURE" != build || exit 73
+               mkdir -p dist; printf 'checkout output' > dist/fresh.txt ;;
+  *) exit 99 ;;
+esac
+"""
+    )
+    npm.chmod(0o755)
+    rm = tmp_path / "rm"
+    rm.write_text(
+        '#!/bin/bash\nif [[ $FAILURE == cleanup ]]; then exit 72; fi\nexec /bin/rm "$@"\n'
+    )
+    rm.chmod(0o755)
+
+    result = subprocess.run(
+        ["bash", "-e", "-c", step["run"]],
+        cwd=frontend,
+        env={"PATH": f"{tmp_path}:{os.defpath}", "FAILURE": failure},
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == exit_code, result.stdout + result.stderr
+    fresh = frontend / "dist/fresh.txt"
+    if exit_code == 0:
+        assert fresh.read_text() == "checkout output"
+        assert not stale.exists()
+    else:
+        assert not fresh.exists()
