@@ -6,7 +6,9 @@ from collections import defaultdict
 from datetime import datetime, timezone
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import JSONResponse, RedirectResponse, FileResponse
+from fastapi.routing import APIRoute
 from sqlalchemy.orm import Session
+from starlette.types import Receive, Scope, Send
 from app.services.core.auth_service import (
     AuthService,
     AuthTokenError,
@@ -97,7 +99,15 @@ def _get_or_create_system_state(db: Session) -> SystemState:
     return state
 
 
-@router.api_route("/setup", methods=["GET", "HEAD"])
+class _SetupPageGetRoute(APIRoute):
+    async def handle(self, scope: Scope, receive: Receive, send: Send) -> None:
+        # FastAPI uses the first partial match for 405, so a plain GET route
+        # would drop HEAD from the former combined route's Allow header.
+        if scope["method"] != "GET":
+            raise HTTPException(status_code=405, headers={"Allow": "GET, HEAD"})
+        await super().handle(scope, receive, send)
+
+
 def setup_page(
     request: Request,
     auth_service: AuthService = Depends(get_auth_service),
@@ -122,6 +132,18 @@ def setup_page(
     if admin_exists:
         return RedirectResponse(url="/auth/login", status_code=307)
     return FileResponse("app/frontend/dist/index.html")
+
+
+router.add_api_route(
+    "/setup",
+    setup_page,
+    methods=["GET"],
+    operation_id="setup_page_auth_setup_get",
+    route_class_override=_SetupPageGetRoute,
+)
+router.add_api_route(
+    "/setup", setup_page, methods=["HEAD"], operation_id="setup_page_auth_setup_head"
+)
 
 
 @router.post("/setup")
@@ -238,7 +260,8 @@ def _login_in_worker(
         raise HTTPException(status_code=500, detail="Internal server error")
 
 
-@router.api_route("/login", methods=["GET", "HEAD"])
+@router.head("/login", operation_id="login_page_auth_login_head")
+@router.get("/login", operation_id="login_page_auth_login_get")
 def login_page(request: Request, auth_service: AuthService = Depends(get_auth_service)):
     def is_api_request() -> bool:
         """Check if this is an API request that expects JSON response"""
