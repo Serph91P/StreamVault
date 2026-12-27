@@ -33,6 +33,11 @@ RECORDING_WRITES = [
     ("POST", "/api/recording/cleanup/1/custom", {"type": "age", "threshold": 1}),
     (
         "POST",
+        "/api/recording/cleanup/1/preview",
+        {"policy": {"type": "age", "threshold": 1}},
+    ),
+    (
+        "POST",
         "/api/recording/streamers/1/cleanup-policy",
         {"type": "age", "threshold": 1},
     ),

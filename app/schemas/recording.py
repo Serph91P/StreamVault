@@ -8,7 +8,7 @@ from pydantic import (
     field_validator,
     model_validator,
 )
-from typing import Annotated, Optional, List, Dict, Self
+from typing import Annotated, Optional, List, Dict, Literal, Self
 from enum import Enum
 
 
@@ -110,6 +110,18 @@ class CleanupPolicySchema(BaseModel):
                 f"{self.type.value} threshold must be between 1 and {maximum}"
             )
         return self
+
+
+class CleanupPreviewRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    policy: CleanupPolicySchema | None = None
+
+
+class CleanupPreviewResponse(BaseModel):
+    streamer_id: int
+    streamer_name: str
+    policy_source: Literal["draft", "saved"]
+    would_delete_count: int
 
 
 _GLOBAL_COUNT_DESCRIPTION = (

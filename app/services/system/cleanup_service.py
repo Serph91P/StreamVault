@@ -2,8 +2,11 @@ import os
 import json
 import logging
 import shutil
+import stat
+from dataclasses import dataclass
 from datetime import datetime, timedelta, time, timezone
 from typing import List, Dict, Optional, Tuple, Any
+from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
 from pydantic import TypeAdapter, ValidationError
 
@@ -14,12 +17,15 @@ from app.models import (
     RecordingSettings,
     StreamerRecordingSettings,
     FavoriteCategory,
+    Recording,
     StreamMetadata,
+    TwitchUpstreamLease,
 )
 from app.database import SessionLocal
 from app.schemas.recording import (
     CleanupPolicySchema,
     CleanupPolicyType,
+    CleanupPreviewResponse,
     MAX_RECORDING_COUNT,
     MaxStreams,
     utc_datetime,
@@ -30,6 +36,7 @@ from app.config.settings import Settings
 from app.utils.async_db_utils import run_in_thread_pool
 from collections.abc import Callable
 from app.services.system.logging_service import LoggingService
+from app.services.recording.media_ownership import CaptureState, lease_capture_state
 
 logger = logging.getLogger("streamvault")
 _max_streams_adapter: TypeAdapter[int] = TypeAdapter(MaxStreams)
@@ -37,6 +44,16 @@ _max_streams_adapter: TypeAdapter[int] = TypeAdapter(MaxStreams)
 
 class InvalidRetentionPolicy(ValueError):
     """An invalid cleanup instruction must not fall through to another policy."""
+
+
+@dataclass
+class StreamDeletionTargets:
+    recordings: list[Recording]
+    metadata: StreamMetadata | None
+    files: list[str]
+    directories: set[str]
+    required_directories: set[str]
+    recording_directory: str | None
 
 
 def _validated_policy(value: object, source: str) -> CleanupPolicySchema:
@@ -100,6 +117,36 @@ class CleanupService:
         return await run_in_thread_pool(
             self._simulate_cleanup, streamer_id, custom_policy=custom_policy
         )
+
+    async def preview_cleanup(
+        self, streamer_id: int, draft: CleanupPolicySchema | None
+    ) -> CleanupPreviewResponse | None:
+        return await run_in_thread_pool(self._preview_cleanup, streamer_id, draft)
+
+    def _preview_cleanup(
+        self, streamer_id: int, draft: CleanupPolicySchema | None
+    ) -> CleanupPreviewResponse | None:
+        with self._session_factory() as db, db.no_autoflush:
+            streamer = db.get(Streamer, streamer_id)
+            if streamer is None:
+                return None
+            policy = (
+                draft
+                if draft is not None
+                else self._get_effective_cleanup_policy(streamer_id, db)
+            )
+            candidates = (
+                [] if policy is None else self._select_streams(streamer_id, db, policy)
+            )
+            return CleanupPreviewResponse(
+                streamer_id=streamer.id,
+                streamer_name=streamer.username,
+                policy_source="draft" if draft is not None else "saved",
+                would_delete_count=sum(
+                    self._can_delete(self._deletion_targets(stream, db))
+                    for stream in candidates
+                ),
+            )
 
     async def cleanup_orphaned_files(
         self, recordings_root: Optional[str] = None
@@ -194,15 +241,45 @@ class CleanupService:
             if close_db:
                 db.close()
 
+    def _has_capture_reservation(self, streamer_id: int, db: Session) -> bool:
+        # Match both the channel and its recordings, as media ownership does.
+        # A lease's timestamp alone cannot prove a local writer has stopped.
+        recordings = (
+            select(Recording.id).join(Stream).where(Stream.streamer_id == streamer_id)
+        )
+        channel_key = (
+            select(Streamer.twitch_id)
+            .where(Streamer.id == streamer_id)
+            .scalar_subquery()
+        )
+        leases = db.scalars(
+            select(TwitchUpstreamLease).where(
+                or_(
+                    TwitchUpstreamLease.channel_key == channel_key,
+                    TwitchUpstreamLease.recording_id.in_(recordings),
+                )
+            )
+        )
+        return any(
+            not (lease.state == "RELEASED" and lease.process_pid is None)
+            and lease_capture_state(lease) is not CaptureState.DEAD
+            for lease in leases
+        )
+
     def _select_streams(
         self, streamer_id: int, db: Session, policy: CleanupPolicySchema
     ) -> list[Stream]:
+        if self._has_capture_reservation(streamer_id, db):
+            return []
         now = datetime.now(timezone.utc)
         # Include completed history with missing media, but never active or
         # recently completed streams (still eligible for post-processing).
         query = db.query(Stream).filter(
             Stream.streamer_id == streamer_id,
             Stream.ended_at < now - timedelta(minutes=5),
+            ~select(Recording.id)
+            .where(Recording.stream_id == Stream.id, Recording.status == "recording")
+            .exists(),
         )
         if policy.type == CleanupPolicyType.AGE:
             query = query.filter(
@@ -296,6 +373,98 @@ class CleanupService:
             preserved.add(stream.id)
         return preserved
 
+    def _deletion_targets(self, stream: Stream, db: Session) -> StreamDeletionTargets:
+        metadata = db.query(StreamMetadata).filter_by(stream_id=stream.id).first()
+        recordings = db.query(Recording).filter_by(stream_id=stream.id).all()
+        files = [recording.path for recording in recordings if recording.path]
+        directories: set[str] = set()
+        required: set[str] = set()
+        main_path = stream.recording_path or (metadata.nfo_path if metadata else None)
+        recording_directory = os.path.dirname(main_path) if main_path else None
+        if recording_directory and os.path.exists(recording_directory):
+            directories.add(recording_directory)
+        if stream.recording_path:
+            files.append(stream.recording_path)
+            required.add(
+                stream.recording_path.replace(".mp4", "_segments").replace(
+                    ".ts", "_segments"
+                )
+            )
+        if metadata:
+            files.extend(
+                path
+                for path in (
+                    metadata.thumbnail_path,
+                    metadata.json_path,
+                    metadata.nfo_path,
+                    metadata.chapters_vtt_path,
+                    metadata.chapters_srt_path,
+                    metadata.chapters_ffmpeg_path,
+                    metadata.chapters_xml_path,
+                )
+                if path
+            )
+            if metadata.segments_dir_path:
+                required.add(metadata.segments_dir_path)
+            # tvshow.nfo belongs to the channel; season.nfo only to the last stream.
+            if metadata.season_nfo_path:
+                season_dir = os.path.dirname(metadata.season_nfo_path)
+                other_streams = (
+                    db.query(Stream)
+                    .join(StreamMetadata)
+                    .filter(
+                        Stream.streamer_id == stream.streamer_id,
+                        Stream.id != stream.id,
+                        StreamMetadata.season_nfo_path.like(f"{season_dir}%"),
+                    )
+                    .count()
+                )
+                if other_streams == 0:
+                    files.append(metadata.season_nfo_path)
+        return StreamDeletionTargets(
+            recordings,
+            metadata,
+            list(dict.fromkeys(files)),
+            directories | required,
+            required,
+            recording_directory,
+        )
+
+    def _can_delete(self, targets: StreamDeletionTargets) -> bool:
+        """Read-only preflight; actual removal and absence checks remain authoritative."""
+        # Match the legacy path validator's fallback when no app settings were injected.
+        from app.config.settings import get_settings
+
+        base = os.path.realpath((self._settings or get_settings()).RECORDING_DIRECTORY)
+        try:
+            for path in targets.files:
+                if not is_path_within_base(os.path.realpath(path), base):
+                    return False
+                try:
+                    if stat.S_ISDIR(os.lstat(path).st_mode):
+                        return False
+                except FileNotFoundError:
+                    pass
+            for path in targets.directories.difference(targets.files):
+                is_segment_dir = path.endswith("_segments")
+                if not is_segment_dir and path not in targets.required_directories:
+                    continue
+                try:
+                    mode = os.lstat(path).st_mode
+                except FileNotFoundError:
+                    continue
+                resolved = os.path.realpath(path)
+                if (
+                    not is_segment_dir
+                    or not stat.S_ISDIR(mode)
+                    or resolved == base
+                    or not is_path_within_base(resolved, base)
+                ):
+                    return False
+        except (OSError, ValueError):
+            return False
+        return True
+
     def _delete_streams(
         self, streams_to_delete: List[Stream], db: Session
     ) -> Tuple[int, List[str]]:
@@ -312,115 +481,21 @@ class CleanupService:
                 # Trade-off: Stream history is lost (view count, timestamps, etc.)
                 # Alternative: Use preserve_favorites or preserve_timeframe to keep important streams
 
-                # Get all metadata files from database first
-                metadata = (
-                    db.query(StreamMetadata)
-                    .filter(StreamMetadata.stream_id == stream.id)
-                    .first()
-                )
-                files_to_delete: list[str] = []
-                directories_to_check = set()
-                required_directories = set()
+                targets = self._deletion_targets(stream, db)
+                if not self._can_delete(targets):
+                    self._logger.warning(
+                        "Retaining catalog for stream %s: required paths failed cleanup preflight",
+                        stream.id,
+                    )
+                    continue
+                metadata = targets.metadata
+                files_to_delete = targets.files
+                directories_to_check = targets.directories
+                required_directories = targets.required_directories
+                associated_recordings = targets.recordings
+                recording_dir = targets.recording_directory
                 deletion_failed = False
                 removed_candidates = set()
-                from app.models import Recording
-
-                associated_recordings = (
-                    db.query(Recording).filter(Recording.stream_id == stream.id).all()
-                )
-                files_to_delete.extend(
-                    recording.path
-                    for recording in associated_recordings
-                    if recording.path
-                )
-
-                # Get the base directory for this recording
-                recording_dir = None
-                if stream.recording_path:
-                    recording_dir = os.path.dirname(stream.recording_path)
-                    if recording_dir and os.path.exists(recording_dir):
-                        directories_to_check.add(recording_dir)
-                elif metadata and metadata.nfo_path:
-                    # If no recording_path but metadata exists, use metadata path to find directory
-                    recording_dir = os.path.dirname(metadata.nfo_path)
-                    if recording_dir and os.path.exists(recording_dir):
-                        directories_to_check.add(recording_dir)
-
-                # Add main recording file
-                if stream.recording_path:
-                    files_to_delete.append(stream.recording_path)
-
-                # Add all metadata files from database (only actually generated files)
-                # NOTE: We use ONLY database paths - NO pattern matching!
-                # This prevents accidental deletion of files belonging to other streams
-                if metadata:
-                    # Per-stream files (unique to this stream, safe to delete)
-                    per_stream_files = [
-                        metadata.thumbnail_path,
-                        metadata.json_path,
-                        metadata.nfo_path,  # Episode-specific NFO
-                        metadata.chapters_vtt_path,
-                        metadata.chapters_srt_path,
-                        metadata.chapters_ffmpeg_path,
-                        metadata.chapters_xml_path,
-                    ]
-
-                    # Add existing per-stream files to deletion list
-                    for file_path in per_stream_files:
-                        if file_path:
-                            files_to_delete.append(file_path)
-
-                    # SHARED FILES HANDLING:
-                    # - tvshow.nfo: Belongs to STREAMER, not streams. NEVER delete during stream cleanup.
-                    #               Only delete when the STREAMER is deleted (handled in streamer deletion route)
-                    # - season.nfo: Belongs to SEASON. Only delete if this is the LAST stream in that season.
-                    if metadata.tvshow_nfo_path:
-                        # NEVER delete tvshow.nfo during stream cleanup - it belongs to the streamer
-                        self._logger.debug(
-                            f"Preserving tvshow.nfo (belongs to streamer, not stream): {metadata.tvshow_nfo_path}"
-                        )
-
-                    if metadata.season_nfo_path:
-                        # Check if other streams exist in the same season directory
-                        season_dir = os.path.dirname(metadata.season_nfo_path)
-                        other_streams_in_season = (
-                            db.query(Stream)
-                            .join(StreamMetadata)
-                            .filter(
-                                Stream.streamer_id == stream.streamer_id,
-                                Stream.id != stream.id,
-                                StreamMetadata.season_nfo_path.like(f"{season_dir}%"),
-                            )
-                            .count()
-                        )
-                        if other_streams_in_season == 0:
-                            files_to_delete.append(metadata.season_nfo_path)
-                            self._logger.debug(
-                                f"Last stream in season, will delete season.nfo: {metadata.season_nfo_path}"
-                            )
-                        else:
-                            self._logger.debug(
-                                f"Keeping shared season.nfo (other streams in season): {metadata.season_nfo_path}"
-                            )
-
-                    # Add segments directory from database if tracked
-                    if (
-                        hasattr(metadata, "segments_dir_path")
-                        and metadata.segments_dir_path
-                    ):
-                        directories_to_check.add(metadata.segments_dir_path)
-                        required_directories.add(metadata.segments_dir_path)
-
-                # Fallback: Derive segments directory from recording_path if not in DB
-                if stream.recording_path:
-                    segments_dir_derived = stream.recording_path.replace(
-                        ".mp4", "_segments"
-                    ).replace(".ts", "_segments")
-                    directories_to_check.add(segments_dir_derived)
-                    required_directories.add(segments_dir_derived)
-
-                # Delete all collected files (using exact DB paths only)
-                files_to_delete = list(dict.fromkeys(files_to_delete))
                 for file_path in files_to_delete:
                     try:
                         self._validate_path(file_path, "access")

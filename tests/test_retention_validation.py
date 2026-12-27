@@ -11,7 +11,13 @@ from sqlalchemy import select
 from app.database import Base
 from app.dependencies import get_retention_service
 from app.lifespan import _run_recording_cleanup
-from app.models import Recording, RecordingSettings, Stream, StreamerRecordingSettings
+from app.models import (
+    Recording,
+    RecordingSettings,
+    Stream,
+    StreamerRecordingSettings,
+    TwitchUpstreamLease,
+)
 from tests.test_recording_capabilities import headers, stack  # noqa: F401
 
 
@@ -55,6 +61,186 @@ def snapshot(retention):
             for table in Base.metadata.sorted_tables
         }
     return rows, {p.name: p.read_bytes() for p in media.glob("*.mp4")}
+
+
+def preview_snapshot(retention):
+    app = retention[0]
+    queue = app.state.background_queue_service
+    messages = asyncio.run(app.state.websocket_manager.get_replay_state())
+    return (
+        snapshot(retention),
+        queue.task_queue.qsize(),
+        len(queue.active_tasks),
+        len(queue.external_tasks),
+        messages["latest_event_id"],
+    )
+
+
+@pytest.mark.parametrize("mode", ["jwt", "legacy", "key"])
+def test_preview_draft_is_read_only_through_mounted_app(
+    stack, retention, mode, monkeypatch
+):
+    from sqlalchemy.orm import Session
+
+    _, _, _, client, _, _ = retention
+    auth = headers(stack, mode, "admin") if mode != "jwt" else retention[-1]
+    before = preview_snapshot(retention)
+
+    commits = []
+
+    def forbid_write(*args, **kwargs):
+        commits.append(True)
+        raise AssertionError("the preview request must not flush or commit")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Session, "commit", forbid_write)
+        patch.setattr(Session, "flush", forbid_write)
+        response = client.post(
+            "/api/recording/cleanup/1/preview",
+            json={"policy": {"type": "count", "threshold": 1}},
+            headers=auth,
+        )
+    assert response.status_code == 200, response.text
+    assert commits == []
+    assert response.json() == {
+        "streamer_id": 1,
+        "streamer_name": "synthetic",
+        "policy_source": "draft",
+        "would_delete_count": 2,
+    }
+    assert preview_snapshot(retention) == before
+
+
+@pytest.mark.parametrize(
+    "target,body,identity,status",
+    [
+        (1, {}, "anonymous", 401),
+        (1, {}, "limited", 403),
+        (1, {}, "admin", 200),
+        (0, {}, "admin", 422),
+        (404, {}, "admin", 404),
+        (1, {"policy": {"type": "count", "threshold": 0}}, "admin", 422),
+        (1, {"type": "count", "threshold": 1}, "admin", 422),
+    ],
+)
+def test_preview_checks_capability_target_and_policy(
+    stack, retention, target, body, identity, status
+):
+    _, _, _, client, _, admin = retention
+    auth = admin if identity == "admin" else headers(stack, "jwt", identity)
+    before = snapshot(retention)
+    response = client.post(
+        f"/api/recording/cleanup/{target}/preview", json=body, headers=auth
+    )
+    assert response.status_code == status, response.text
+    if status == 200:
+        assert response.json() == {
+            "streamer_id": 1,
+            "streamer_name": "synthetic",
+            "policy_source": "saved",
+            "would_delete_count": 0,
+        }
+    assert snapshot(retention) == before
+
+
+def test_preview_rejects_an_expired_legacy_session_without_pruning_it(stack, retention):
+    from app.models import Session as LegacySession
+
+    _, database, _, client, _, _ = retention
+    auth = headers(stack, "legacy", "admin")
+    with database.sync_session_factory() as db:
+        db.scalars(select(LegacySession)).one().created_at = datetime.now(
+            timezone.utc
+        ) - timedelta(days=365)
+        db.commit()
+    before = preview_snapshot(retention)
+    response = client.post("/api/recording/cleanup/1/preview", json={}, headers=auth)
+    assert response.status_code == 401, response.text
+    assert preview_snapshot(retention) == before
+
+
+def test_preview_rejects_invalid_effective_policy_without_falling_back(retention):
+    _, database, _, client, _, admin = retention
+    with database.sync_session_factory() as db:
+        db.get(RecordingSettings, 1).cleanup_policy = '{"type":"count","threshold":0}'
+        db.commit()
+    before = preview_snapshot(retention)
+    request_path = "/api/recording/cleanup/1/preview"
+    response = client.post(request_path, json={}, headers=admin)
+    assert response.status_code == 409, response.text
+    assert "Invalid global retention policy" in response.json()["detail"]
+    draft = client.post(
+        request_path, json={"policy": {"type": "age", "threshold": 1}}, headers=admin
+    )
+    assert draft.status_code == 200, draft.text
+    assert draft.json()["would_delete_count"] == 3
+    assert preview_snapshot(retention) == before
+
+
+def test_retention_rechecks_capture_ownership_after_preview(retention):
+    from starlette.requests import HTTPConnection
+
+    app, database, _, client, _, admin = retention
+    service = get_retention_service(HTTPConnection({"type": "http", "app": app}))
+    policy = {"type": "age", "threshold": 1}
+    first_count, _ = asyncio.run(service.simulate_cleanup(1, policy))
+    assert first_count == 3
+    now = datetime.now(timezone.utc)
+    with database.sync_session_factory() as db:
+        recording = db.scalar(select(Recording).where(Recording.stream_id == 1))
+        db.add(
+            TwitchUpstreamLease(
+                channel_key="1",
+                recording_id=recording.id,
+                purpose="RECORDING",
+                state="RECOVERING",
+                generation=1,
+                reserved_at=now,
+                heartbeat_at=now,
+                expires_at=now - timedelta(minutes=1),
+                created_at=now,
+                updated_at=now,
+            )
+        )
+        db.commit()
+    before = snapshot(retention)
+    count, _ = asyncio.run(service.simulate_cleanup(1, policy))
+    assert count == 0
+    assert snapshot(retention) == before
+    response = client.post(
+        "/api/recording/cleanup/1/custom", json=policy, headers=admin
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["deleted_count"] == 0
+    assert snapshot(retention) == before
+
+
+def test_preview_does_not_count_stream_with_protected_required_file(retention):
+    from app.models import StreamMetadata
+
+    _, database, _, client, media, admin = retention
+    outside = media.parents[2] / "protected.nfo"
+    outside.write_bytes(b"outside the recording root")
+    with database.sync_session_factory() as db:
+        db.add(StreamMetadata(stream_id=1, nfo_path=str(outside)))
+        db.commit()
+    before = snapshot(retention)
+    policy = {"type": "age", "threshold": 1}
+    response = client.post(
+        "/api/recording/cleanup/1/preview", json={"policy": policy}, headers=admin
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["would_delete_count"] == 2
+    assert snapshot(retention) == before
+    response = client.post(
+        "/api/recording/cleanup/1/custom", json=policy, headers=admin
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["deleted_count"] == 2
+    assert (media / "episode-1.mp4").read_bytes() == b"synthetic recording"
+    assert outside.read_bytes() == b"outside the recording root"
+    with database.sync_session_factory() as db:
+        assert db.scalars(select(Stream.id)).all() == [1]
 
 
 def request_policy(retention, entry, policy, **outer):
@@ -397,7 +583,7 @@ async def test_invalid_legacy_policy_refuses_manual_and_scheduled_cleanup(
 async def test_preview_and_execute_agree_with_protection_and_recent_filter(
     retention, kind, threshold, expected
 ):
-    app, database, _, _, media, _ = retention
+    app, database, _, client, media, admin = retention
     from starlette.requests import HTTPConnection
     from app.models import Category, FavoriteCategory, User
 
@@ -440,6 +626,11 @@ async def test_preview_and_execute_agree_with_protection_and_recent_filter(
         count == len(expected)
         and {item["id"] for item in preview["streams"]} == expected
     )
+    response = client.post(
+        "/api/recording/cleanup/1/preview", json={"policy": policy}, headers=admin
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["would_delete_count"] == len(expected)
     assert all((media / f"episode-{i}.mp4").exists() for i in range(1, 8))
     deleted, paths = await service.cleanup_old_recordings(1, policy)
     assert deleted == count

@@ -12,6 +12,13 @@ export interface CleanupResult {
   deleted_paths: string[]
 }
 
+export interface CleanupPreview {
+  streamer_id: number
+  streamer_name: string
+  policy_source: 'draft' | 'saved'
+  would_delete_count: number
+}
+
 export interface StreamerStorageUsage {
   totalSize: number
   recordingCount: number
@@ -161,6 +168,16 @@ export async function saveStreamerCleanupPolicy(
   if (!response.ok) {
     throw new Error('Failed to update streamer cleanup policy')
   }
+}
+
+export async function previewCleanup(streamerId: number, policy?: CleanupPolicy): Promise<CleanupPreview> {
+  const response = await fetch(`/api/recording/cleanup/${streamerId}/preview`, {
+    method: 'POST',
+    credentials: 'include',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ policy })
+  })
+  return readJsonResponse<CleanupPreview>(response, `Failed to preview cleanup: ${response.status}`)
 }
 
 export async function runCleanup(

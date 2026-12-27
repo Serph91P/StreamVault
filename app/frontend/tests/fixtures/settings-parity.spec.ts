@@ -156,9 +156,17 @@ for (const width of [320, 390, 1024, 1440]) {
       expect(recording[0].use_global_cleanup_policy).toBe(false)
       await page.getByRole('button', { name: 'Aufbewahrung', exact: true }).click()
       await expect(dialog.getByLabel('Use Global Cleanup Policy')).not.toBeChecked()
+      page.once('dialog', async confirmation => {
+        expect(confirmation.message()).toContain('saved effective policy')
+        await confirmation.accept()
+      })
       await dialog.getByRole('button', { name: 'Run Cleanup Now', exact: true }).click()
       await expect(page.getByText('Synthetic cleanup completed', { exact: true })).toBeVisible()
       await page.getByRole('dialog', { name: 'Cleanup Results', exact: true }).locator('footer').getByRole('button', { name: 'Close', exact: true }).click()
+      page.once('dialog', async confirmation => {
+        expect(confirmation.message()).toContain('unsaved policy')
+        await confirmation.accept()
+      })
       await dialog.getByRole('button', { name: 'Apply Unsaved Policy (Deletes Recordings)', exact: true }).click()
       await expect(page.getByText('Synthetic cleanup completed', { exact: true })).toBeVisible()
       expect(writes.some(write => write.path === '/api/recording/cleanup/1/custom')).toBe(true)

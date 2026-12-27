@@ -1,4 +1,4 @@
-from fastapi import APIRouter, HTTPException, Depends
+from fastapi import APIRouter, HTTPException, Depends, Path
 from app.database import SessionLocal
 from app.models import (
     GlobalSettings,
@@ -16,7 +16,12 @@ from app.schemas.recording import (
     StreamerRecordingSettingsUpdate,
     ActiveRecordingSchema,
 )
-from app.schemas.recording import CleanupPolicySchema, StorageUsageSchema
+from app.schemas.recording import (
+    CleanupPolicySchema,
+    CleanupPreviewRequest,
+    CleanupPreviewResponse,
+    StorageUsageSchema,
+)
 from app.dependencies import (
     require_scopes,
     get_db,
@@ -48,7 +53,7 @@ from app.services.unified_image_service import (
 )
 from sqlalchemy.orm import Session, joinedload
 import logging
-from typing import List, Dict
+from typing import Annotated, List, Dict
 from datetime import datetime, timezone
 
 from app.services.recording.recording_manager import RecordingManager
@@ -945,6 +950,30 @@ async def run_custom_cleanup(
     except Exception as e:
         logger.error(f"Error running custom cleanup: {e}", exc_info=True)
         raise HTTPException(status_code=500, detail="Internal server error")
+
+
+@router.post(
+    "/cleanup/{streamer_id}/preview",
+    dependencies=[Depends(require_scopes("recording:write"))],
+)
+async def preview_cleanup(
+    streamer_id: Annotated[int, Path(gt=0, le=2**31 - 1)],
+    request: CleanupPreviewRequest,
+    retention_service: CleanupService = Depends(get_retention_service),
+) -> CleanupPreviewResponse:
+    """Preview the recordings selected for cleanup without changing anything."""
+    try:
+        preview = await retention_service.preview_cleanup(streamer_id, request.policy)
+    except InvalidRetentionPolicy as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    except Exception as error:
+        logger.exception("Error previewing cleanup for streamer %s", streamer_id)
+        raise HTTPException(
+            status_code=500, detail="Could not preview cleanup"
+        ) from error
+    if preview is None:
+        raise HTTPException(status_code=404, detail="Streamer not found")
+    return preview
 
 
 @router.get("/storage/{streamer_id}", response_model=StorageUsageSchema)

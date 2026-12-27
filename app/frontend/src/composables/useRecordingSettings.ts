@@ -39,6 +39,8 @@ export function useRecordingSettings() {
     updateCleanupPolicy: store.updateCleanupPolicy,
     updateStreamerCleanupPolicy: store.updateStreamerCleanupPolicy,
     runCustomCleanup: store.runCustomCleanup,
+    previewCleanup: store.previewCleanup,
+    hasPendingCleanup: store.hasPendingCleanup,
     getStreamerStorageUsage: store.getStreamerStorageUsage,
     getAvailableCategories: store.getAvailableCategories
   }

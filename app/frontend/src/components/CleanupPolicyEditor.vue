@@ -76,7 +76,7 @@
           <button 
             type="submit" 
             class="btn btn-primary" 
-            :disabled="isSaving"
+            :disabled="isSaving || cleanupPending"
           >
             {{ isSaving ? 'Saving...' : 'Save Cleanup Policy' }}
           </button>
@@ -107,21 +107,38 @@
       </div>
 
       <div class="form-actions">
-        <button 
-          class="btn btn-danger" 
-          @click="runCleanupNow" 
-          :disabled="isRunningCleanup"
+        <button
+          type="button"
+          class="btn btn-primary"
+          :aria-busy="isPreviewing"
+          :disabled="actionsPending"
+          @click="previewPolicy"
         >
-          {{ isRunningCleanup ? 'Cleaning...' : 'Run Cleanup Now' }}
+          Preview {{ policySource(!useGlobalPolicy) }}
         </button>
         <button 
+          type="button"
+          class="btn btn-danger" 
+          @click="runConfirmedCleanup(false)"
+          :disabled="actionsPending"
+        >
+          {{ cleanupPending ? 'Cleaning...' : 'Run Cleanup Now' }}
+        </button>
+        <button 
+          v-if="!useGlobalPolicy"
+          type="button"
           class="btn btn-warning" 
-          @click="runCustomCleanupTest" 
-          :disabled="isRunningCleanup"
+          @click="runConfirmedCleanup(true)"
+          :disabled="actionsPending"
         >
           Apply Unsaved Policy (Deletes Recordings)
         </button>
       </div>
+      <p v-if="preview" role="status">
+        {{ preview.streamer_name }}: {{ policySource(preview.policy_source === 'draft') }}
+        would delete {{ preview.would_delete_count }} {{ preview.would_delete_count === 1 ? 'recording' : 'recordings' }}.
+        Nothing was deleted or saved. Actual cleanup rechecks eligibility.
+      </p>
     </div>
 
     <!-- Notification Messages -->
@@ -132,10 +149,10 @@
 
     <!-- Cleanup Results Dialog -->
     <BaseModal v-model="showCleanupResults" title="Cleanup Results" size="md">
-      <p>{{ cleanupResults.message }}</p>
-      <p><strong>Recordings Deleted:</strong> {{ cleanupResults.deleted_count }}</p>
+      <p>{{ cleanupResults?.message || 'Cleanup completed successfully' }}</p>
+      <p><strong>Recordings Deleted:</strong> {{ cleanupResults?.deleted_count || 0 }}</p>
 
-      <div v-if="cleanupResults.deleted_paths && cleanupResults.deleted_paths.length > 0">
+      <div v-if="cleanupResults?.deleted_paths?.length">
         <h4>Deleted Files:</h4>
         <ul class="deleted-files-list">
           <li v-for="(path, index) in cleanupResults.deleted_paths" :key="index">
@@ -145,25 +162,20 @@
       </div>
 
       <template #footer>
-        <BaseButton variant="primary" @click="closeCleanupResults">Close</BaseButton>
+        <BaseButton variant="primary" @click="showCleanupResults = false">Close</BaseButton>
       </template>
     </BaseModal>
   </div>
 </template>
 
 <script setup lang="ts">
-import { ref, computed, onMounted, useId } from 'vue';
+import { ref, computed, onBeforeUnmount, onMounted, useId, watch } from 'vue';
 import BaseModal from '@/components/base/BaseModal.vue';
 import BaseButton from '@/components/base/BaseButton.vue';
 import { useRecordingSettings } from '@/composables/useRecordingSettings';
+import type { CleanupPreview, CleanupResult } from '@/services/recording';
 import type { CleanupPolicy } from '@/types/recording';
 import { CleanupPolicyType } from '@/types/recording';
-
-interface CleanupResults {
-  message: string;
-  deleted_count: number;
-  deleted_paths: string[];
-}
 
 interface StorageStats {
   totalSize: number;
@@ -193,17 +205,15 @@ const controlId = useId();
 
 // State
 const isSaving = ref(false);
-const isRunningCleanup = ref(false);
+const isPreviewing = ref(false);
+const preview = ref<CleanupPreview>();
+let previewRevision = 0;
 const showSnackbar = ref(false);
 const snackbarText = ref('');
 const snackbarColor = ref('success');
 const showCleanupResults = ref(false);
 const useGlobalPolicy = ref(true); // Use global cleanup policy by default
-const cleanupResults = ref<CleanupResults>({
-  message: '',
-  deleted_count: 0,
-  deleted_paths: []
-});
+const cleanupResults = ref<CleanupResult>();
 
 // Storage stats
 const showStorageStats = ref(false);
@@ -274,6 +284,21 @@ const thresholdHint = computed(() => {
 const showPreserveCategories = computed(() => {
   return availableCategories.value.length > 0;
 });
+
+const cleanupPending = computed(() => !!props.streamerId && recordingSettings.hasPendingCleanup(props.streamerId));
+const actionsPending = computed(() => isSaving.value || cleanupPending.value || isPreviewing.value || showCleanupResults.value);
+
+function policySource(draft: boolean) {
+  return draft ? 'unsaved policy' : 'saved effective policy';
+}
+
+function clearPreview() {
+  previewRevision++;
+  preview.value = undefined;
+}
+
+watch([policy, useGlobalPolicy, () => props.streamerId], clearPreview, { deep: true, flush: 'sync' });
+onBeforeUnmount(clearPreview);
 
 // Methods
 async function loadPolicy() {
@@ -376,6 +401,8 @@ function onGlobalPolicyToggle() {
 }
 
 async function savePolicy() {
+  if (isSaving.value || cleanupPending.value) return;
+  clearPreview();
   try {
     isSaving.value = true;
     
@@ -411,70 +438,49 @@ async function savePolicy() {
   }
 }
 
-async function runCleanupNow() {
-  if (!props.streamerId) return;
-  
+async function previewPolicy() {
+  const streamerId = props.streamerId;
+  if (!streamerId || actionsPending.value) return;
+  clearPreview();
+  if (!useGlobalPolicy.value && !validateDraftThreshold()) return;
+  showSnackbar.value = false;
+  const revision = previewRevision;
+  isPreviewing.value = true;
   try {
-    isRunningCleanup.value = true;
-    
-    const response = await recordingSettings.cleanupOldRecordings(props.streamerId);
-    
-    // Show results dialog with the response from the server
-    cleanupResults.value = {
-      message: response.message || 'Cleanup completed successfully',
-      deleted_count: response.deleted_count || 0,
-      deleted_paths: response.deleted_paths || []
-    };
+    const draft = useGlobalPolicy.value ? undefined : policy.value;
+    const result = await recordingSettings.previewCleanup(streamerId, draft);
+    if (revision === previewRevision) preview.value = result;
+  } catch {
+    if (revision === previewRevision) showError('Could not load cleanup preview.');
+  } finally {
+    isPreviewing.value = false;
+  }
+}
+
+function validateDraftThreshold() {
+  if (Number.isSafeInteger(policy.value.threshold) && policy.value.threshold > 0) return true;
+  showError('Enter a positive whole number for the cleanup threshold.');
+  return false;
+}
+
+async function runConfirmedCleanup(useDraft: boolean) {
+  const streamerId = props.streamerId;
+  if (!streamerId || actionsPending.value || (useDraft && useGlobalPolicy.value)) return;
+  if (useDraft && !validateDraftThreshold()) return;
+  const channel = recordingSettings.streamerSettings.value.find(channel => channel.streamer_id === streamerId);
+  if (!window.confirm(`Permanently delete eligible recordings and history for ${channel?.username ?? `#${streamerId}`} using the ${policySource(useDraft)}?`)) return;
+
+  clearPreview();
+  try {
+    cleanupResults.value = useDraft
+      ? await recordingSettings.runCustomCleanup(streamerId, policy.value)
+      : await recordingSettings.cleanupOldRecordings(streamerId);
     showCleanupResults.value = true;
-    
-    // Refresh storage stats
     await loadStorageStats();
-    
   } catch (error) {
     showError('Error running cleanup');
     console.error('Error running cleanup:', error);
-  } finally {
-    isRunningCleanup.value = false;
   }
-}
-
-async function runCustomCleanupTest() {
-  if (!props.streamerId) return;
-  
-  try {
-    isRunningCleanup.value = true;
-    
-    // Ensure all required properties are present
-    const completePolicy = ensureCompletePolicy(policy.value);
-    
-    const result = await recordingSettings.runCustomCleanup(props.streamerId, completePolicy);
-    
-    // Show results dialog
-    cleanupResults.value = {
-      message: result.message || `Test cleanup would delete ${result.deleted_count} recordings`,
-      deleted_count: result.deleted_count || 0,
-      deleted_paths: result.deleted_paths || []
-    };
-    showCleanupResults.value = true;
-    
-    // Refresh storage stats
-    await loadStorageStats();
-    
-  } catch (error) {
-    showError('Error running custom cleanup test');
-    console.error('Error running custom cleanup:', error);
-  } finally {
-    isRunningCleanup.value = false;
-  }
-}
-
-function closeCleanupResults() {
-  showCleanupResults.value = false;
-  cleanupResults.value = {
-    message: '',
-    deleted_count: 0,
-    deleted_paths: []
-  };
 }
 
 function formatFileSize(bytes: number): string {

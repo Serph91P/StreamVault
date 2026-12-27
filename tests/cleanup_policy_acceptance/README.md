@@ -21,7 +21,15 @@ Only the deliberately failed POST is fulfilled/aborted; successful business
 requests use the real backend. Assertions compare independent database sessions
 and Pinia state before/after failure, keep the draft and dialog open, reject
 success UI, check identical retry payloads, and reload the persisted policy.
-Any cleanup endpoint invocation fails the test. No recording or file is deleted.
+Any cleanup endpoint invocation during the save journeys fails the test.
+
+Two additional desktop/mobile journeys preview an unsaved policy using the
+real endpoint. They compare recording bytes, database records, stored policies,
+queue length and the replay message cursor before and after preview, HTTP failure,
+and cancellation (both delete confirmations and closing the editor). The test
+intercepts both explicitly confirmed destructive requests, including one HTTP 500;
+no destructive request reaches the backend. The backend fixture rejects outbound
+network access and uses only synthetic inputs.
 
 `result.json`, failed-state screenshots and build provenance are saved in the
 output directory. Backend process and its synthetic database are removed even

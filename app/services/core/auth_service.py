@@ -377,7 +377,9 @@ class AuthService:
     async def validate_session(self, token: str) -> bool:
         return self.resolve_legacy_session(token) is not None
 
-    def resolve_legacy_session(self, token: str) -> Optional[User]:
+    def resolve_legacy_session(
+        self, token: str, *, prune_expired: bool = True
+    ) -> Optional[User]:
         session = self.db.query(Session).filter_by(token=_hash_token(token)).first()
         if not session:
             return None
@@ -388,8 +390,9 @@ class AuthService:
         if created_at.tzinfo is None:
             created_at = created_at.replace(tzinfo=timezone.utc)
         if created_at < cutoff:
-            self.db.delete(session)
-            self.db.commit()
+            if prune_expired:
+                self.db.delete(session)
+                self.db.commit()
             return None
         user = self.db.query(User).filter_by(id=session.user_id).first()
         return user if user and getattr(user, "is_active", True) else None
