@@ -12,7 +12,11 @@ from app.database import Base
 from app.dependencies import get_retention_service
 from app.lifespan import _run_recording_cleanup
 from app.models import Recording, RecordingSettings, Stream, StreamerRecordingSettings
-from tests.test_recording_capabilities import headers, stack  # noqa: F401
+from tests.test_recording_capabilities import (
+    capability_database_url as capability_database_url,
+    headers,
+    stack as stack,
+)
 
 
 @pytest.fixture

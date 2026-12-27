@@ -173,6 +173,16 @@ def test_public_openapi_routes_and_middleware_preserve_verified_base():
         response_field["anyOf"] = [
             {"type": kind} for kind in ("integer", "number", "string", "null")
         ]
+    # #1026 changes the delete semantics, not either route or response shape.
+    for path, description in {
+        "/api/streams/{stream_id}": "Permanently delete this stream and its exclusively owned files.",
+        "/api/streamers/{streamer_id}/streams/{stream_id}": "Permanently delete a stream belonging to this streamer.",
+    }.items():
+        operation = schema["paths"][path]["delete"]
+        assert operation["description"] == description
+        operation["description"] = expected["openapi"]["paths"][path]["delete"][
+            "description"
+        ]
     assert schema == expected_openapi
 
     # Handler modules may move; registration order, route kind and methods may not.
