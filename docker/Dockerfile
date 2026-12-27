@@ -19,32 +19,35 @@ ENV STREAMVAULT_VERSION=${VERSION} \
     STREAMVAULT_COMMIT_SHA=${COMMIT_SHA}
 
 # Install system dependencies with security updates in a single layer
+# APK floors use versions available on Alpine 3.24 and 3.25. Keep >= so the
+# moving repositories can supply newer packages, including security updates.
 # Validate Node in the apk layer so pre-check install layers cannot be reused.
 RUN apk update && apk upgrade && \
     apk add --no-cache \
     # Core utilities
-    curl \
-    bash \
+    'curl>=8.23.0' \
+    'bash>=5.3.9' \
     # Media processing
-    ffmpeg \
-    fontconfig \
-    ttf-dejavu \
+    'ffmpeg>=8.1.4' \
+    'fontconfig>=2.17.1' \
+    'ttf-dejavu>=2.37' \
     # Build dependencies for Python packages
-    gcc \
-    g++ \
-    python3-dev \
-    postgresql-dev \
-    musl-dev \
-    libffi-dev \
-    openssl-dev \
-    zlib-dev \
-    cmake \
+    'gcc>=15.2.0' \
+    'g++>=15.2.0' \
+    'python3-dev>=3.14.11' \
+    # libpq headers and pg_config; postgresql-dev is an unversioned virtual package.
+    'libpq-dev>=18.7' \
+    'musl-dev>=1.2.6' \
+    'libffi-dev>=3.8.3' \
+    'openssl-dev>=3.5.10' \
+    'zlib-dev>=1.4' \
+    'cmake>=4.2.3' \
     # Node.js for frontend build
-    nodejs \
-    npm \
+    'nodejs>=24.24.0' \
+    'npm>=11.12.1' \
     # Additional tools
-    wget \
-    git \
+    'wget>=1.25.0' \
+    'git>=2.54.1' \
     && node_version="$(node --version)" \
     && python -c 'import re, sys; \
         version = sys.argv[1]; \
@@ -191,8 +194,14 @@ ENV STREAMVAULT_VERSION=${VERSION} \
     STREAMVAULT_COMMIT_SHA=${COMMIT_SHA}
 
 # Install only runtime dependencies (no build tools)
+# Keep the shared package floors aligned with base and libpq with libpq-dev.
 RUN apk upgrade --no-cache && apk add --no-cache \
-    curl bash ffmpeg fontconfig ttf-dejavu libpq && \
+    'curl>=8.23.0' \
+    'bash>=5.3.9' \
+    'ffmpeg>=8.1.4' \
+    'fontconfig>=2.17.1' \
+    'ttf-dejavu>=2.37' \
+    'libpq>=18.7' && \
     addgroup -g 1000 appuser && \
     adduser -u 1000 -G appuser -s /bin/bash -D appuser
 
