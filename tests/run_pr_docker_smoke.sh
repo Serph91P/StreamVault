@@ -8,9 +8,14 @@ if [[ ! "$runtime_image" =~ ^sha256:[a-f0-9]{64}$ || ! "$final_image" =~ ^sha256
     exit 1
 fi
 
+postgres_image=${POSTGRES_IMAGE:-}
+if [[ ! "$postgres_image" =~ ^postgres:[0-9]{1,3}\.[0-9]{1,3}-alpine[0-9]{1,3}\.[0-9]{1,3}$ ]]; then
+    printf '%s\n' 'Expected a versioned PostgreSQL Alpine image from the test job' >&2
+    exit 1
+fi
+
 read -r uuid </proc/sys/kernel/random/uuid
 prefix="streamvault-smoke-${uuid}"
-postgres_image=postgres:18.6-alpine3.23
 recordings_gid=23456
 base_url=http://localhost:7000
 network=''

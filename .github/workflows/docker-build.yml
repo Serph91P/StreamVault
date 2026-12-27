@@ -25,6 +25,8 @@ concurrency:
 jobs:
   # Run tests as a gate
   test:
+    outputs:
+      postgres_image: ${{ steps.postgres-image.outputs.image }}
     runs-on: ubuntu-latest
     timeout-minutes: 25
     permissions:
@@ -85,6 +87,12 @@ jobs:
           TWITCH_APP_ID: ci-placeholder
           TWITCH_APP_SECRET: ci-placeholder
           BASE_URL: http://localhost:7000
+
+      - name: Export the PostgreSQL service image for the smoke test
+        id: postgres-image
+        env:
+          POSTGRES_SERVICE_ID: ${{ job.services.postgres.id }}
+        run: docker container inspect --format 'image={{.Config.Image}}' "$POSTGRES_SERVICE_ID" >> "$GITHUB_OUTPUT"
 
   # Build Docker image (no push) to validate it builds correctly
   build:
@@ -161,12 +169,14 @@ jobs:
           load: true
           tags: streamvault:pr-${{ github.event.pull_request.number }}-final
           cache-from: type=gha
+          no-cache-filters: base
 
       - name: Smoke-test runtime and final Docker stages
         timeout-minutes: 7
         env:
           RUNTIME_IMAGE: ${{ steps.runtime-build.outputs.imageid }}
           FINAL_IMAGE: ${{ steps.final-build.outputs.imageid }}
+          POSTGRES_IMAGE: ${{ needs.test.outputs.postgres_image }}
         run: bash tests/run_pr_docker_smoke.sh "$RUNTIME_IMAGE" "$FINAL_IMAGE"
           
   # Security scanning on requirements

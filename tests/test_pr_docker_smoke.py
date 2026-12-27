@@ -16,11 +16,15 @@ RUNTIME = "sha256:" + "a" * 64
 FINAL = "sha256:" + "b" * 64
 
 
-def test_pr_build_loads_and_smokes_both_image_ids():
-    workflow = yaml.load(
+@pytest.fixture
+def workflow():
+    return yaml.load(
         (ROOT / ".github/workflows/docker-build.yml").read_text(),
         Loader=yaml.BaseLoader,
     )
+
+
+def test_pr_build_loads_and_smokes_both_image_ids(workflow):
     assert set(workflow["on"]) == {"pull_request"}
     assert SCRIPT in workflow["on"]["pull_request"]["paths"]
     steps = workflow["jobs"]["build"]["steps"]
@@ -45,8 +49,20 @@ def test_pr_build_loads_and_smokes_both_image_ids():
         )
 
 
-@pytest.mark.parametrize("failure", ["", "unhealthy", "volume", "readiness"])
-def test_smoke_propagates_failures_and_cleans_up(tmp_path, failure):
+def test_final_build_bypasses_the_apk_base_cache(workflow):
+    (final,) = [
+        step["with"]
+        for step in workflow["jobs"]["build"]["steps"]
+        if step.get("with", {}).get("target") == "final"
+    ]
+    assert final["cache-from"] == "type=gha"
+    assert "base" in final.get("no-cache-filters", "").split(",")
+    assert "cache-to" not in final
+    assert final.get("no-cache", "false") == "false"
+
+
+@pytest.fixture
+def docker_cli(tmp_path):
     assert (ROOT / SCRIPT).is_file(), "PR Docker runtime smoke is missing"
     for command in ("timeout", "sleep"):
         (tmp_path / command).symlink_to(shutil.which(command))
@@ -59,6 +75,8 @@ failure = os.environ['SMOKE_FAILURE']
 with open(os.environ['CLI_TRACE'], 'a') as trace:
     trace.write(json.dumps(args) + '\\n')
 match args:
+    case ['container', 'inspect', '--format', 'image={{.Config.Image}}', 'test-postgres-id']:
+        print('image=' + os.environ['SERVICE_IMAGE'])
     case ['image', 'inspect', '--format', '{{.Config.User}}', _]:
         print('1000:1000')
     case ['network', 'create', '--internal', name] | ['volume', 'create', name]:
@@ -85,18 +103,93 @@ match args:
     )
     cli.chmod(0o700)
     trace = tmp_path / "trace.jsonl"
-    result = subprocess.run(
+    return trace, {"PATH": str(tmp_path), "CLI_TRACE": str(trace), "SMOKE_FAILURE": ""}
+
+
+def test_workflow_passes_the_test_service_image_to_smoke(
+    workflow, docker_cli, tmp_path
+):
+    test = workflow["jobs"]["test"]
+    build = workflow["jobs"]["build"]
+    (capture,) = [
+        step
+        for step in test["steps"]
+        if step.get("env", {}).get("POSTGRES_SERVICE_ID")
+        == "${{ job.services.postgres.id }}"
+    ]
+    (smoke,) = [step for step in build["steps"] if SCRIPT in step.get("run", "")]
+    assert "test" in build["needs"]
+    assert test["outputs"]["postgres_image"] == (
+        f"${{{{ steps.{capture['id']}.outputs.image }}}}"
+    )
+    assert smoke["env"]["POSTGRES_IMAGE"] == "${{ needs.test.outputs.postgres_image }}"
+    trace, env = docker_cli
+    output = tmp_path / "github-output"
+    service_image = test["services"]["postgres"]["image"]
+    subprocess.run(
+        ["/bin/bash", "-e", "-c", capture["run"]],
+        env={
+            **env,
+            "POSTGRES_SERVICE_ID": "test-postgres-id",
+            "SERVICE_IMAGE": service_image,
+            "GITHUB_OUTPUT": str(output),
+        },
+        check=True,
+        timeout=5,
+    )
+    name, image = output.read_text().rstrip("\n").split("=", 1)
+    assert (name, image) == ("image", service_image)
+    result = run_smoke({**env, "POSTGRES_IMAGE": image})
+    assert result.returncode == 0, result.stderr
+    calls = [json.loads(line) for line in trace.read_text().splitlines()]
+    assert_postgres_images(calls, service_image, 2)
+
+
+def run_smoke(env):
+    return subprocess.run(
         ["/bin/bash", SCRIPT, RUNTIME, FINAL],
         cwd=ROOT,
-        env={
-            "PATH": str(tmp_path),
-            "CLI_TRACE": str(trace),
-            "SMOKE_FAILURE": failure,
-        },
+        env=env,
         capture_output=True,
         text=True,
         timeout=15,
     )
+
+
+def assert_postgres_images(calls, image, initializer_count):
+    creates = [call for call in calls if call[0] == "create"]
+    assert [call[-1] for call in creates if "--network-alias" in call] == [image]
+    assert [
+        call[call.index("--entrypoint") + 2]
+        for call in creates
+        if "--entrypoint" in call
+    ] == [image] * initializer_count
+
+
+@pytest.mark.parametrize("image", [None, "", "postgres:latest", "--help"])
+def test_smoke_rejects_bad_postgres_image_before_using_docker(docker_cli, image):
+    trace, env = docker_cli
+    if image is not None:
+        env["POSTGRES_IMAGE"] = image
+    result = run_smoke(env)
+    assert result.returncode != 0
+    assert "Expected a versioned PostgreSQL Alpine image" in result.stderr
+    assert not trace.exists()
+
+
+@pytest.mark.parametrize(
+    ("image", "failure"),
+    [
+        ("postgres:18.6-alpine3.23", ""),
+        ("postgres:18.7-alpine3.24", ""),
+        ("postgres:18.6-alpine3.23", "unhealthy"),
+        ("postgres:18.6-alpine3.23", "volume"),
+        ("postgres:18.6-alpine3.23", "readiness"),
+    ],
+)
+def test_smoke_propagates_failures_and_cleans_up(docker_cli, image, failure):
+    trace, env = docker_cli
+    result = run_smoke({**env, "POSTGRES_IMAGE": image, "SMOKE_FAILURE": failure})
     calls = [json.loads(line) for line in trace.read_text().splitlines()]
     created = [call[2] + "-id" for call in calls if call[0] == "create"]
     volumes = [call[2] for call in calls if call[:2] == ["volume", "create"]]
@@ -109,6 +202,7 @@ match args:
     ]
     app_runs = [call for call in calls if call[0] == "create" and "--group-add" in call]
     expected_images = [RUNTIME] if failure else [RUNTIME, FINAL]
+    assert_postgres_images(calls, image, len(expected_images))
     assert [call[-1] for call in app_runs] == expected_images
     for call in app_runs:
         assert call[call.index("--network") + 1] == network
