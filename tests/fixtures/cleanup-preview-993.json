@@ -1,0 +1,47 @@
+{
+  "path": {
+    "post": {
+      "tags": ["recording"],
+      "summary": "Preview Cleanup",
+      "description": "Preview the recordings selected for cleanup without changing anything.",
+      "operationId": "preview_cleanup_api_recording_cleanup__streamer_id__preview_post",
+      "parameters": [{
+        "name": "streamer_id", "in": "path", "required": true,
+        "schema": {"type": "integer", "maximum": 2147483647, "exclusiveMinimum": 0, "title": "Streamer Id"}
+      }],
+      "requestBody": {
+        "required": true,
+        "content": {"application/json": {"schema": {"$ref": "#/components/schemas/CleanupPreviewRequest"}}}
+      },
+      "responses": {
+        "200": {
+          "description": "Successful Response",
+          "content": {"application/json": {"schema": {"$ref": "#/components/schemas/CleanupPreviewResponse"}}}
+        },
+        "422": {
+          "description": "Validation Error",
+          "content": {"application/json": {"schema": {"$ref": "#/components/schemas/HTTPValidationError"}}}
+        }
+      }
+    }
+  },
+  "schemas": {
+    "CleanupPreviewRequest": {
+      "properties": {"policy": {"anyOf": [{"$ref": "#/components/schemas/CleanupPolicySchema"}, {"type": "null"}]}},
+      "additionalProperties": false,
+      "type": "object",
+      "title": "CleanupPreviewRequest"
+    },
+    "CleanupPreviewResponse": {
+      "properties": {
+        "streamer_id": {"type": "integer", "title": "Streamer Id"},
+        "streamer_name": {"type": "string", "title": "Streamer Name"},
+        "policy_source": {"type": "string", "enum": ["draft", "saved"], "title": "Policy Source"},
+        "would_delete_count": {"type": "integer", "title": "Would Delete Count"}
+      },
+      "type": "object",
+      "required": ["streamer_id", "streamer_name", "policy_source", "would_delete_count"],
+      "title": "CleanupPreviewResponse"
+    }
+  }
+}

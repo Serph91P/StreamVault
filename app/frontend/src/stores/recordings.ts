@@ -1,5 +1,5 @@
 import { defineStore } from 'pinia'
-import { computed, ref } from 'vue'
+import { computed, reactive, ref } from 'vue'
 import { useRealtimeStore } from '@/stores/realtime'
 import {
   cleanupRecordings,
@@ -8,6 +8,7 @@ import {
   fetchRecordingSettings,
   fetchStreamerRecordingSettings,
   fetchStreamerStorageUsage,
+  previewCleanup,
   runCleanup,
   saveRecordingSettings,
   saveStreamerCleanupPolicy,
@@ -40,6 +41,7 @@ export const useRecordingStore = defineStore('recordings', () => {
   const activeRecordings = ref<ActiveRecording[]>([])
   const isLoading = ref(false)
   const error = ref<string | null>(null)
+  const pendingCleanups = reactive(new Set<number>())
 
   const hasActiveRecordings = computed(() => activeRecordings.value.length > 0)
   const activeRecordingsCount = computed(() => activeRecordings.value.length)
@@ -240,18 +242,29 @@ export const useRecordingStore = defineStore('recordings', () => {
     }
   }
 
-  async function cleanupOldRecordings(streamerId: number): Promise<CleanupResult> {
+  function hasPendingCleanup(streamerId?: number): boolean {
+    return streamerId !== undefined && pendingCleanups.has(streamerId)
+  }
+
+  async function executeCleanup(streamerId: number, run: () => Promise<CleanupResult>): Promise<CleanupResult> {
+    if (pendingCleanups.has(streamerId)) throw new Error('Cleanup already in progress')
+    pendingCleanups.add(streamerId)
     try {
       isLoading.value = true
       error.value = null
-      return await cleanupRecordings(streamerId)
+      return await run()
     } catch (err) {
       console.error('Error cleaning up recordings:', err)
       setError(err)
       throw err
     } finally {
+      pendingCleanups.delete(streamerId)
       isLoading.value = false
     }
+  }
+
+  function cleanupOldRecordings(streamerId: number): Promise<CleanupResult> {
+    return executeCleanup(streamerId, () => cleanupRecordings(streamerId))
   }
 
   function getDefaultCleanupPolicy(): CleanupPolicy {
@@ -307,21 +320,11 @@ export const useRecordingStore = defineStore('recordings', () => {
     }
   }
 
-  async function runCustomCleanup(
+  function runCustomCleanup(
     streamerId: number,
     customPolicy?: CleanupPolicy
   ): Promise<CleanupResult> {
-    try {
-      isLoading.value = true
-      error.value = null
-      return await runCleanup(streamerId, customPolicy)
-    } catch (err) {
-      console.error('Error running custom cleanup:', err)
-      setError(err)
-      throw err
-    } finally {
-      isLoading.value = false
-    }
+    return executeCleanup(streamerId, () => runCleanup(streamerId, customPolicy))
   }
 
   async function getStreamerStorageUsage(streamerId: number): Promise<StreamerStorageUsage> {
@@ -378,6 +381,8 @@ export const useRecordingStore = defineStore('recordings', () => {
     updateCleanupPolicy,
     updateStreamerCleanupPolicy,
     runCustomCleanup,
+    hasPendingCleanup,
+    previewCleanup,
     getStreamerStorageUsage,
     getAvailableCategories
   }

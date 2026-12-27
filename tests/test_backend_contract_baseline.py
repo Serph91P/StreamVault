@@ -25,6 +25,12 @@ def test_public_openapi_routes_and_middleware_preserve_verified_base():
     from app.services.system.temporary_cleanup_service import TemporaryCleanupRequest
 
     schema = copy.deepcopy(current["openapi"])
+    # #993 adds exactly one preview operation, leaving both deletion APIs intact.
+    preview_path = "/api/recording/cleanup/{streamer_id}/preview"
+    preview = json.loads((ROOT / "tests/fixtures/cleanup-preview-993.json").read_text())
+    assert schema["paths"].pop(preview_path) == preview["path"]
+    for name, definition in preview["schemas"].items():
+        assert schema["components"]["schemas"].pop(name) == definition
     operation = schema["paths"]["/api/admin/maintenance/cleanup-temp"]["post"]
     baseline_operation = expected["openapi"]["paths"][
         "/api/admin/maintenance/cleanup-temp"
@@ -206,6 +212,10 @@ def test_public_openapi_routes_and_middleware_preserve_verified_base():
         expected_routes.insert(insertion, (path, ["HEAD"], "APIRoute"))
     insertion = expected_routes.index(("/api/health/live", ["GET"], "APIRoute"))
     expected_routes.insert(insertion, ("/api/health/startup", ["GET"], "APIRoute"))
+    insertion = expected_routes.index(
+        ("/api/recording/storage/{streamer_id}", ["GET"], "APIRoute")
+    )
+    expected_routes.insert(insertion, (preview_path, ["POST"], "APIRoute"))
     assert signatures(current["routes_in_registration_order"]) == expected_routes
     assert (
         current["middleware_in_registration_order"]

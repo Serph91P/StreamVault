@@ -110,7 +110,9 @@ class ApiKeyService:
         logger.info(f"API key revoked (id={record.id}, name={record.name!r})")
         return True
 
-    def resolve_active_owner(self, raw_key: str) -> Optional[ResolvedApiKey]:
+    def resolve_active_owner(
+        self, raw_key: str, *, touch: bool = True
+    ) -> Optional[ResolvedApiKey]:
         """Resolve a key and its current active owner through one policy seam.
 
         A key is usable only while its record is active and its owner remains
@@ -139,14 +141,15 @@ class ApiKeyService:
                 )
                 if expires_at <= datetime.now(timezone.utc):
                     return None
-            # Best-effort touch; failure must not block the request.
-            try:
-                record.last_used_at = datetime.now(timezone.utc)
-                self.db.add(record)
-                self.db.commit()
-            except Exception as touch_err:
-                logger.debug(f"Could not update last_used_at: {touch_err}")
-                self.db.rollback()
+            if touch:
+                # Best-effort touch; failure must not block the request.
+                try:
+                    record.last_used_at = datetime.now(timezone.utc)
+                    self.db.add(record)
+                    self.db.commit()
+                except Exception as touch_err:
+                    logger.debug(f"Could not update last_used_at: {touch_err}")
+                    self.db.rollback()
             return ResolvedApiKey(record=record, owner=owner)
         except Exception as e:
             logger.error(f"Error resolving API key: {e}")

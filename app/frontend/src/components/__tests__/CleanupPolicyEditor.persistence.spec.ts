@@ -17,6 +17,8 @@ const channel = { streamer_id: 7, username: 'synthetic', enabled: false, twitch_
 let persisted = structuredClone(settings)
 let persistedChannel = structuredClone(channel)
 let failure: 'http' | 'network' | 'readback' | null = null
+let previewGate: Promise<void> | undefined
+let deletionGate: Promise<void> | undefined
 let writes: { url: string; body: Record<string, unknown> }[] = []
 const wrappers: ReturnType<typeof mount>[] = []
 
@@ -27,13 +29,23 @@ beforeEach(() => {
   persistedChannel = structuredClone(channel)
   writes = []
   failure = null
+  previewGate = undefined
+  deletionGate = undefined
   vi.stubGlobal('fetch', vi.fn(async (input: string, init?: RequestInit) => {
     const url = String(input)
     if (init?.method === 'POST') {
-      const body = JSON.parse(String(init.body))
+      const body = init.body ? JSON.parse(String(init.body)) : {}
       writes.push({ url, body })
       if (failure === 'network') throw new TypeError('Failed to fetch')
       if (failure === 'http') return new Response('{}', { status: 500 })
+      if (url === '/api/recording/cleanup/7/preview') {
+        await previewGate
+        return Response.json({ streamer_id: 7, streamer_name: 'synthetic', policy_source: body.policy ? 'draft' : 'saved', would_delete_count: 2 })
+      }
+      if (/^\/api\/recording\/cleanup\/7(?:\/custom)?$/.test(url)) {
+        await deletionGate
+        return Response.json({ message: 'Cleaned up 2 recordings', deleted_count: 2, deleted_paths: [] })
+      }
       if (url === '/api/recording/settings') persisted = body
       else if (url === '/api/recording/streamers/7/cleanup-policy') persistedChannel = { ...persistedChannel, ...body }
       else throw new Error(`Unexpected write ${url}`)
@@ -80,6 +92,10 @@ function expectDraft(form: Awaited<ReturnType<typeof editor>>['form']) {
   expect((form.get('input[type="number"]').element as HTMLInputElement).value).toBe('37')
   expect((form.findAll('input[type="checkbox"]').at(-1)!.element as HTMLInputElement).checked).toBe(false)
   expect(Array.from((form.get('select[multiple]').element as HTMLSelectElement).selectedOptions, option => option.value)).toEqual(['Synthetic'])
+}
+
+function previewButton(form: Awaited<ReturnType<typeof editor>>['form'], source = 'unsaved policy') {
+  return form.findAll('button').find(button => button.text() === `Preview ${source}`)!
 }
 
 describe.each([true, false])('cleanup persistence isGlobal=%s', isGlobal => {
@@ -145,4 +161,105 @@ it('does not claim success without a channel target', async () => {
   expect(wrapper.emitted('saved')).toBeUndefined()
   expect(wrapper.find('.message.error').exists()).toBe(true)
   expect(writes).toHaveLength(0)
+})
+
+it('previews the unsaved draft through the preview endpoint and invalidates the result on edit', async () => {
+  const { form, store } = await editor(false)
+  await previewButton(form).trigger('click')
+  await flushPromises()
+  expect(writes).toEqual([{ url: '/api/recording/cleanup/7/preview', body: { policy: draft } }])
+  expect(form.get('[role="status"]').text()).toMatch(/synthetic.*unsaved.*would delete 2/i)
+  expectDraft(form)
+  expect(store.streamerSettings[0]?.cleanup_policy).toEqual(original)
+  await form.get('input[type="number"]').setValue('38')
+  expect(form.find('[role="status"]').exists()).toBe(false)
+  expect(writes).toHaveLength(1)
+})
+
+it('retains the unsaved draft when preview fails, without posting any deletion', async () => {
+  const { form } = await editor(false)
+  failure = 'http'
+  await previewButton(form).trigger('click')
+  await flushPromises()
+  expect(form.find('[role="status"]').exists()).toBe(false)
+  expect(form.get('.message.error').text()).toMatch(/preview/i)
+  expectDraft(form)
+  expect(writes).toEqual([{ url: '/api/recording/cleanup/7/preview', body: { policy: draft } }])
+})
+
+it('does not send an invalid draft or confirm a different threshold', async () => {
+  const confirm = vi.spyOn(window, 'confirm').mockReturnValue(true)
+  const { form } = await editor(false)
+  await form.get('input[type="number"]').setValue('0')
+  await previewButton(form).trigger('click')
+  await form.findAll('button').find(button => button.text() === 'Apply Unsaved Policy (Deletes Recordings)')!.trigger('click')
+  await flushPromises()
+  expect(writes).toEqual([])
+  expect(confirm).not.toHaveBeenCalled()
+  expect(form.get('.message.error').text()).toMatch(/positive whole number/i)
+})
+
+it('does not publish the in-flight preview after an edit, even if the draft is restored', async () => {
+  const { form } = await editor(false)
+  let release!: () => void
+  previewGate = new Promise(resolve => { release = resolve })
+  const button = previewButton(form)
+  await Promise.all([button.trigger('click'), button.trigger('click')])
+  expect(button.attributes('disabled')).toBeDefined()
+  await form.get('input[type="number"]').setValue('38')
+  await form.get('input[type="number"]').setValue('37')
+  release()
+  await flushPromises()
+  expect(form.find('[role="status"]').exists()).toBe(false)
+  expect(button.attributes('disabled')).toBeUndefined()
+  expect(writes).toEqual([{ url: '/api/recording/cleanup/7/preview', body: { policy: draft } }])
+})
+
+it('uses the saved effective policy explicitly when the draft fields are disabled', async () => {
+  const { form } = await editor(false)
+  await form.get('input[type="checkbox"]').setValue(true)
+  await previewButton(form, 'saved effective policy').trigger('click')
+  await flushPromises()
+  expect(writes).toEqual([{ url: '/api/recording/cleanup/7/preview', body: {} }])
+  expect(form.get('[role="status"]').text()).toMatch(/synthetic.*saved effective policy.*would delete 2/i)
+})
+
+it('does not send a second cleanup while the previous editor has a pending deletion', async () => {
+  const confirm = vi.spyOn(window, 'confirm').mockReturnValue(true)
+  const first = await editor(false)
+  let release!: () => void
+  deletionGate = new Promise(resolve => { release = resolve })
+  const saved = (form: typeof first.form) => form.findAll('button').find(button => button.text() === 'Run Cleanup Now')!
+  try {
+    await saved(first.form).trigger('click')
+    first.wrapper.unmount()
+    wrappers.splice(wrappers.indexOf(first.wrapper), 1)
+    const reopened = await editor(false)
+    const pending = reopened.form.findAll('button').find(button => button.text() === 'Cleaning...')!
+    expect(pending.attributes('disabled')).toBeDefined()
+    await pending.trigger('click')
+    expect(writes.map(item => item.url)).toEqual(['/api/recording/cleanup/7'])
+    expect(confirm).toHaveBeenCalledOnce()
+  } finally {
+    release()
+    await flushPromises()
+  }
+})
+
+it.each([
+  ['Run Cleanup Now', '/api/recording/cleanup/7'],
+  ['Apply Unsaved Policy (Deletes Recordings)', '/api/recording/cleanup/7/custom'],
+])('requires explicit confirmation and sends one deletion on double click: %s', async (action, url) => {
+  const confirm = vi.spyOn(window, 'confirm').mockReturnValue(false)
+  const { form } = await editor(false)
+  const button = form.findAll('button').find(item => item.text() === action)!
+  await button.trigger('click')
+  expect(writes).toEqual([])
+  expect(confirm).toHaveBeenCalledOnce()
+  expectDraft(form)
+  confirm.mockReturnValue(true)
+  await Promise.all([button.trigger('click'), button.trigger('click')])
+  await flushPromises()
+  expect(confirm).toHaveBeenCalledTimes(2)
+  expect(writes.map(item => item.url)).toEqual([url])
 })

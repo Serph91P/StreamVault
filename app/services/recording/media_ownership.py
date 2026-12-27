@@ -81,6 +81,19 @@ def physical_state(identity: LocalCapture) -> CaptureState:
     return CaptureState.ALIVE
 
 
+def lease_capture_state(lease: TwitchUpstreamLease) -> CaptureState:
+    if lease.state in {"STARTING", "ROTATING", "RECOVERING"}:
+        return CaptureState.UNKNOWN
+    return physical_state(
+        LocalCapture(
+            lease.process_pid,
+            lease.process_group_id,
+            lease.process_start_fingerprint,
+            False,
+        )
+    )
+
+
 def capture_state(
     db: Session,
     recording: Recording,
@@ -102,20 +115,7 @@ def capture_state(
         select(TwitchUpstreamLease).where(or_(*conditions)).with_for_update()
     ).all()
     states = [physical_state(local)] if local is not None else []
-    for lease in leases:
-        if lease.state in {"STARTING", "ROTATING", "RECOVERING"}:
-            states.append(CaptureState.UNKNOWN)
-        else:
-            states.append(
-                physical_state(
-                    LocalCapture(
-                        lease.process_pid,
-                        lease.process_group_id,
-                        lease.process_start_fingerprint,
-                        False,
-                    )
-                )
-            )
+    states.extend(lease_capture_state(lease) for lease in leases)
     if CaptureState.ALIVE in states:
         return CaptureState.ALIVE
     if CaptureState.UNKNOWN in states:

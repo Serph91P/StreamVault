@@ -186,6 +186,14 @@ class AuthMiddleware:
     ) -> tuple[Literal["allow", "setup", "login", "admin"], "AuthIdentity | None"]:
         from app.dependencies import AuthIdentity
 
+        # A retention preview is read-only even when authenticated via an API
+        # key or an expired legacy session. Keep all capability checks intact.
+        parts = path.strip("/").split("/")
+        read_only = (
+            len(parts) == 5
+            and parts[:3] == ["api", "recording", "cleanup"]
+            and parts[4] == "preview"
+        )
         db = self._open_session()
         try:
             service = self._auth_service(db)
@@ -197,7 +205,9 @@ class AuthMiddleware:
                         "Blocked API-key auth attempt on management endpoint %s", path
                     )
                 else:
-                    resolved = ApiKeyService(db=db).resolve_active_owner(api_key)
+                    resolved = ApiKeyService(db=db).resolve_active_owner(
+                        api_key, touch=not read_only
+                    )
                     if resolved:
                         owner = resolved.owner
                         identity = AuthIdentity(
@@ -235,7 +245,9 @@ class AuthMiddleware:
                         interactive=True,
                     )
             if session_token:
-                user = service.resolve_legacy_session(session_token)
+                user = service.resolve_legacy_session(
+                    session_token, prune_expired=not read_only
+                )
                 if user is not None:
                     return "allow", AuthIdentity(
                         subject=str(user.id),
