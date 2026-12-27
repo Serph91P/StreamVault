@@ -1,4 +1,5 @@
 import unittest
+from subprocess import CompletedProcess
 from unittest.mock import patch
 
 import retention as r
@@ -24,7 +25,7 @@ def artifact(n):
         id=100 + n,
         expired=False,
         size_in_bytes=10,
-        name="backend-base-coverage",
+        name="backend-test-results",
         workflow_run=dict(
             id=n, repository_id=REPO, head_repository_id=REPO, head_branch="develop"
         ),
@@ -87,8 +88,6 @@ class Policy(unittest.TestCase):
         self.assertEqual(len(paths), 8)
 
     def test_retry_get_only(self):
-        from subprocess import CompletedProcess
-
         fail = CompletedProcess([], 1, "HTTP/2.0 503 Unavailable\n\n{}")
         ok = CompletedProcess([], 0, 'HTTP/2.0 200 OK\n\n{"ok":true}')
         with (
@@ -100,8 +99,49 @@ class Policy(unittest.TestCase):
                 r.api("actions/artifacts/3", "DELETE")
             self.assertEqual(call.call_count, 3)
 
-    def exercise(self, apply=False, changed=None, reopened=False):
-        runs = [run(1), run(2), run(3)]
+    def test_rate_limit_responses_abort_without_retry(self):
+        for status in (403, 429):
+            for headers in (
+                "",
+                "\nRetry-After: 15",
+                "\nX-RateLimit-Remaining: 0\nX-RateLimit-Reset: 4102444800",
+                "\nRetry-After: 1\nX-RateLimit-Remaining: 0\nX-RateLimit-Reset: 4102444800",
+                "\nRetry-After: 1.5",
+                "\nX-RateLimit-Remaining: 0\nX-RateLimit-Reset: invalid",
+            ):
+                with (
+                    self.subTest(status=status, headers=headers),
+                    patch.object(r.time, "sleep") as sleep,
+                    patch.object(
+                        r.subprocess,
+                        "run",
+                        return_value=CompletedProcess(
+                            [], 1, f"HTTP/2.0 {status}{headers}\n\n{{}}"
+                        ),
+                    ) as call,
+                ):
+                    with self.assertRaisesRegex(
+                        RuntimeError, f"HTTP {status}.*fresh inventory"
+                    ):
+                        r.api("actions/runs")
+                    call.assert_called_once()
+                    sleep.assert_not_called()
+
+    def test_rate_limited_delete_is_not_replayed(self):
+        fail = CompletedProcess([], 1, "HTTP/2.0 429\nRetry-After: 15\n\n{}")
+        with (
+            patch.object(r.time, "sleep") as sleep,
+            patch.object(r.subprocess, "run", return_value=fail) as call,
+        ):
+            with self.assertRaisesRegex(RuntimeError, "DELETE .*HTTP 429"):
+                r.api("actions/artifacts/3", "DELETE")
+            call.assert_called_once()
+            sleep.assert_not_called()
+
+    def exercise(self, apply=False, changed=None, reopened=False, artifacts=None):
+        runs = [dict(run(1), conclusion="failure"), run(2), run(3)]
+        if artifacts is None:
+            artifacts = [artifact(1)]
         caches = [
             dict(id=i, ref=ref, size_in_bytes=20)
             for i, ref in enumerate(
@@ -136,7 +176,7 @@ class Policy(unittest.TestCase):
                 return dict(run(n), **(changed or {}).get(n, {}))
             field, rows = {
                 "actions/runs": ("workflow_runs", runs),
-                "actions/artifacts": ("artifacts", [artifact(1)]),
+                "actions/artifacts": ("artifacts", artifacts),
                 "actions/caches": ("actions_caches", caches),
             }[path.split("?")[0]]
             return {field: rows, "total_count": len(rows)}
@@ -151,6 +191,15 @@ class Policy(unittest.TestCase):
         self.assertEqual((report["artifact_bytes"], report["cache_bytes"]), (10, 20))
         self.assertCountEqual(
             self.exercise(True)[1], ["actions/artifacts/101", "actions/caches/4"]
+        )
+
+    def test_failed_run_keeps_unexpired_baseline_for_consumer_only_rerun(self):
+        # A later Backend Tests rerun downloads the earlier successful job's upload.
+        baseline = dict(artifact(1), id=201, name="backend-base-coverage")
+        report, deletes = self.exercise(True, artifacts=[baseline, artifact(1)])
+        self.assertCountEqual(deletes, ["actions/artifacts/101", "actions/caches/4"])
+        self.assertEqual(
+            (report["artifact_candidates"], report["artifact_bytes"]), (1, 10)
         )
 
     def test_reopened_or_rerunning_target_or_witness(self):

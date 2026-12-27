@@ -10,8 +10,9 @@ from collections import defaultdict
 
 REPO = 823782884
 NAME = "Serph91P/StreamVault"
+TEST_WORKFLOW = 238197179
 # docker-build, release, security-scan, test. Never include dynamic GitHub workflows.
-WORKFLOWS = {114530715, 226893829, 238197180, 238197179}
+WORKFLOWS = {114530715, 226893829, 238197180, TEST_WORKFLOW}
 
 
 def positive(value):
@@ -50,6 +51,9 @@ def candidates(runs, artifacts):
         if not run or item["expired"] is not False:
             continue
         key = group(run)
+        # Rerunning only Backend Tests can reuse this upload from a completed run.
+        if key[0] == TEST_WORKFLOW and item.get("name") == "backend-base-coverage":
+            continue
         if (
             link.get("repository_id"),
             link.get("head_repository_id"),
@@ -89,10 +93,13 @@ def api(path, method="GET"):
             status = int(match[1]) if match else 0
             if not reply.returncode and status == (200 if method == "GET" else 204):
                 return json.loads(body) if method == "GET" else None
+            # On 403/429, stop for a fresh run rather than retry before the limit clears.
+            if status not in (0, 500, 502, 503, 504):
+                break
             retry = re.search(r"^retry-after: *(\d+)", headers, re.I | re.M)
             if retry:
                 delay = max(delay, int(retry[1]))
-            if status not in (0, 429, 500, 502, 503, 504) or delay > 60:
+            if delay > 60:
                 break
         except subprocess.TimeoutExpired:
             status = 0
@@ -179,7 +186,7 @@ def clean(request, apply=False):
                 report["deleted"] += 1
                 time.sleep(1)
         for item, run, keep in old[:40]:
-            # Recheck the producer last: it can also be a live coverage consumer.
+            # Recheck the artifact's run last to minimize the window for a rerun.
             if all(unchanged(request, row) for row in [*keep, run]):
                 request(f"actions/artifacts/{item['id']}", "DELETE")
                 report["deleted"] += 1
