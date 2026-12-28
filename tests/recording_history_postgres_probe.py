@@ -1,0 +1,100 @@
+"""Run explicitly with pytest and an isolated STREAMVAULT_POSTGRES_TEST_URL."""
+
+import os
+from uuid import uuid4
+
+from sqlalchemy import create_engine, event
+from sqlalchemy.orm import Session
+
+from app.database import Base
+from app.models import Recording, RecordingProcessingState, Stream, Streamer
+from app.routes.recordings import get_latest_recording, get_recent_recordings
+
+
+CATALOG_SIZE = 100_000
+
+
+def catalog_rows(plan, relation):
+    own = 0
+    if plan.get("Relation Name") == relation:
+        own = (plan["Actual Rows"] + plan.get("Rows Removed by Filter", 0)) * plan[
+            "Actual Loops"
+        ]
+    return own + sum(catalog_rows(child, relation) for child in plan.get("Plans", ()))
+
+
+def test_history_catalog_work_does_not_scale_with_page_size():
+    engine = create_engine(os.environ["STREAMVAULT_POSTGRES_TEST_URL"])
+    try:
+        with engine.connect() as conn, conn.begin() as transaction:
+            schema = f"history_probe_{uuid4().hex}"
+            conn.exec_driver_sql(f"CREATE SCHEMA {schema}")
+            conn.exec_driver_sql(f"SET LOCAL search_path TO {schema}")
+            Base.metadata.create_all(
+                conn,
+                tables=[
+                    model.__table__
+                    for model in (Streamer, Stream, Recording, RecordingProcessingState)
+                ],
+                checkfirst=False,
+            )
+            conn.exec_driver_sql(
+                "INSERT INTO streamers (id, username, twitch_id, is_test_data) "
+                "VALUES (1, 'sample', 'sample', false)"
+            )
+            conn.exec_driver_sql(
+                "INSERT INTO streams (id, streamer_id, recording_path) "
+                f"SELECT n, 1, '/synthetic/' || n || '.mp4' FROM generate_series(1, {CATALOG_SIZE}) n"
+            )
+            conn.exec_driver_sql(
+                "INSERT INTO recordings (id, stream_id, start_time, end_time, status, path) "
+                "SELECT id, id, timestamp '2020-01-01', timestamp '2020-01-01' + id * interval '1 minute', "
+                "'completed', '/synthetic/' || id || '.ts' FROM streams"
+            )
+            conn.exec_driver_sql(
+                "INSERT INTO recording_processing_state "
+                "(recording_id, stream_id, streamer_id, mp4_remux_status, mp4_validation_status, "
+                "metadata_status, chapters_status, thumbnail_status, cleanup_status) "
+                "SELECT id, id, streamer_id, 'completed', 'completed', "
+                "'completed', 'completed', 'completed', 'completed' FROM streams"
+            )
+            for table in (
+                "streamers",
+                "streams",
+                "recordings",
+                "recording_processing_state",
+            ):
+                conn.exec_driver_sql(f"ANALYZE {table}")
+
+            for limit in (1, 10, 50):
+                statements = []
+
+                def capture(_conn, _cursor, sql, params, context, _executemany):
+                    assert context.compiled.statement.is_select
+                    statements.append((sql, params))
+
+                event.listen(conn, "before_cursor_execute", capture)
+                try:
+                    with Session(conn) as session:
+                        if limit == 1:
+                            rows = [get_latest_recording(session)["recording"]]
+                        else:
+                            rows = get_recent_recordings(limit, session)["recordings"]
+                finally:
+                    event.remove(conn, "before_cursor_execute", capture)
+                assert [(r["id"], r["file_path"]) for r in rows] == [
+                    (i, f"/synthetic/{i}.mp4")
+                    for i in range(CATALOG_SIZE, CATALOG_SIZE - limit, -1)
+                ]
+                ((sql, params),) = statements
+                plan = conn.exec_driver_sql(
+                    "EXPLAIN (ANALYZE, FORMAT JSON, TIMING OFF) " + sql, params
+                ).scalar_one()[0]["Plan"]
+                # Count visited rows, not planner node types or elapsed time.
+                # Allow one streams pass, two recordings passes (page + claims),
+                # plus ample room for keyed lookups, including missing siblings.
+                assert catalog_rows(plan, "streams") <= CATALOG_SIZE + 10 * limit
+                assert catalog_rows(plan, "recordings") <= 2 * CATALOG_SIZE + 10 * limit
+            transaction.rollback()
+    finally:
+        engine.dispose()

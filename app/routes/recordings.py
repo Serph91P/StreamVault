@@ -55,14 +55,15 @@ def _read_recording_history(
         .cte("publication_candidates")
     )
 
-    # Check the whole catalog for the page's keys, not the catalog per result row.
+    # Keep page-key membership as a filter, not a semi-join that can put a
+    # full catalog scan inside a loop over the page's keys (PostgreSQL 19).
     other_capture = aliased(Recording)
     capture_claims = (
         select(other_capture.path, func.count().label("claims"))
         .where(
             other_capture.path.in_(
                 select(candidates.c.path).union_all(select(candidates.c.recording_path))
-            )
+            ).is_(True)
         )
         .group_by(other_capture.path)
         .cte("capture_claims")
@@ -70,7 +71,11 @@ def _read_recording_history(
     other_stream = aliased(Stream)
     shared_stream_paths = (
         select(other_stream.recording_path)
-        .where(other_stream.recording_path.in_(select(candidates.c.recording_path)))
+        .where(
+            other_stream.recording_path.in_(select(candidates.c.recording_path)).is_(
+                True
+            )
+        )
         .group_by(other_stream.recording_path)
         .having(func.count() > 1)
     )
