@@ -15,6 +15,7 @@ import sys
 
 from sqlalchemy import inspect, text
 from sqlalchemy.engine import make_url
+from alembic import command
 from alembic.script import ScriptDirectory
 
 from app.database import database_lifecycle
@@ -78,6 +79,7 @@ def _run_single() -> None:
 
 
 def _restore_actual_pre_alembic_fixture(connection):
+    command.downgrade(MigrationService._alembic_config(connection), "20261116_eventsub")
     # Historical applications did not have these known candidate tables.
     connection.execute(text("DROP INDEX ix_stream_events_delivery_key"))
     connection.execute(text("ALTER TABLE stream_events DROP COLUMN delivery_key"))

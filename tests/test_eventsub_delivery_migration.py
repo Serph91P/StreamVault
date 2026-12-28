@@ -50,6 +50,11 @@ def migrated_events(request, tmp_path):
         migrations = MigrationService.for_engine(engine)
         # Numbered legacy DDL contains PostgreSQL functions; this is its SQLite table equivalent.
         with engine.begin() as connection:
+            connection.execute(
+                text(
+                    "CREATE TABLE recordings (id INTEGER PRIMARY KEY, status VARCHAR NOT NULL, end_time DATETIME)"
+                )
+            )
             connection.execute(text("CREATE TABLE streams (id INTEGER PRIMARY KEY)"))
             connection.execute(text("INSERT INTO streams VALUES (1)"))
             connection.execute(
@@ -160,5 +165,5 @@ def test_delivery_migration_preserves_legacy_and_uniqueness_after_restart(
             connection.execute(
                 text("SELECT version_num FROM alembic_version")
             ).scalar_one()
-            == "20261116_eventsub"
+            == "20261228_recording_history"
         )
