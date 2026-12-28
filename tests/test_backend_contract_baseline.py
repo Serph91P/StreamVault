@@ -245,6 +245,10 @@ def test_environment_names_and_static_defaults_preserve_verified_base():
 
 
 def test_feature_model_layout_preserves_canonical_postgresql_schema():
+    # Register the complete schema without relying on the OpenAPI test running first.
+    from app import models  # noqa: F401
+    from app.utils import token_store  # noqa: F401
+
     dialect = postgresql.dialect()
     current = [
         {
@@ -275,6 +279,13 @@ def test_feature_model_layout_preserves_canonical_postgresql_schema():
         [
             *events["indexes_postgresql"],
             "CREATE UNIQUE INDEX ix_stream_events_delivery_key ON stream_events (delivery_key)",
+        ]
+    )
+    recordings = next(entry for entry in expected if entry["table"] == "recordings")
+    recordings["indexes_postgresql"] = sorted(
+        [
+            *recordings["indexes_postgresql"],
+            "CREATE INDEX idx_recordings_status_end_time ON recordings (status, end_time)",
         ]
     )
     assert [
