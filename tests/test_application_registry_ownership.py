@@ -127,7 +127,7 @@ async def test_factory_registries_and_signed_callbacks_never_borrow_peer_state(
         monkeypatch.setattr(
             MigrationService,
             "for_engine",
-            lambda _: SimpleNamespace(run_safe_migrations=lambda: False),
+            lambda _: SimpleNamespace(run_safe_migrations=lambda **_: False),
         )
         with pytest.raises(RuntimeError, match="migrations"):
             async with lifespan(applications[0]):
