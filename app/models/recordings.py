@@ -23,6 +23,7 @@ class Recording(Base):
     __table_args__ = (
         Index("idx_recordings_stream_status", "stream_id", "status"),
         Index("idx_recordings_status_time", "status", "start_time"),
+        Index("idx_recordings_status_end_time", "status", "end_time"),
         {"extend_existing": True},
     )
 

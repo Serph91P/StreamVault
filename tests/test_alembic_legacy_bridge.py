@@ -90,6 +90,11 @@ def _record_complete_legacy_history(target):
     with target.begin() as connection:
         connection.execute(
             text(
+                "CREATE TABLE recordings (id INTEGER PRIMARY KEY, status VARCHAR NOT NULL, end_time DATETIME)"
+            )
+        )
+        connection.execute(
+            text(
                 "CREATE TABLE stream_events (id INTEGER PRIMARY KEY, stream_id INTEGER NOT NULL, event_type VARCHAR NOT NULL, title VARCHAR, category_name VARCHAR, language VARCHAR, timestamp DATETIME)"
             )
         )
@@ -142,7 +147,7 @@ def test_bridge_stamps_complete_legacy_history_without_touching_application_data
             connection.execute(
                 text("SELECT version_num FROM alembic_version")
             ).scalar_one()
-            == "20261116_eventsub"
+            == "20261228_recording_history"
         )
 
     # Immediate restart is a no-op and preserves both identity and data.
@@ -213,4 +218,4 @@ def test_documented_historical_alias_is_accepted(bridge_engine):
         revision = connection.execute(
             text("SELECT version_num FROM alembic_version")
         ).scalar_one()
-    assert revision == "20261116_eventsub"
+    assert revision == "20261228_recording_history"

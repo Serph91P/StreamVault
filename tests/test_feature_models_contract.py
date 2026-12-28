@@ -164,6 +164,14 @@ def test_feature_model_metadata_preserves_pre_extraction_sqlite_and_postgres_abi
                 "CREATE UNIQUE INDEX ix_stream_events_delivery_key ON stream_events (delivery_key)",
             ]
         )
+    # #1206 adds the same non-unique history index on SQLite and PostgreSQL.
+    for ddl in baseline["Recording"]["ddl"].values():
+        ddl["indexes"] = sorted(
+            [
+                *ddl["indexes"],
+                "CREATE INDEX idx_recordings_status_end_time ON recordings (status, end_time)",
+            ]
+        )
     for name, definition in additions.items():
         assert current.pop(name) == definition
     assert current == baseline
