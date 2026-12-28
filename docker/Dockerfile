@@ -98,7 +98,7 @@ RUN --mount=type=cache,target=/root/.npm \
         echo "✅ Using pre-built frontend from CI/CD pipeline"; \
     elif [ "$BUILD_ENV" = "production" ]; then \
         echo "📦 Building frontend in production mode..."; \
-        npm ci --no-audit; \
+        npm ci --no-audit || exit $?; \
         rm -rf dist; \
         if ! npm run build; then \
             echo "⚠️ Build failed, cleaning cache and retrying..."; \
