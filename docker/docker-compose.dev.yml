@@ -67,7 +67,7 @@ services:
       - streamvault_network
 
   db:
-    image: postgres:18-alpine
+    image: postgres:19.0-alpine3.25
     container_name: streamvault_db_dev
     
     # Development database resource limits

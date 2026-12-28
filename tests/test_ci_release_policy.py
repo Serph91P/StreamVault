@@ -3,6 +3,7 @@
 import json
 import os
 from pathlib import Path
+import runpy
 import subprocess
 import sys
 
@@ -11,6 +12,7 @@ import yaml
 
 
 ROOT = Path(__file__).resolve().parents[1]
+POSTGRES_IMAGE = "postgres:19.0-alpine3.25"
 
 
 def jobs(workflow):
@@ -53,12 +55,74 @@ def test_release_creation_retains_main_and_tags_but_excludes_develop():
     assert release["needs"] == ["prepare", "build-and-push"]
 
 
+@pytest.mark.parametrize("compose", ["docker-compose.yml", "docker-compose.dev.yml"])
+def test_compose_uses_pinned_postgres_and_preserves_existing_storage(compose):
+    config = yaml.safe_load((ROOT / "docker" / compose).read_text())
+    db = config["services"]["db"]
+    assert db["image"] == POSTGRES_IMAGE
+    assert db["volumes"] == ["db_data:/var/lib/postgresql"]
+    assert config["volumes"]["db_data"] is None
+    assert "PGDATA" not in db["environment"]
+    assert not {"entrypoint", "command"} & db.keys()
+
+
+def test_fresh_migration_smoke_runs_pinned_postgres(tmp_path):
+    # Observe the real shell invocation, stopping at the first container run.
+    docker = tmp_path / "docker"
+    docker.write_text(
+        '#!/bin/bash\nif [[ "$1" == run ]]; then printf "%s\\n" "${!#}" >&2; exit 73; fi\n'
+    )
+    docker.chmod(0o755)
+    result = subprocess.run(
+        ["bash", str(ROOT / "tests/run_fresh_postgres_proxy_migrations.sh")],
+        env={"PATH": f"{tmp_path}:{Path(sys.executable).parent}:{os.defpath}"},
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert result.returncode == 73, result.stderr
+    assert result.stderr.strip() == POSTGRES_IMAGE
+
+
+def test_backend_comparison_runs_and_reports_pinned_postgres(tmp_path, monkeypatch):
+    script = ROOT / "tests/performance/run_backend_comparison.py"
+    output = tmp_path / "result"
+    calls = []
+
+    def stop_at_first_container(args, **kwargs):
+        calls.append(args)
+        raise subprocess.CalledProcessError(73, args)
+
+    monkeypatch.setattr(subprocess, "run", stop_at_first_container)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            str(script),
+            "--image",
+            "synthetic",
+            "--source-head",
+            "fixture",
+            "--output",
+            str(output),
+        ],
+    )
+    with pytest.raises(subprocess.CalledProcessError, match="73"):
+        runpy.run_path(str(script), run_name="__main__")
+    (run,) = calls
+    assert run[:2] == ["docker", "run"]
+    assert run[-1] == POSTGRES_IMAGE
+    assert (
+        json.loads((output / "result.json").read_text())["pg_image"] == POSTGRES_IMAGE
+    )
+
+
 @pytest.mark.parametrize("workflow", ["release.yml", "docker-build.yml"])
 def test_migration_configuration_uses_a_real_isolated_postgres_service(workflow):
     test = jobs(workflow)["test"]
     assert test["timeout-minutes"] == 25
     postgres = test["services"]["postgres"]
-    assert postgres["image"] == "postgres:18.6-alpine3.23"
+    assert postgres["image"] == POSTGRES_IMAGE
     assert "pg_isready" in postgres["options"]
     assert postgres["ports"] == ["5432:5432"]
     migration = next(
