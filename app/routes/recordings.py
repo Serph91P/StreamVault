@@ -34,7 +34,7 @@ def _read_recording_history(
     page = (
         select(Recording)
         .where(Recording.status == "completed")
-        .order_by(Recording.end_time.desc())
+        .order_by(Recording.end_time.desc(), Recording.id.desc())
         .limit(limit)
         .cte("history_page")
     )
@@ -103,7 +103,7 @@ def _read_recording_history(
         .outerjoin(history_recording.stream)
         .options(contains_eager(history_recording.stream).joinedload(Stream.streamer))
         .outerjoin(candidates, candidates.c.id == history_recording.id)
-        .order_by(history_recording.end_time.desc())
+        .order_by(history_recording.end_time.desc(), history_recording.id.desc())
     )
     results = []
     for recording, publication in db.execute(statement):
