@@ -170,6 +170,51 @@ async def test_history_switches_only_the_completed_capture_path(tmp_path, endpoi
         assert (await client.get(f"{RECENT}?limit=51")).status_code == 422
 
 
+@pytest.mark.parametrize("tie_count", [3, 60])
+async def test_history_ties_have_stable_descending_id_prefixes(tmp_path, tie_count):
+    root = tmp_path / "owner"
+    async with history_app(root) as (client, sessions, statements, _):
+        with sessions.begin() as db:
+            db.add(Streamer(id=1, username="sample", twitch_id="sample"))
+            db.flush()
+            db.add(Stream(id=1, streamer_id=1))
+            db.flush()
+            tied_end = START + timedelta(minutes=2)
+            for i in range(1, tie_count + 1):
+                tied = capture(i, 1, str(root / f"{i}.ts"))
+                tied.end_time = tied_end
+                db.add(tied)
+            older = capture(70, 1, str(root / "older.ts"))
+            without_end = capture(71, 1, str(root / "without-end.ts"))
+            without_end.end_time = None
+            failed = capture(72, 1, str(root / "failed.ts"), status="failed")
+            failed.end_time = tied_end
+            db.add_all([older, without_end, failed])
+
+        # SQLite sorts NULL last for DESC; the larger IDs don't outrank newer ends.
+        expected = [*range(tie_count, 0, -1), 70, 71]
+        for _ in range(2):
+            latest, _ = await read_history(client, statements, LATEST)
+            pages = {}
+            for limit in (1, 10, 50):
+                payload, _ = await read_history(
+                    client, statements, f"{RECENT}?limit={limit}"
+                )
+                pages[limit] = payload["recordings"]
+                assert [row["id"] for row in pages[limit]] == expected[:limit]
+
+            assert latest["recording"] == pages[1][0]
+            assert pages[1] == pages[50][:1]
+            assert pages[10] == pages[50][:10]
+
+        # SQLite can happen to preserve the inner order. Assert the order at
+        # both SQL boundaries so the regression doesn't rely on a query plan.
+        (sql,) = (sql for sql, _ in statements if "FROM recordings" in sql)
+        sql = " ".join(sql.split())
+        assert "ORDER BY recordings.end_time DESC, recordings.id DESC LIMIT " in sql
+        assert sql.endswith("ORDER BY history_page.end_time DESC, history_page.id DESC")
+
+
 async def test_history_catalog_work_is_bounded_for_a_wider_page(tmp_path):
     root = tmp_path / "owner"
     async with history_app(root) as (client, sessions, statements, _):
