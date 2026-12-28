@@ -55,8 +55,10 @@ Run the backend commands from the repository root. The examples use Bash on Linu
    You can run the [backend smoke test](#backend-smoke-test) now, before configuring the app.
 
 3. **Prepare a development database** on a dedicated, non-production PostgreSQL
-   instance already reachable from the host running Python. Use PostgreSQL 18 to
-   match the development Compose image. Create a database and give the development
+   instance already reachable from the host running Python. Use the PostgreSQL
+   major version of the image pinned at `services.db.image` in this checkout's
+   [development Compose file](docker/docker-compose.dev.yml).
+   Create a database and give the development
    role permission to create and modify its schema. Do not use shared or production data.
 
    `db` in `docker/docker-compose.dev.yml` is reachable as `db:5432` on the Compose
