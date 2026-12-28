@@ -155,6 +155,23 @@ def test_empty_channel_list(catalog_engine):
         assert StreamerRepository(db).get_all_streamers() == []
 
 
+@pytest.mark.parametrize(
+    "stored_enabled, expected_enabled", [(False, False), (None, True)]
+)
+def test_single_channel_list_recording_enabled(
+    catalog_engine, stored_enabled, expected_enabled
+):
+    with Session(catalog_engine) as db, db.begin():
+        db.add(channel(1))
+        if stored_enabled is not None:
+            db.add(StreamerRecordingSettings(streamer_id=1, enabled=stored_enabled))
+
+    with Session(catalog_engine) as db:
+        rows = StreamerRepository(db).get_all_streamers()
+
+    assert [(row.id, row.recording_enabled) for row in rows] == [(1, expected_enabled)]
+
+
 def test_channel_list_uses_default_if_settings_cannot_be_read(catalog_engine):
     with Session(catalog_engine) as db, db.begin():
         db.add_all([channel(1), channel(2)])
@@ -165,9 +182,12 @@ def test_channel_list_uses_default_if_settings_cannot_be_read(catalog_engine):
     assert {row.id: row.recording_enabled for row in rows} == {1: True, 2: True}
 
 
-def test_channel_list_does_not_default_settings_in_unusable_transaction(catalog_engine):
+@pytest.mark.parametrize("visible_channels", [1, 2])
+def test_channel_list_does_not_default_settings_in_unusable_transaction(
+    catalog_engine, visible_channels
+):
     with Session(catalog_engine) as db, db.begin():
-        db.add_all([channel(1), channel(2)])
+        db.add_all([channel(1), channel(2, test_data=visible_channels == 1)])
     StreamerRecordingSettings.__table__.drop(catalog_engine)
 
     def invalidate_on_error(context):

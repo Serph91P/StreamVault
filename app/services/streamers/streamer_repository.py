@@ -89,10 +89,8 @@ class StreamerRepository:
                     enabled_by_streamer.setdefault(streamer_id, enabled)
             except Exception as e:
                 logger.warning(f"Could not check recording settings for streamers: {e}")
-                # The old loop issued another query only if more channels followed.
-                # Preserve its empty-list fallback if the transaction cannot continue.
-                if len(streamers) > 1:
-                    self.db.scalar(select(1))
+                # Only use defaults if the transaction can still execute queries.
+                self.db.scalar(select(1))
 
             result = []
             for streamer, active_stream_id in streamers:
