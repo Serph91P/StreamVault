@@ -14,7 +14,7 @@ from contextvars import ContextVar
 from functools import wraps
 from time import monotonic
 
-from typing import Optional, List, Concatenate
+from typing import Optional, List, Concatenate, TypedDict
 from app.config.settings import Settings, settings as default_settings
 from app.services.http_client import (
     HTTPClientError,
@@ -28,6 +28,14 @@ logger = logging.getLogger("streamvault")
 
 FOLLOW_MAX_PAGES = 100
 FOLLOW_FETCH_TIMEOUT = 60.0
+EVENTSUB_MAX_PAGES = 100
+EVENTSUB_FETCH_TIMEOUT = 60.0
+
+
+class EventSubSnapshot(TypedDict):
+    data: list[dict[str, object]]
+    total: int
+    pagination: dict[str, str]
 
 
 def _app_operation[**P, T](
@@ -154,20 +162,65 @@ class TwitchAPIService:
         method: str,
         *,
         subscription_id: str | None = None,
+        params: Mapping[str, str] | None = None,
         payload: Mapping[str, object] | None = None,
     ) -> HTTPReply:
         token = await self.get_access_token()
         return await self._request(
             method,
             f"{self.base_url}/eventsub/subscriptions",
-            params={"id": subscription_id} if subscription_id is not None else None,
+            params={"id": subscription_id} if subscription_id is not None else params,
             json_body=payload,
             headers={"Client-ID": self.client_id, "Authorization": f"Bearer {token}"},
         )
 
-    async def list_eventsub_subscriptions(self) -> dict[str, object]:
-        response = await self._eventsub_request("GET")
-        return self._json(response) if response.status_code == 200 else {"data": []}
+    async def list_eventsub_subscriptions(
+        self, *, user_id: str | None = None
+    ) -> EventSubSnapshot:
+        """Return a complete cursor traversal or raise, never a partial snapshot."""
+        rows: dict[str, dict[str, object]] = {}
+        cursors: set[str] = set()
+        params = {"user_id": user_id} if user_id is not None else {}
+        async with asyncio.timeout(EVENTSUB_FETCH_TIMEOUT):
+            for _ in range(EVENTSUB_MAX_PAGES):
+                response = await self._eventsub_request("GET", params=params)
+                # Retry a transient 503 once, on this page only. Do not retry a
+                # rate-limited page without the provider's reset time.
+                if response.status_code == 503:
+                    await asyncio.sleep(0.25)
+                    response = await self._eventsub_request("GET", params=params)
+                if response.status_code != 200:
+                    raise ConnectionError(
+                        f"EventSub enumeration failed: HTTP {response.status_code}"
+                    )
+
+                page = self._json(response)
+                data = page.get("data")
+                pagination = page.get("pagination")
+                if not isinstance(data, list) or not isinstance(pagination, dict):
+                    raise ValueError("Invalid EventSub page")
+                for row in data:
+                    subscription_id = row.get("id") if isinstance(row, dict) else None
+                    if not isinstance(subscription_id, str) or not subscription_id:
+                        raise ValueError("Invalid EventSub subscription identity")
+                    if "condition" in row and not isinstance(row["condition"], dict):
+                        raise ValueError("Invalid EventSub subscription condition")
+                    rows[subscription_id] = row
+
+                cursor = pagination.get("cursor", "")
+                if not isinstance(cursor, str):
+                    raise ValueError("Invalid EventSub cursor")
+                if not cursor:
+                    return {
+                        "data": list(rows.values()),
+                        "total": len(rows),
+                        "pagination": {},
+                    }
+                if cursor in cursors:
+                    raise ValueError("Repeated EventSub cursor")
+                cursors.add(cursor)
+                params["after"] = cursor
+        raise ValueError("EventSub pagination exceeded page limit")
 
     async def create_eventsub_subscription(self, payload: Mapping[str, object]) -> int:
         response = await self._eventsub_request("POST", payload=payload)

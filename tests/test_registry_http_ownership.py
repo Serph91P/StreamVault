@@ -28,8 +28,10 @@ async def test_registry_eventsub_and_user_http_use_only_their_injected_twitch_ow
     applications, clients, registries = [], [], []
     seen = []
     created = []
+    cursors = []
     versions = {"stream.online": "1", "stream.offline": "1", "channel.update": "2"}
-    state = {"reject": False, "rows": None}
+    state = {"reject": False, "rows": None, "reject_delete": False}
+    present = {"first": True, "second": True}
     caplog.set_level("DEBUG", logger="streamvault")
 
     async def subscriptions(request):
@@ -44,12 +46,22 @@ async def test_registry_eventsub_and_user_http_use_only_their_injected_twitch_ow
                 {"message": "fixture-private-provider-secret"}, status=503
             )
         if request.method == "GET":
+            after = request.query.get("after")
+            cursors.append((owner, after))
+            if state["rows"] is not None:
+                return web.json_response({"data": state["rows"], "pagination": {}})
+            if present[owner] and after is None:
+                return web.json_response(
+                    {"data": [], "pagination": {"cursor": "literal"}}
+                )
+            if present[owner]:
+                assert after == "literal"
             return web.json_response(
                 {
-                    "data": state["rows"]
-                    if state["rows"] is not None
-                    else [{"id": f"{owner}-existing", "status": "enabled"}],
-                    "pagination": {"cursor": "literal"},
+                    "data": [{"id": f"{owner}-existing", "status": "enabled"}]
+                    if present[owner]
+                    else [],
+                    "pagination": {},
                 }
             )
         if request.method == "POST":
@@ -72,6 +84,11 @@ async def test_registry_eventsub_and_user_http_use_only_their_injected_twitch_ow
             }
             return web.json_response({"data": []}, status=202)
         assert request.query["id"] == f"{owner}-existing"
+        if state["reject_delete"]:
+            return web.Response(status=503)
+        present[owner] = False
+        if state["rows"] is not None:
+            state["rows"] = []
         return web.Response(status=204)
 
     async def users(request):
@@ -141,7 +158,8 @@ async def test_registry_eventsub_and_user_http_use_only_their_injected_twitch_ow
             await registry.subscribe_to_events(f"user-{name}")
             assert await registry.list_subscriptions() == {
                 "data": [{"id": f"{name}-existing", "status": "enabled"}],
-                "pagination": {"cursor": "literal"},
+                "pagination": {},
+                "total": 1,
             }
             assert (
                 await registry.verify_subscription(f"{name}-existing", max_attempts=2)
@@ -158,7 +176,12 @@ async def test_registry_eventsub_and_user_http_use_only_their_injected_twitch_ow
 
         await asyncio.gather(exercise(0, "first"), exercise(1, "second"))
         assert sum(method == "POST" for _, method, _ in seen) == 6
-        assert sum(method == "GET" for _, method, _ in seen) == 4
+        assert sum(method == "GET" for _, method, _ in seen) == 14
+        for owner in ("first", "second"):
+            assert [after for name, after in cursors if name == owner] == [
+                None,
+                "literal",
+            ] * 3 + [None]
         assert sum(method == "DELETE" for _, method, _ in seen) == 2
         assert len(created) == 6
         assert {(owner, payload["type"]) for owner, payload in created} == {
@@ -186,10 +209,16 @@ async def test_registry_eventsub_and_user_http_use_only_their_injected_twitch_ow
             }
         ]
         await first.unsubscribe_from_events("user-first")
-        assert seen[-1] == ("first", "DELETE", "first-existing")
+        assert seen[-3:] == [
+            ("first", "GET", None),
+            ("first", "DELETE", "first-existing"),
+            ("first", "GET", None),
+        ]
+        state["rows"] = [{"id": "first-existing"}]
         assert await first.delete_all_subscriptions() == {
             "success": True,
             "results": [{"id": "first-existing", "status": "deleted"}],
+            "remaining": [],
         }
         for invalid in ("not-an-array", ["not-a-row"], [{"id": None}]):
             state["rows"] = invalid
@@ -203,17 +232,28 @@ async def test_registry_eventsub_and_user_http_use_only_their_injected_twitch_ow
         assert await first.verify_subscription("missing", max_attempts=0) is False
         assert len(seen) == before
         state["reject"] = True
-        assert await first.list_subscriptions() == {"data": []}
+        with pytest.raises(ConnectionError, match="HTTP 503"):
+            await first.list_subscriptions()
+        assert len(seen) == before + 2
+        state.update(reject=False, reject_delete=True, rows=[{"id": "first-existing"}])
         assert await first.delete_subscription("first-existing") == {
             "id": "first-existing",
             "status": "failed",
             "error": "Status code: 503",
         }
+        assert seen[-3:] == [
+            ("first", "GET", None),
+            ("first", "DELETE", "first-existing"),
+            ("first", "GET", None),
+        ]
+        before = len(seen)
+        state["reject"] = True
         await first.subscribe_to_events("user-first")
-        assert len(seen) == before + 5, (
+        assert len(seen) == before + 3, (
             "EventSub mutations must not acquire a new automatic retry policy"
         )
         state.update(reject=False, rows=None)
+        present["second"] = True
         await clients[0].close()
         assert await first.get_user_info("user-first") is None
         assert (await registries[1].list_subscriptions())["data"][0][
