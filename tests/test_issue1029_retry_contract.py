@@ -6,6 +6,7 @@ only external media startup is replaced by an actual owned local Python child.
 No live provider or Streamlink/FFmpeg capture success is claimed by these tests.
 """
 
+import asyncio
 from datetime import datetime, timedelta, timezone
 import hashlib
 import hmac
@@ -15,9 +16,11 @@ from pathlib import Path
 import socket
 import subprocess
 import sys
+from threading import Event
 from types import SimpleNamespace
 
 from aiohttp import web
+from cachetools import TTLCache
 import httpx
 import pytest
 from sqlalchemy import event
@@ -27,6 +30,7 @@ from starlette.requests import HTTPConnection
 from app import dependencies
 from app.config.settings import Settings
 from app.database import Base, DatabaseLifecycle
+from app.events import handler_registry
 from app.lifespan import _close_application_images, _close_application_twitch
 from app.main import create_app
 from app.models import (
@@ -335,10 +339,18 @@ def payload(kind):
     }
 
 
-def signed(ctx, body, *, kind="notification", age=0, bad_signature=False):
+def signed(
+    ctx,
+    body,
+    *,
+    kind="notification",
+    age=0,
+    bad_signature=False,
+    message_id="same-synthetic-delivery",
+):
     raw = json.dumps(body, separators=(",", ":")).encode()
     timestamp = (datetime.now(timezone.utc) - timedelta(minutes=age)).isoformat()
-    message_id = "same-synthetic-delivery"
+
     signature = hmac.new(
         (
             "incorrect-synthetic-key"
@@ -582,17 +594,32 @@ async def test_update_replay_after_registry_restart_keeps_distinct_delivery_hist
 
 
 @pytest.mark.parametrize("kind", KINDS)
-@pytest.mark.parametrize("cancel", (False, True), ids=("timeout", "cancel"))
+@pytest.mark.parametrize("outcome", ("success", "error", "timeout", "cancel"))
 async def test_callback_drains_committing_worker_before_retry(
-    ctx, kind, cancel, monkeypatch
+    ctx, kind, outcome, monkeypatch, caplog
 ):
-    import asyncio
-    from threading import Event
-    from app.routes import eventsub
-
     seed(ctx, kind)
     entered, release, finished = Event(), Event(), Event()
     armed = True
+    handler_tasks = []
+    worker_calls = []
+    handler = ctx.registry.handlers[kind]
+    run_worker = handler_registry.run_in_thread_pool
+
+    async def observe_handler(data):
+        handler_tasks.append(asyncio.current_task())
+        await handler(data)
+
+    async def observe_worker(func, *args, **kwargs):
+        worker_calls.append(func.__name__)
+        return await run_worker(func, *args, **kwargs)
+
+    async def wait_for_cancellation():
+        while not handler_tasks[0].cancelling():
+            await asyncio.sleep(0.01)
+
+    monkeypatch.setitem(ctx.registry.handlers, kind, observe_handler)
+    monkeypatch.setattr(handler_registry, "run_in_thread_pool", observe_worker)
 
     def after_commit(session):
         nonlocal armed
@@ -601,42 +628,214 @@ async def test_callback_drains_committing_worker_before_retry(
             entered.set()
             assert release.wait(10)
             finished.set()
+            if outcome == "error":
+                raise SQLAlchemyError("synthetic failure after commit")
 
-    original_timeouts = eventsub.TIMEOUTS
     event.listen(ctx.database.sync_session_factory, "after_commit", after_commit)
-    if not cancel:
-        from dataclasses import replace
-
-        monkeypatch.setattr(
-            eventsub, "TIMEOUTS", replace(eventsub.TIMEOUTS, EVENT_HANDLER_TIMEOUT=0.1)
-        )
     request = signed(ctx, payload(kind))
+    clock = asyncio.get_running_loop().time
+    started = clock()
     task = asyncio.create_task(ctx.client.post("/eventsub", **request))
     try:
         assert await asyncio.to_thread(entered.wait, 5)
-        if cancel:
+        assert len(handler_tasks) == 1 and worker_calls
+        if outcome == "cancel":
             task.cancel()
-        else:
-            await asyncio.sleep(0.2)
+        if outcome in {"cancel", "timeout"}:
+            # Observe cancellation while the committed DB worker is still held.
+            # The timeout case uses the route's unmodified five-second deadline.
+            await asyncio.wait_for(wait_for_cancellation(), 8)
+            ctx.trace["cancel_ms"] = round((clock() - started) * 1000)
         assert not task.done() and not finished.is_set()
-        # In-flight duplicate must not dispatch another worker/process.
-        assert (await ctx.client.post("/eventsub", **request)).status_code == 204
+        pending = state(ctx)
+        if kind == "stream.online":
+            assert pending["stream_count"] == pending["chapters"] == 1
+            assert pending["recordings"] == [] and pending["start_attempts"] == 0
+        before_workers = worker_calls.copy()
+        duplicate_started = clock()
+        duplicate = await asyncio.wait_for(ctx.client.post("/eventsub", **request), 1)
+        ctx.trace.update(
+            pending_status=duplicate.status_code,
+            pending_ms=round((clock() - duplicate_started) * 1000),
+            pending=pending,
+        )
+        assert duplicate.status_code == 503
+        assert len(handler_tasks) == 1 and worker_calls == before_workers
+        assert state(ctx) == pending and not task.done() and not finished.is_set()
         release.set()
-        if cancel:
+        if outcome == "cancel":
             with pytest.raises(asyncio.CancelledError):
                 await task
+            ctx.trace["first_status"] = "cancelled"
         else:
-            assert (await task).status_code == 500
+            first = await task
+            ctx.trace["first_status"] = first.status_code
+            assert first.status_code == (204 if outcome == "success" else 500)
         assert finished.is_set()
         assert ctx.database.sync_engine.pool.checkedout() == 0
-        monkeypatch.setattr(eventsub, "TIMEOUTS", original_timeouts)
-        assert (await ctx.client.post("/eventsub", **request)).status_code == 204
+        if outcome != "success":
+            assert worker_calls == before_workers
+            # prepare_update can commit the chapter in the same worker after
+            # the barrier on its first commit, even while cancellation drains.
+            after_drain = pending
+            if kind == "channel.update" and outcome != "error":
+                assert pending["chapters"] == 0 and pending["stream_titles"] == [
+                    "Before"
+                ]
+                after_drain = pending | {"chapters": 1, "stream_titles": ["After"]}
+            assert state(ctx) == after_drain
+            ctx.trace["after_drain"] = after_drain
+            if outcome == "error":
+                assert any(
+                    record.exc_info is not None
+                    and isinstance(record.exc_info[1], SQLAlchemyError)
+                    and record.exc_info[1].args == ("synthetic failure after commit",)
+                    for record in caplog.records
+                )
+            elif outcome == "timeout":
+                assert f"Handler for {kind} timed out." in caplog.messages
+            retry = await ctx.client.post("/eventsub", **request)
+            assert retry.status_code == 204
+            ctx.trace["retry_status"] = retry.status_code
+        assert len(handler_tasks) == (1 if outcome == "success" else 2)
         assert_effect(ctx, kind)
+        before_workers = worker_calls.copy()
+        final = state(ctx)
+        if kind == "stream.online":
+            assert final["start_attempts"] == 1
+        completed_duplicate = await ctx.client.post("/eventsub", **request)
+        assert completed_duplicate.status_code == 204
+        assert len(handler_tasks) == (1 if outcome == "success" else 2)
+        assert worker_calls == before_workers and state(ctx) == final
+        ctx.trace.update(
+            final=final,
+            completed_duplicate_status=completed_duplicate.status_code,
+            dispatches=len(handler_tasks),
+            pool_checkedout=ctx.database.sync_engine.pool.checkedout(),
+        )
     finally:
         release.set()
         if not task.done():
             await asyncio.gather(task, return_exceptions=True)
         event.remove(ctx.database.sync_session_factory, "after_commit", after_commit)
+
+
+@pytest.mark.parametrize("cache_pressure", ("expiry", "eviction"))
+async def test_success_cache_does_not_release_active_claim(
+    ctx, monkeypatch, cache_pressure
+):
+    kind = "channel.update"
+    seed(ctx, kind)
+    now = 0
+    monkeypatch.setattr(
+        ctx.registry,
+        "_processed_events",
+        TTLCache(
+            maxsize=2 if cache_pressure == "expiry" else 1, ttl=10, timer=lambda: now
+        ),
+    )
+    body = payload(kind)
+    request = signed(ctx, body)
+    other = signed(ctx, body, message_id="distinct-delivery")
+    entered, release = asyncio.Event(), asyncio.Event()
+    handler = ctx.registry.handlers[kind]
+    calls = []
+
+    async def hold_first(data):
+        calls.append(data)
+        if len(calls) == 1:
+            entered.set()
+            await release.wait()
+        await handler(data)
+
+    monkeypatch.setitem(ctx.registry.handlers, kind, hold_first)
+    task = asyncio.create_task(ctx.client.post("/eventsub", **request))
+    try:
+        await asyncio.wait_for(entered.wait(), 2)
+        assert (
+            await asyncio.wait_for(ctx.client.post("/eventsub", **other), 2)
+        ).status_code == 204
+        assert len(calls) == 2 and state(ctx)["chapters"] == 1
+        if cache_pressure == "expiry":
+            now = 10
+        else:
+            third = signed(ctx, body, message_id="third-delivery")
+            assert (
+                await asyncio.wait_for(ctx.client.post("/eventsub", **third), 2)
+            ).status_code == 204
+        before = len(calls)
+        # The completed distinct delivery really expired or was evicted.
+        assert (
+            await asyncio.wait_for(ctx.client.post("/eventsub", **other), 2)
+        ).status_code == 204
+        assert len(calls) == before + 1
+        chapters = state(ctx)["chapters"]
+        duplicate = await asyncio.wait_for(ctx.client.post("/eventsub", **request), 1)
+        assert duplicate.status_code == 503
+        assert len(calls) == before + 1 and state(ctx)["chapters"] == chapters
+        release.set()
+        assert (await task).status_code == 204
+        assert (await ctx.client.post("/eventsub", **request)).status_code == 204
+        assert len(calls) == before + 1 and state(ctx)["chapters"] == chapters + 1
+    finally:
+        release.set()
+        if not task.done():
+            await asyncio.gather(task, return_exceptions=True)
+
+
+async def test_missing_handler_does_not_reserve_or_acknowledge_delivery(
+    ctx, monkeypatch
+):
+    kind = "channel.update"
+    seed(ctx, kind)
+    request = signed(ctx, payload(kind))
+    handler = ctx.registry.handlers[kind]
+    monkeypatch.delitem(ctx.registry.handlers, kind)
+    before = state(ctx)
+    assert (await ctx.client.post("/eventsub", **request)).status_code == 400
+    assert (await ctx.client.post("/eventsub", **request)).status_code == 400
+    assert state(ctx) == before
+    monkeypatch.setitem(ctx.registry.handlers, kind, handler)
+    assert (await ctx.client.post("/eventsub", **request)).status_code == 204
+    assert_effect(ctx, kind)
+
+
+async def test_pending_delivery_is_local_to_application(ctx, monkeypatch):
+    kind = "channel.update"
+    seed(ctx, kind)
+    request = signed(ctx, payload(kind))
+    other = create_app(settings=ctx.app.state.settings, database=ctx.database)
+    other.state.recording_manager = ctx.recorder
+    other.state.twitch_api = ctx.app.state.twitch_api
+    entered, release = asyncio.Event(), asyncio.Event()
+    handler = ctx.registry.handlers[kind]
+
+    async def hold_handler(data):
+        entered.set()
+        await release.wait()
+        await handler(data)
+
+    monkeypatch.setitem(ctx.registry.handlers, kind, hold_handler)
+    task = asyncio.create_task(ctx.client.post("/eventsub", **request))
+    try:
+        await asyncio.wait_for(entered.wait(), 2)
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=other), base_url="https://localhost:8000"
+        ) as client:
+            assert (
+                await asyncio.wait_for(client.post("/eventsub", **request), 2)
+            ).status_code == 204
+        assert_effect(ctx, kind)
+        assert not task.done()
+        release.set()
+        assert (await task).status_code == 204
+        assert_effect(ctx, kind)
+    finally:
+        release.set()
+        if not task.done():
+            await asyncio.gather(task, return_exceptions=True)
+        await _close_application_images(other)
+        await other.state.websocket_manager.close_all()
 
 
 @pytest.mark.asyncio
