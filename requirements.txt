@@ -94,7 +94,7 @@ lxml==6.2.1
     # via streamlink
 mako==1.4.3
     # via alembic
-markdown==3.11.4
+markdown==3.11.5
     # via apprise
 markupsafe==3.0.4
     # via mako
@@ -118,11 +118,11 @@ propcache==0.5.4
     #   yarl
 psutil==7.2.2
     # via streamvault
-psycopg==3.3.10
+psycopg==3.3.11
     # via
     #   sqlalchemy
     #   streamvault
-psycopg-binary==3.3.10 ; implementation_name != 'pypy'
+psycopg-binary==3.3.11 ; implementation_name != 'pypy'
     # via psycopg
 psycopg-pool==3.3.4
     # via streamvault
