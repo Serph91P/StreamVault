@@ -111,28 +111,30 @@ async def eventsub_callback(request: Request):
                 event_type = body_json.get("subscription", {}).get("type")
                 event_data = body_json.get("event")
 
-                if event_registry.is_duplicate_message(
+                message = (
                     message_id,
                     event_type,
                     (event_data or {}).get("broadcaster_user_id"),
-                ):
+                )
+                claim = event_registry.claim_message(*message)
+                if claim == "processed":
                     return Response(status_code=204)
+                if claim == "pending":
+                    return Response(status_code=503)
 
-                logger.debug(f"Processing EventSub notification: {event_type}")
-                logger.debug(f"Event data: {event_data}")
+                succeeded = False
+                try:
+                    logger.debug(f"Processing EventSub notification: {event_type}")
+                    logger.debug(f"Event data: {event_data}")
 
-                handler = event_registry.handlers.get(event_type)
-                if handler:
+                    handler = event_registry.handlers.get(event_type)
+                    if not handler:
+                        logger.warning(
+                            f"No handler found for event type: {event_type}."
+                        )
+                        return Response(status_code=400)
                     token = delivery_key.set(
-                        hashlib.sha256(
-                            json.dumps(
-                                [
-                                    message_id,
-                                    event_type,
-                                    (event_data or {}).get("broadcaster_user_id"),
-                                ]
-                            ).encode()
-                        ).hexdigest()
+                        hashlib.sha256(json.dumps(message).encode()).hexdigest()
                     )
                     time_token = delivery_timestamp.set(msg_time)
                     try:
@@ -140,39 +142,23 @@ async def eventsub_callback(request: Request):
                             handler(event_data), timeout=TIMEOUTS.EVENT_HANDLER_TIMEOUT
                         )
                         logger.info(f"Event {event_type} handled successfully.")
+                        succeeded = True
                         return Response(status_code=204)
                     except asyncio.TimeoutError:
                         logger.error(f"Handler for {event_type} timed out.")
-                        event_registry.forget_message(
-                            message_id,
-                            event_type,
-                            (event_data or {}).get("broadcaster_user_id"),
-                        )
                         return Response(status_code=500)
                     except Exception as e:
                         logger.error(
                             f"Error in event handler for {event_type}: {e}",
                             exc_info=True,
                         )
-                        event_registry.forget_message(
-                            message_id,
-                            event_type,
-                            (event_data or {}).get("broadcaster_user_id"),
-                        )
                         return Response(status_code=500)
-                    except asyncio.CancelledError:
-                        event_registry.forget_message(
-                            message_id,
-                            event_type,
-                            (event_data or {}).get("broadcaster_user_id"),
-                        )
-                        raise
                     finally:
                         delivery_key.reset(token)
                         delivery_timestamp.reset(time_token)
-                else:
-                    logger.warning(f"No handler found for event type: {event_type}.")
-                    return Response(status_code=400)
+                finally:
+                    # The handler's cancellation cleanup (including DB drain) has finished.
+                    event_registry.finish_message(*message, succeeded=succeeded)
             except json.JSONDecodeError as e:
                 logger.error(f"Failed to parse JSON body: {e}")
                 return Response(status_code=400)

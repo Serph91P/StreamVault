@@ -3,8 +3,7 @@ from __future__ import annotations
 import logging
 
 import asyncio
-from typing import Dict, Callable, Awaitable, Any, Optional, TYPE_CHECKING
-from datetime import datetime
+from typing import Dict, Callable, Awaitable, Any, Literal, Optional, TYPE_CHECKING
 from cachetools import TTLCache
 
 from app.database import SessionLocal
@@ -82,8 +81,10 @@ class EventHandlerRegistry:
         self.twitch_api = twitch_api or default_twitch_api
 
         self.eventsub: dict[str, str | None] | None = None
-        # TTLCache for event deduplication (prevents memory leaks with automatic expiration)
-        self._processed_events: TTLCache[str, datetime] = TTLCache(
+        # A running delivery belongs to its callback until the handler has drained.
+        # Only successful deliveries may expire or be evicted.
+        self._pending_events: set[str] = set()
+        self._processed_events: TTLCache[str, None] = TTLCache(
             maxsize=CACHE_CONFIG.DEFAULT_CACHE_SIZE,
             ttl=CACHE_CONFIG.EVENT_DEDUPLICATION_TTL,
         )
@@ -151,58 +152,42 @@ class EventHandlerRegistry:
             await asyncio.sleep(ASYNC_DELAYS.HANDLER_REGISTRY_RETRY)
         return False
 
-    def is_duplicate_message(
+    def claim_message(
         self,
         message_id: Optional[str],
         event_type: Optional[str],
         broadcaster_id: Optional[str],
-    ) -> bool:
-        """Deduplicate EventSub deliveries by Twitch message id.
-
-        Twitch retries notifications that are not acknowledged with a 2xx in
-        time; every retry reuses the same Twitch-Eventsub-Message-Id header.
-        Must be called from the webhook endpoint BEFORE dispatching to a
-        handler (handlers only receive the flat event payload, which does not
-        contain the message id).
-        """
-        try:
-            if not message_id:
-                return False
-
-            event_fingerprint = f"{message_id}:{event_type}:{broadcaster_id}"
-
-            # TTLCache automatically handles expiration - no manual cleanup needed!
-            if event_fingerprint in self._processed_events:
-                logger.info(
-                    f"Ignoring duplicate EventSub delivery: {event_type} for "
-                    f"broadcaster {broadcaster_id} (message_id={message_id})"
-                )
-                return True
-
-            self._processed_events[event_fingerprint] = datetime.now()
-            return False
-
-        except Exception as e:
-            logger.error(f"Error checking for duplicate event: {e}", exc_info=True)
-            return False
-
-    def forget_message(
-        self,
-        message_id: Optional[str],
-        event_type: Optional[str],
-        broadcaster_id: Optional[str],
-    ) -> None:
-        """Remove a delivery fingerprint so a Twitch retry can be reprocessed.
-
-        Called when handling failed (timeout/exception) and we return a non-2xx
-        status: the retry must not be swallowed by the dedup cache.
-        """
-        try:
-            self._processed_events.pop(
-                f"{message_id}:{event_type}:{broadcaster_id}", None
+    ) -> Literal["claimed", "pending", "processed"]:
+        """Check and reserve a delivery without yielding to another callback."""
+        if not message_id:
+            return "claimed"
+        event_fingerprint = f"{message_id}:{event_type}:{broadcaster_id}"
+        if event_fingerprint in self._pending_events:
+            return "pending"
+        if event_fingerprint in self._processed_events:
+            logger.info(
+                f"Ignoring duplicate EventSub delivery: {event_type} for "
+                f"broadcaster {broadcaster_id} (message_id={message_id})"
             )
-        except Exception as e:
-            logger.error(f"Error forgetting event fingerprint: {e}", exc_info=True)
+            return "processed"
+        self._pending_events.add(event_fingerprint)
+        return "claimed"
+
+    def finish_message(
+        self,
+        message_id: Optional[str],
+        event_type: Optional[str],
+        broadcaster_id: Optional[str],
+        *,
+        succeeded: bool,
+    ) -> None:
+        """Release the owner's claim; acknowledge future duplicates only on success."""
+        if not message_id:
+            return
+        event_fingerprint = f"{message_id}:{event_type}:{broadcaster_id}"
+        self._pending_events.discard(event_fingerprint)
+        if succeeded:
+            self._processed_events[event_fingerprint] = None
 
     async def _notify_stream(self, **kwargs: Any) -> None:
         try:
