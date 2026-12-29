@@ -18,6 +18,7 @@ from app.config.constants import ASYNC_DELAYS
 from app.utils.path_utils import generate_filename, update_episode_number
 from app.utils.async_db_utils import run_in_thread_pool
 from app.services.api.twitch_api import TwitchAPIService, twitch_api
+from app.services.recording.recording_values import SEGMENT_PUBLICATION_FAILED
 from app.services.recording.process_manager import StartupCompletion
 from app.services.system.supervisor import TaskSupervisor
 
@@ -426,7 +427,18 @@ class RecordingLifecycleManager:
                 if success:
                     recording_data["stop_confirmed"] = True
             if not success:
-                # Keep the retry target until termination is confirmed.
+                # A reaped capture with unpublished segments is now owned by
+                # media recovery, not by the active-capture stop retry.
+                assert self.database_service is not None
+                recording = await self.database_service.get_recording_by_id(
+                    recording_id
+                )
+                if (
+                    getattr(recording, "failure_reason", None)
+                    == SEGMENT_PUBLICATION_FAILED
+                ):
+                    await self._handle_recording_completion(recording_id)
+                    self._status_cache.delete("active_recordings")
                 return False
 
             # Log recording stop to dedicated file
@@ -857,18 +869,17 @@ class RecordingLifecycleManager:
                 return
 
             assert self.database_service is not None
-            file_path = recording_data.get("file_path")
-            already_completed = False
-            startup_completion = self._starting_recordings.get(recording_id)
-            if startup_completion is not None and startup_completion.accepted:
-                # The segment callback may already have committed a different
-                # final path (for example after a filename collision).
-                published = await self.database_service.get_recording_by_id(
-                    recording_id
-                )
-                if published is not None and published.status == "completed":
-                    file_path = published.path
-                    already_completed = True
+            recording = await self.database_service.get_recording_by_id(recording_id)
+            if getattr(recording, "failure_reason", None) == SEGMENT_PUBLICATION_FAILED:
+                return
+            # The capture actor may have published a collision-safe path. Do
+            # not replace it with the original active-recording path.
+            already_published = getattr(recording, "status", None) == "completed"
+            file_path = (
+                recording.path
+                if recording and already_published
+                else recording_data.get("file_path")
+            )
             file_size = await run_in_thread_pool(self._completion_file_size, file_path)
             if file_size is None:
                 logger.error(f"Recording file not found: {file_path}")
@@ -885,7 +896,7 @@ class RecordingLifecycleManager:
 
             # Update database status
             assert file_path is not None
-            if not already_completed:
+            if not already_published:
                 await self.database_service.update_recording_status(
                     recording_id=recording_id, status="completed", path=file_path
                 )
@@ -1167,6 +1178,11 @@ class RecordingLifecycleManager:
             )
             if not recording_data:
                 logger.error(f"Recording {recording_id} not found for post-processing")
+                return
+            if (
+                getattr(recording_data, "failure_reason", None)
+                == SEGMENT_PUBLICATION_FAILED
+            ):
                 return
 
             # Get stream info

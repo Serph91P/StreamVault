@@ -5,16 +5,19 @@ import json
 import os
 import signal
 from contextlib import AsyncExitStack
+from datetime import datetime, timezone
+from functools import partial
 from pathlib import Path
 
 import pytest
+from sqlalchemy import select
 
-from app.models import Stream
-from app.services.recording.process_manager import ProcessManager
+from app.models import GlobalSettings, Recording, Stream
+from app.services.recording.recording_database_service import SEGMENT_PUBLICATION_FAILED
 from app.utils.media_process import media_process
 from test_recording_completion_notifications import (
     CompletedChild,
-    completion_state,
+    completion_state as completion_state,
     make_manager,
     make_orchestrator,
 )
@@ -61,29 +64,33 @@ async def test_saturated_finalization_does_not_block_peer_capture_stop(
     completion_state, monkeypatch, kill, cancel
 ):
     state = completion_state
-    # Disable notification transport, not the real finalization/DB/file path.
-    from app.models import GlobalSettings
-
-    with state.sessions() as db:
-        db.query(GlobalSettings).first().notifications_enabled = False
-        db.commit()
     segment_dir = state.root / "capture_segments"
     segment_dir.mkdir()
     segment = segment_dir / "capture_part001.ts"
     peer_path = state.root / "peer.ts"
-    manager = ProcessManager.__new__(ProcessManager)
-    manager.lock = asyncio.Lock()
-    manager.rotation_locks = {}
-    manager.active_processes = {}
-    manager.long_stream_processes = {}
+    # Disable notification transport, not the real finalization/DB/file path.
+    with state.sessions() as db:
+        db.query(GlobalSettings).first().notifications_enabled = False
+        db.add(
+            Recording(
+                id=1045,
+                stream_id=state.stream_id,
+                status="recording",
+                path=str(segment),
+                start_time=datetime.now(timezone.utc),
+            )
+        )
+        db.commit()
+    # Use an application-owned actor bound to this test's SQLite catalogue.
+    manager = make_orchestrator(state).process_manager
     admissions = []
 
-    async def accepted(recording_id, path):
-        assert not manager.lock.locked()
+    async def accepted(owner, recording_id, path):
+        assert not owner.lock.locked()
         assert Path(path).stat().st_size > 0
         admissions.append((recording_id, path))
 
-    manager.post_processing_callback = accepted
+    manager.post_processing_callback = partial(accepted, manager)
     children, jobs = [], []
     try:
         async with AsyncExitStack() as stack:
@@ -151,6 +158,8 @@ async def test_saturated_finalization_does_not_block_peer_capture_stop(
             stop = asyncio.create_task(manager.terminate_process(key, timeout=1))
             jobs.append(stop)
             await wait_until(lambda: first.returncode is not None, timeout=3)
+            if kill:
+                assert first.returncode == -signal.SIGKILL
             await wait_until(lambda: (segment_dir / "concat_list.txt").exists())
             peer = asyncio.create_task(manager.terminate_process("peer", timeout=1))
             jobs.append(peer)
@@ -179,14 +188,22 @@ async def test_saturated_finalization_does_not_block_peer_capture_stop(
                 assert segment.stat().st_size > 0
                 assert admissions == []
                 assert manager.long_stream_processes == {}
+                with state.sessions() as db:
+                    pending = db.get(Recording, 1045)
+                    assert pending.status == "failed"
+                    assert pending.failure_reason == SEGMENT_PUBLICATION_FAILED
+                    assert pending.path == str(segment_dir / "capture.ts")
+                assert not (state.root / "capture.ts").exists()
         if cancel:
             # Restart/recovery can use the intact on-disk inputs; no orphan task
             # from the cancelled stop is allowed to publish a second file.
-            recovered = ProcessManager.__new__(ProcessManager)
-            recovered.post_processing_callback = accepted
-            await asyncio.wait_for(
-                recovered._finalize_segmented_recording(info), timeout=5
+            recovered = make_orchestrator(state).process_manager
+            assert recovered is not manager
+            recovered.post_processing_callback = partial(accepted, recovered)
+            assert await asyncio.wait_for(
+                recovered.retry_segment_publication(1045, state.stream_id), timeout=5
             )
+            assert not await recovered.retry_segment_publication(1045, state.stream_id)
         else:
             assert await asyncio.wait_for(stop, timeout=5) is True
         assert await duplicate is True
@@ -195,6 +212,13 @@ async def test_saturated_finalization_does_not_block_peer_capture_stop(
         assert admissions[0][0] == 1045
         final = Path(admissions[0][1])
         assert final == state.root / "capture.ts"
+        assert list(state.root.glob("capture*.ts")) == [final]
+        with state.sessions() as db:
+            recording = db.scalars(select(Recording)).one()
+            assert recording.id == 1045
+            assert recording.status == "completed"
+            assert recording.path == str(final)
+            assert recording.failure_reason is None
         assert manager.active_processes == manager.long_stream_processes == {}
         assert not segment.exists()
         async with media_process(
@@ -269,10 +293,6 @@ async def test_cancel_before_reap_retains_exact_live_owner(completion_state):
 async def test_callback_admission_failure_preserves_final_path_for_restart_retry(
     completion_state, monkeypatch
 ):
-    from datetime import datetime, timezone
-    from app.models import Recording
-    from app.services.recording.recording_orchestrator import RecordingOrchestrator
-
     state = completion_state
     final = state.root / "capture.ts"
     final.write_bytes(b"completed media stays available after admission failure")

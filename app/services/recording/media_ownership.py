@@ -32,6 +32,8 @@ class LocalCapture:
     process_group_id: int | None
     fingerprint: str | None
     exited: bool
+    segment_recording_id: int | None = None
+    segment_directory: str | None = None
 
 
 async def recording_is_protected(
@@ -104,6 +106,10 @@ def capture_state(
         select(TwitchUpstreamLease).where(or_(*conditions)).with_for_update()
     ).all()
     states = [physical_state(local)] if local is not None else []
+    if local is not None and local.segment_recording_id == recording.id:
+        # A reaped child leaves its segment owner responsible for publication.
+        # Generic recovery must not infer ownership of the old catalogue path.
+        states.append(CaptureState.UNKNOWN)
     for lease in leases:
         if lease.state in {"STARTING", "ROTATING", "RECOVERING"}:
             states.append(CaptureState.UNKNOWN)

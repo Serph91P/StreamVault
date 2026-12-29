@@ -3,6 +3,7 @@
 import asyncio
 import subprocess
 import sys
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from importlib import import_module
 from pathlib import Path
@@ -29,6 +30,7 @@ from app.services.processing.post_processing_task_handlers import (
 from app.services.recording.recording_manager import RecordingManager
 from app.services.recording.recording_orchestrator import RecordingOrchestrator
 from app.services.recording.recording_service import RecordingService
+from app.services.recording.recording_values import SEGMENT_PUBLICATION_FAILED
 from app.services.recording.unified_recovery_service import UnifiedRecoveryService
 
 
@@ -117,6 +119,7 @@ async def offline(*args, **kwargs):
         "shutdown_finalizing_unleased",
         "shutdown_unleased",
         "live_stop",
+        "live_stop_with_media",
         "early_resume_foreign",
         "early_collision",
         "late",
@@ -174,24 +177,49 @@ async def test_finite_writer_admission(tmp_path, monkeypatch, source_ts, mode):
     async def websocket(message):
         websocket_events.append(message["type"])
         if (
-            mode in {"early_stop", "shutdown", "shutdown_unleased", "live_stop"}
+            mode
+            in {
+                "early_stop",
+                "shutdown",
+                "shutdown_unleased",
+                "live_stop",
+                "live_stop_with_media",
+            }
             and message["type"] == "recording_started"
         ):
             started.set()
             await release_start.wait()
 
     async def completed(stream_id, **kwargs):
+        published = Path(kwargs["output_path"])
+        assert published.is_file() and published.suffix == ".ts"
         notifications.append(stream_id)
-        if mode == "early_stop" or shutdown_before_move:
-            assert Path(kwargs["output_path"]).is_file()
+
+    process_module = import_module("app.services.recording.process_manager")
+    real_media_process = process_module.media_process
+
+    @asynccontextmanager
+    async def pause_before_move(*args, **kwargs):
+        async with real_media_process(*args, **kwargs) as result:
+            yield result
+        if (
+            (mode == "early_stop" or shutdown_before_move)
+            and "concat" in args
+            and not finalizing.is_set()
+        ):
+            stage = Path(args[-1])
+            assert stage.is_file() and decoded_frames(stage) == 50
+            assert not notifications
             finalizing.set()
             await release_finalization.wait()
 
+    monkeypatch.setattr(process_module, "media_process", pause_before_move)
+
     database_update = orchestrator.database_service.update_recording_status
 
-    async def update_status(**kwargs):
-        await database_update(**kwargs)
-        status_writes.append(kwargs["status"])
+    async def update_status(recording_id, status, **kwargs):
+        await database_update(recording_id, status, **kwargs)
+        status_writes.append(status)
 
     manager.logging_service = None
     lifecycle.recording_logger = None
@@ -214,7 +242,9 @@ async def test_finite_writer_admission(tmp_path, monkeypatch, source_ts, mode):
 import sys
 from pathlib import Path
 mode, source, target = sys.argv[1:]
-if mode in ('late', 'early_observed', 'live_stop'):
+if mode == 'live_stop_with_media':
+    Path(target).write_bytes(Path(source).read_bytes())
+if mode in ('late', 'early_observed', 'live_stop', 'live_stop_with_media'):
     assert sys.stdin.buffer.read(1) == b'x'
 if mode.startswith(('early', 'shutdown')) or mode in ('late', 'exit1', 'stale_sibling'):
     Path(target).write_bytes(Path(source).read_bytes())
@@ -253,8 +283,17 @@ sys.exit(1 if mode == 'exit1' else 0)
             return await create_process(*args, **kwargs)
         child = await create_process(*args, stdin=asyncio.subprocess.PIPE, **kwargs)
         launches.append(child)
-        if mode not in {"late", "early_observed", "live_stop"}:
+        if mode not in {"late", "early_observed", "live_stop", "live_stop_with_media"}:
             await child.wait()
+        if mode == "live_stop_with_media":
+            expected = source_ts.read_bytes()
+            async with asyncio.timeout(5):
+                while (
+                    segment is None
+                    or not segment.exists()
+                    or segment.read_bytes() != expected
+                ):
+                    await asyncio.sleep(0.01)
         return child
 
     inspect_process = manager.upstream_coordinator.inspect_process_identity
@@ -270,7 +309,6 @@ sys.exit(1 if mode == 'exit1' else 0)
             manager.upstream_coordinator, "inspect_process_identity", inspect_then_exit
         )
 
-    process_module = import_module("app.services.recording.process_manager")
     monkeypatch.setattr(process_module, "get_streamlink_command", command)
     monkeypatch.setattr(asyncio, "create_subprocess_exec", launch)
 
@@ -346,15 +384,26 @@ sys.exit(1 if mode == 'exit1' else 0)
             assert not manager.active_processes and not manager.long_stream_processes
             assert not orchestrator.state_manager.active_recordings
             return
-        if mode == "live_stop":
+        if mode.startswith("live_stop"):
             await asyncio.wait_for(started.wait(), timeout=10)
             assert launches[0].returncode is None
-            assert await orchestrator.stop_recording(1)
+            has_media = mode == "live_stop_with_media"
+            assert await orchestrator.stop_recording(1) is has_media
             release_start.set()
             await start
             row, jobs, leases = catalog()
             assert launches[0].returncode is not None
-            assert row.status == "stopped" and not jobs and leases == ["RELEASED"]
+            assert leases == ["RELEASED"]
+            if has_media:
+                assert row.status == "stopped"
+                assert sorted(job.task_type for job in jobs) == RECORDING_JOBS
+                assert decoded_frames(Path(row.path)) == 50 and notifications == [1]
+            else:
+                assert (
+                    row.status == "failed"
+                    and row.failure_reason == SEGMENT_PUBLICATION_FAILED
+                )
+                assert not jobs and not notifications
             assert not orchestrator.state_manager.active_recordings
             return
         if mode.startswith("shutdown"):
@@ -370,7 +419,7 @@ sys.exit(1 if mode == 'exit1' else 0)
             assert not manager._supervised_process_names
             assert not orchestrator.state_manager.recording_tasks
             assert not catalog()[1]
-            assert notifications == ([1] if shutdown_before_move else [])
+            assert not notifications
             assert not orchestrator.state_manager.active_recordings
             assert (
                 "recording_1" not in queue.queue_manager.progress_tracker.external_tasks
