@@ -18,6 +18,7 @@ from app.config.constants import ASYNC_DELAYS
 from app.utils.path_utils import generate_filename, update_episode_number
 from app.utils.async_db_utils import run_in_thread_pool
 from app.services.api.twitch_api import TwitchAPIService, twitch_api
+from app.services.recording.process_manager import StartupCompletion
 from app.services.system.supervisor import TaskSupervisor
 
 if TYPE_CHECKING:
@@ -126,6 +127,7 @@ class RecordingLifecycleManager:
         # Shutdown management
         self._shutdown_event = asyncio.Event()
         self._is_shutting_down = False
+        self._starting_recordings: dict[int, StartupCompletion] = {}
 
         # Ensure post-processing only gets scheduled once per recording
         self._postprocessing_scheduled: set[int] = set()
@@ -146,6 +148,8 @@ class RecordingLifecycleManager:
         **kwargs: Unpack["RecordingStartOptions"],
     ) -> Optional[int]:
         """Start a new recording"""
+        startup_completion = None
+        recording_id = None
         try:
             logger.info(
                 f"🎬 LIFECYCLE_START: stream_id={stream_id}, streamer_id={streamer_id}"
@@ -305,6 +309,8 @@ class RecordingLifecycleManager:
                 **kwargs,
                 "quality": quality,
             }
+            startup_completion = StartupCompletion()
+            self._starting_recordings[recording_id] = startup_completion
             self.state_manager.add_active_recording(recording_id, recording_data)
 
             # Get streamer name for logging
@@ -334,6 +340,8 @@ class RecordingLifecycleManager:
                 quality=quality,
             )
 
+            if self._is_shutting_down and startup_completion.accepted:
+                return None
             if success:
                 # Invalidate active recordings cache
                 self._status_cache.delete("active_recordings")
@@ -347,6 +355,8 @@ class RecordingLifecycleManager:
                         file_path=file_path,
                     )
 
+                if self._is_shutting_down and startup_completion.accepted:
+                    return None
                 logger.info(f"Successfully started recording {recording_id}")
                 return recording_id
             else:
@@ -357,9 +367,19 @@ class RecordingLifecycleManager:
         except Exception as e:
             logger.error(f"Failed to start recording for stream {stream_id}: {e}")
             return None
+        finally:
+            if startup_completion is not None and recording_id is not None:
+                if not startup_completion.accepted:
+                    self._starting_recordings.pop(recording_id, None)
+                elif not self._is_shutting_down:
+                    startup_completion.ready.set()
 
     async def stop_recording(self, recording_id: int, reason: str = "manual") -> bool:
         """Stop an active recording"""
+        startup_completion = self._starting_recordings.get(recording_id)
+        if startup_completion is not None and startup_completion.accepted:
+            # Do not cancel the natural monitor or persist "stopped" over it.
+            return False
         success = False
         status_persisted = False
         recording_data = None
@@ -638,6 +658,8 @@ class RecordingLifecycleManager:
             # Clean up task
             assert self.state_manager is not None
             self.state_manager.remove_recording_task(recording_id)
+            if not self._is_shutting_down:
+                self._starting_recordings.pop(recording_id, None)
 
     async def _monitor_recording_task(self, recording_id: int) -> None:
         """Internal monitoring task for recording"""
@@ -717,6 +739,7 @@ class RecordingLifecycleManager:
             )
 
             # Use the new ProcessManager API with proper parameters
+            startup_completion = self._starting_recordings.get(recording_id)
             process = await self.process_manager.start_recording_process(
                 stream=stream,
                 output_path=file_path,
@@ -724,8 +747,15 @@ class RecordingLifecycleManager:
                 recording_id=recording_id,
                 resume_segments_dir=resume_segments_dir,
                 recovery_generation=recovery_generation,
+                startup_completion=startup_completion,
             )
 
+            if (
+                self._is_shutting_down
+                and startup_completion is not None
+                and startup_completion.accepted
+            ):
+                return False
             success = process is not None
 
             if success:
@@ -826,7 +856,19 @@ class RecordingLifecycleManager:
                 logger.warning(f"Recording {recording_id} data not found")
                 return
 
+            assert self.database_service is not None
             file_path = recording_data.get("file_path")
+            already_completed = False
+            startup_completion = self._starting_recordings.get(recording_id)
+            if startup_completion is not None and startup_completion.accepted:
+                # The segment callback may already have committed a different
+                # final path (for example after a filename collision).
+                published = await self.database_service.get_recording_by_id(
+                    recording_id
+                )
+                if published is not None and published.status == "completed":
+                    file_path = published.path
+                    already_completed = True
             file_size = await run_in_thread_pool(self._completion_file_size, file_path)
             if file_size is None:
                 logger.error(f"Recording file not found: {file_path}")
@@ -842,11 +884,11 @@ class RecordingLifecycleManager:
                 return
 
             # Update database status
-            assert self.database_service is not None
             assert file_path is not None
-            await self.database_service.update_recording_status(
-                recording_id=recording_id, status="completed", path=file_path
-            )
+            if not already_completed:
+                await self.database_service.update_recording_status(
+                    recording_id=recording_id, status="completed", path=file_path
+                )
             completed = True
 
             # Send completion notification
@@ -1495,6 +1537,11 @@ class RecordingLifecycleManager:
         for recording_id in active_recordings:
             await self.stop_recording(recording_id, reason="shutdown")
 
+        interrupted_completions = {
+            recording_id: startup
+            for recording_id, startup in self._starting_recordings.items()
+            if startup.accepted
+        }
         # Cancel all monitoring tasks
         cancelled_tasks = self.state_manager.cancel_all_tasks()
         if cancelled_tasks:
@@ -1512,6 +1559,26 @@ class RecordingLifecycleManager:
             logger.warning(
                 f"ProcessManager graceful shutdown encountered an error: {e}"
             )
+
+        for recording_id, startup in interrupted_completions.items():
+            self._starting_recordings.pop(recording_id, None)
+            active = self.state_manager.remove_active_recording(recording_id)
+            if active is not None and self.queue_service:
+                self.queue_service.remove_external_task(f"recording_{recording_id}")
+            if not startup.has_upstream_lease and (
+                not startup.ready.is_set() or startup.cancelled_before_publication
+            ):
+                # This writer was reaped at admission. Without a lease, record
+                # the interruption only if its completion could not publish.
+                assert self.database_service is not None
+                try:
+                    await self.database_service.update_recording_status(
+                        recording_id=recording_id, status="stopped"
+                    )
+                except Exception:
+                    logger.exception(
+                        "Could not mark interrupted recording %s stopped", recording_id
+                    )
 
         await self._postprocessing_supervisor.drain_tasks(
             max(0.0, deadline - asyncio.get_running_loop().time())
