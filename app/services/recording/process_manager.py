@@ -19,6 +19,7 @@ Dependency Injection:
 import logging
 import asyncio
 from contextlib import closing
+from app.utils.file_paths import RECORDING_SIDECAR_SUFFIXES
 from app.utils.media_process import media_process
 import errno
 import os
@@ -2445,12 +2446,18 @@ class ProcessManager:
         candidate = destination
         counter = 0
         while True:
-            try:
-                os.link(source, candidate)
-                return candidate
-            except FileExistsError:
-                counter += 1
-                candidate = destination.with_stem(f"{destination.stem}_copy{counter}")
+            # A previous capture may have left its MP4 or sidecars but no TS.
+            if not any(
+                os.path.lexists(candidate.with_name(candidate.stem + suffix))
+                for suffix in (".mp4", *RECORDING_SIDECAR_SUFFIXES)
+            ):
+                try:
+                    os.link(source, candidate)
+                    return candidate
+                except FileExistsError:
+                    pass
+            counter += 1
+            candidate = destination.with_stem(f"{destination.stem}_copy{counter}")
 
     async def _trigger_post_processing_for_segmented_recording(
         self, segment_info: "SegmentInfo"

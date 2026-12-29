@@ -7,6 +7,8 @@ import asyncio
 import logging
 import os
 import copy
+import stat
+from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING, TypedDict
 from collections.abc import Callable
 from pathlib import Path
@@ -28,6 +30,15 @@ from app.services.communication.websocket_manager import (
     websocket_manager,
 )
 from app.utils import ffmpeg_utils
+from app.utils.file_paths import RECORDING_SIDECAR_SUFFIXES
+from app.utils.queue_ownership import queue_owner_file
+from app.utils.remux_staging import (
+    create_remux_receipt,
+    prepare_remux_stage,
+    remux_publication_lock,
+    remux_receipt,
+    remux_receipt_exists,
+)
 from app.utils.structured_logging import log_with_context
 from app.config.constants import CACHE_CONFIG, ASYNC_DELAYS
 
@@ -81,6 +92,7 @@ class PostProcessingTaskHandlers:
         recordings_root_provider: Callable[[], Path] | None = None,
     ):
         self._session_factory = session_factory
+        self._recordings_root_provider = recordings_root_provider
         self._recovery_service_factory = recovery_service_factory
         self.connection_manager = (
             connection_manager if connection_manager is not None else websocket_manager
@@ -141,6 +153,93 @@ class PostProcessingTaskHandlers:
 
         return await run_in_thread_pool(work), None
 
+    def _owned_ts_paths(self, payload: "MediaTaskPayload") -> tuple[Path, str | None]:
+        """Use the TS recorded for this job, never a stream-wide or payload-only path."""
+        with self._sessions() as db:
+            recorded = db.execute(
+                select(Recording.path, Stream.recording_path)
+                .join(Stream, Stream.id == Recording.stream_id)
+                .where(
+                    Recording.id == payload.get("recording_id"),
+                    Recording.stream_id == payload["stream_id"],
+                )
+            ).one_or_none()
+        if recorded is None or not recorded.path:
+            raise ValueError("Missing TS path for recording")
+        if self._recordings_root_provider is None:
+            from app.config.settings import settings
+
+            root = Path(settings.RECORDING_DIRECTORY)
+        else:
+            root = self._recordings_root_provider()
+        path = Path(recorded.path)
+        requested = Path(payload["ts_file_path"])
+        if path.is_symlink() or requested.is_symlink():
+            raise ValueError("Published TS must not be a symlink")
+        path = path.resolve()
+        if (
+            path.suffix.lower() != ".ts"
+            or path != requested.resolve()
+            or not self.metadata_service.is_within(path.parent, root)
+        ):
+            raise ValueError("TS path does not match the owned recording")
+        return path, recorded.recording_path
+
+    @staticmethod
+    def _check_published_sidecars(path: Path) -> None:
+        for suffix in RECORDING_SIDECAR_SUFFIXES:
+            if path.with_name(path.stem + suffix).is_symlink():
+                raise ValueError("Published recording sidecar must not be a symlink")
+
+    def _check_legacy_plex_link(
+        self, path: Path, mp4: Path, stream_path: str | None, stream_id: int
+    ) -> None:
+        # Compare the direct link, not its resolved destination (which may traverse links).
+        if (
+            stream_path != str(path)
+            or not path.is_file(follow_symlinks=False)
+            or mp4.readlink() not in (path, Path(path.name))
+        ):
+            raise ValueError("Published MP4 link does not belong to this recording")
+
+        with self._sessions() as db:
+            chapters = db.execute(
+                select(
+                    StreamMetadata.chapters_vtt_path,
+                    StreamMetadata.chapters_srt_path,
+                    StreamMetadata.chapters_ffmpeg_path,
+                    StreamMetadata.chapters_xml_path,
+                ).where(StreamMetadata.stream_id == stream_id)
+            ).one_or_none()
+        for index, suffix in enumerate(
+            (".vtt", ".srt", "-ffmpeg-chapters.txt", ".xml")
+        ):
+            sidecar = path.with_name(path.stem + suffix)
+            if sidecar.exists() and (
+                chapters is None
+                or chapters[index] != str(sidecar)
+                or not sidecar.is_file()
+            ):
+                raise ValueError("Existing chapters do not belong to this recording")
+
+    def _published_ts_path(
+        self, payload: "MediaTaskPayload", *, for_chapters: bool = False
+    ) -> Path:
+        path, stream_path = self._owned_ts_paths(payload)
+        mp4 = path.with_suffix(".mp4")
+        self._check_published_sidecars(path)
+        if for_chapters and mp4.is_symlink():
+            if Path(payload["mp4_path"]) != mp4:
+                raise ValueError("MP4 path does not match the owned recording")
+            self._check_legacy_plex_link(path, mp4, stream_path, payload["stream_id"])
+        elif mp4.is_symlink() or not (path.is_file() or mp4.is_file()):
+            raise ValueError("Published recording media is missing or invalid")
+        elif (
+            for_chapters and path.is_file() and mp4.exists() and stream_path != str(mp4)
+        ):
+            raise FileExistsError("Output file already exists")
+        return path
+
     def _prepare_metadata_paths(
         self, stream_id: int, output_dir: str, base_filename: str
     ) -> tuple[str, str]:
@@ -168,6 +267,15 @@ class PostProcessingTaskHandlers:
                 "Metadata path correction unavailable (%s)", type(error).__name__
             )
         output = Path(output_dir)
+        if Path(base_filename).name != base_filename:
+            raise ValueError("Metadata filename must be a basename")
+        if (
+            self._recordings_root_provider is not None
+            and not self.metadata_service.is_within(
+                output, self._recordings_root_provider()
+            )
+        ):
+            raise ValueError("Metadata directory is outside the recording directory")
         if not output.exists():
             log_with_context(
                 logger,
@@ -230,13 +338,23 @@ class PostProcessingTaskHandlers:
                     f"Missing required parameters: stream_id={stream_id}, base_filename={base_filename}, output_dir={output_dir}"
                 )
 
-            # Normalize base filename (strip common extensions if provided)
-            if base_filename.lower().endswith((".mp4", ".ts", ".mkv")):
-                base_filename = Path(base_filename).stem
-
-            output_dir, base_filename = await run_in_thread_pool(
-                self._prepare_metadata_paths, stream_id, output_dir, base_filename
-            )
+            target = {}
+            if "ts_file_path" in local_payload:
+                published_path = await run_in_thread_pool(
+                    self._published_ts_path, local_payload
+                )
+                output_dir, base_filename = (
+                    str(published_path.parent),
+                    published_path.stem,
+                )
+                target["published_path"] = published_path
+            else:
+                # Normalize legacy inputs, not the actual stem of a published TS.
+                if base_filename.lower().endswith((".mp4", ".ts", ".mkv")):
+                    base_filename = Path(base_filename).stem
+                output_dir, base_filename = await run_in_thread_pool(
+                    self._prepare_metadata_paths, stream_id, output_dir, base_filename
+                )
 
             if progress_callback:
                 progress_callback(20.0)
@@ -248,6 +366,7 @@ class PostProcessingTaskHandlers:
                     stream_id=stream_id,
                     base_path=output_dir,
                     base_filename=base_filename,
+                    **target,
                 )
 
                 if not success:
@@ -357,6 +476,11 @@ class PostProcessingTaskHandlers:
 
         try:
             # Generate chapters using metadata service
+            if "ts_file_path" in payload:
+                published_path = await run_in_thread_pool(
+                    self._published_ts_path, payload, for_chapters=True
+                )
+                mp4_path = str(published_path.with_suffix(".mp4"))
             chapter_info = await self.metadata_service.ensure_all_chapter_formats(
                 stream_id=stream_id, mp4_path=mp4_path
             )
@@ -475,21 +599,34 @@ class PostProcessingTaskHandlers:
             return metadata_dict, chapters
 
     def _finish_remux(
-        self, stream_id: int, output_path: str
+        self,
+        stream_id: int,
+        output_path: str,
+        *,
+        expected_paths: tuple[str | None] | None = None,
     ) -> RecordingAvailable | None:
         with self._sessions() as db:
-            stream = (
+            query = (
                 db.query(Stream)
                 .options(joinedload(Stream.streamer))
                 .filter(Stream.id == stream_id)
-                .first()
             )
+            if expected_paths is not None:
+                query = query.with_for_update(of=Stream)
+            stream = query.first()
             if stream is None:
+                if expected_paths is not None:
+                    raise ValueError("Stream disappeared before remux registration")
                 logger.warning(
                     "Stream %s not found for recording_path update", stream_id
                 )
                 return None
             old_path = stream.recording_path
+            if expected_paths is not None:
+                if old_path == output_path:
+                    return None
+                if old_path not in expected_paths:
+                    raise ValueError("Stream path changed before remux registration")
             stream.recording_path = output_path
             streamer = stream.streamer
             notification: RecordingAvailable | None = None
@@ -512,6 +649,127 @@ class PostProcessingTaskHandlers:
                 output_path,
             )
         return notification
+
+    def _owned_remux_target(
+        self, payload: "MediaTaskPayload"
+    ) -> tuple[Path, Path, os.stat_result | None, str | None]:
+        ts, stream_path = self._owned_ts_paths(payload)
+        mp4 = ts.with_suffix(".mp4")
+        if Path(payload["mp4_output_path"]) != mp4:
+            raise ValueError("MP4 path does not match the owned recording")
+        self._check_published_sidecars(ts)
+        try:
+            existing = mp4.lstat()
+        except FileNotFoundError:
+            existing = None
+        recording_id = payload.get("recording_id")
+        assert recording_id is not None  # _owned_ts_paths established the row
+        pending = remux_receipt_exists(mp4, recording_id)
+        if pending and (existing is None or not stat.S_ISREG(existing.st_mode)):
+            raise ValueError("Pending remux destination changed")
+        if existing is not None:
+            if stat.S_ISLNK(existing.st_mode):
+                self._check_legacy_plex_link(ts, mp4, stream_path, payload["stream_id"])
+            elif not stat.S_ISREG(existing.st_mode) or (
+                stream_path != str(mp4) and not pending
+            ):
+                raise FileExistsError("Output file already exists")
+        return ts, mp4, existing, stream_path
+
+    @staticmethod
+    def _same_remux_file(left: os.stat_result, right: os.stat_result) -> bool:
+        return (left.st_dev, left.st_ino, left.st_ctime_ns) == (
+            right.st_dev,
+            right.st_ino,
+            right.st_ctime_ns,
+        )
+
+    def _publish_remux(
+        self,
+        payload: "MediaTaskPayload",
+        output: Path,
+        stage: Path,
+        previous: os.stat_result | None,
+        expected_stream_path: str | None,
+    ) -> tuple[os.stat_result, Path]:
+        with remux_publication_lock(output):
+            ts, current_output, current, stream_path = self._owned_remux_target(payload)
+            if (
+                current_output != output
+                or stream_path != expected_stream_path
+                or (
+                    (previous is None and current is not None)
+                    or (
+                        previous is not None
+                        and (
+                            current is None
+                            or not self._same_remux_file(previous, current)
+                        )
+                    )
+                )
+            ):
+                raise ValueError("Remux destination changed")
+            recording_id = payload.get("recording_id")
+            assert recording_id is not None
+            receipt = remux_receipt(stage, output, ts, recording_id, stream_path)
+            create_remux_receipt(stage, receipt)
+            try:
+                if previous is None:
+                    # Never clobber an output that appeared during remux.
+                    os.link(stage, output)
+                else:
+                    # Replace the verified link itself, never open it for writing.
+                    os.replace(stage, output)
+            except OSError:
+                receipt.unlink()
+                raise
+            return output.lstat(), receipt
+
+    def _register_owned_remux(
+        self,
+        payload: "MediaTaskPayload",
+        output: Path,
+        expected: os.stat_result,
+        receipt: Path | None,
+    ) -> RecordingAvailable | None:
+        with remux_publication_lock(output):
+            ts, current_output, current, stream_path = self._owned_remux_target(payload)
+            if (
+                current_output != output
+                or current is None
+                or not stat.S_ISREG(current.st_mode)
+                or not self._same_remux_file(expected, current)
+            ):
+                raise ValueError("Remux destination changed before registration")
+            recording_id = payload.get("recording_id")
+            assert recording_id is not None
+            if stream_path != str(output):
+                # Re-derive it from current bytes and their persisted association,
+                # not from a saved pathname, a playable file or publication intent.
+                receipt = remux_receipt(output, output, ts, recording_id, stream_path)
+                try:
+                    witness = receipt.lstat()
+                except FileNotFoundError as error:
+                    raise FileExistsError(
+                        "Output file already exists without its publication receipt"
+                    ) from error
+                if not stat.S_ISREG(witness.st_mode) or not self._same_remux_file(
+                    current, witness
+                ):
+                    raise FileExistsError(
+                        "Output does not match its publication receipt"
+                    )
+            notification = self._finish_remux(
+                payload["stream_id"], str(output), expected_paths=(stream_path,)
+            )
+            if receipt is not None:
+                try:
+                    receipt.unlink(missing_ok=True)
+                except OSError:
+                    logger.warning(
+                        "Could not remove committed remux receipt", exc_info=True
+                    )
+            return notification
 
     async def handle_mp4_remux(
         self,
@@ -560,34 +818,79 @@ class PostProcessingTaskHandlers:
                 f"Remuxing {ts_file_path} to {mp4_output_path}",
             )
 
+        stage: Path | None = None
+        temporary: TemporaryDirectory[str] | None = None
         try:
-            metadata_dict, chapters = await run_in_thread_pool(
-                self._load_remux_inputs, stream_id, ts_file_path, streamer_name
-            )
-
-            # Convert TS to MP4 with metadata
-            result = await ffmpeg_utils.embed_metadata_with_ffmpeg_wrapper(
-                input_path=ts_file_path,
-                output_path=mp4_output_path,
-                metadata=metadata_dict,
-                chapters=chapters,
-                streamer_name=streamer_name,
-                logging_service=logging_service,
-                overwrite=payload.get("overwrite", False),
-            )
-
-            if not result.get("success"):
-                raise Exception(
-                    f"MP4 remux failed: {result.get('stderr', 'Unknown error')}"
+            owned = payload.get("overwrite", False)
+            already_published = False
+            previous = None
+            stream_path = None
+            receipt = None
+            output = Path(mp4_output_path)
+            if owned:
+                source, output, previous, stream_path = await run_in_thread_pool(
+                    self._owned_remux_target, payload
+                )
+                ts_file_path, mp4_output_path = str(source), str(output)
+                already_published = previous is not None and stat.S_ISREG(
+                    previous.st_mode
                 )
 
-            # Validate MP4 file
-            if not await ffmpeg_utils.validate_mp4(mp4_output_path):
-                raise Exception("MP4 validation failed")
+            render_path = mp4_output_path
+            if not already_published:
+                metadata_dict, chapters = await run_in_thread_pool(
+                    self._load_remux_inputs, stream_id, ts_file_path, streamer_name
+                )
+                if owned:
 
-            notification = await run_in_thread_pool(
-                self._finish_remux, stream_id, mp4_output_path
-            )
+                    def create_stage() -> Path:
+                        nonlocal stage, temporary
+                        owner = queue_owner_file.get()
+                        if owner is not None:
+                            stage = Path(prepare_remux_stage(mp4_output_path, owner))
+                        else:
+                            temporary = TemporaryDirectory(
+                                prefix=f".{output.name}.processing-",
+                                dir=output.parent,
+                            )
+                            stage = Path(temporary.name) / output.name
+                        return stage
+
+                    render_path = str(await run_in_thread_pool(create_stage))
+                elif await run_in_thread_pool(os.path.lexists, mp4_output_path):
+                    raise FileExistsError("Output file already exists")
+
+                result = await ffmpeg_utils.embed_metadata_with_ffmpeg_wrapper(
+                    input_path=ts_file_path,
+                    output_path=render_path,
+                    metadata=metadata_dict,
+                    chapters=chapters,
+                    streamer_name=streamer_name,
+                    logging_service=logging_service,
+                )
+                if not result.get("success"):
+                    raise Exception(
+                        f"MP4 remux failed: {result.get('stderr', 'Unknown error')}"
+                    )
+
+            if not await ffmpeg_utils.validate_mp4(render_path):
+                if already_published:
+                    raise ValueError("MP4 validation failed")
+                raise Exception("MP4 validation failed")
+            if stage is not None:
+                previous, receipt = await run_in_thread_pool(
+                    self._publish_remux, payload, output, stage, previous, stream_path
+                )
+
+            if owned:
+                assert previous is not None
+                notification = await run_in_thread_pool(
+                    self._register_owned_remux, payload, output, previous, receipt
+                )
+            else:
+                notification = await run_in_thread_pool(
+                    self._finish_remux, stream_id, mp4_output_path
+                )
             if notification is not None:
                 try:
                     await self.connection_manager.send_notification(dict(notification))
@@ -637,6 +940,14 @@ class PostProcessingTaskHandlers:
                     f"Could not persist mp4_remux failed status: {persist_err}"
                 )
             raise
+        finally:
+            try:
+                if temporary is not None:
+                    await run_in_thread_pool(temporary.cleanup)
+                elif stage is not None:
+                    await run_in_thread_pool(stage.unlink, missing_ok=True)
+            except OSError as error:
+                logger.warning("Could not remove remux stage: %s", error)
 
         return None
 
