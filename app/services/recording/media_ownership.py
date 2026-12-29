@@ -16,6 +16,8 @@ from sqlalchemy.orm import Session, object_session
 from app.models import Recording, Stream, Streamer, TwitchUpstreamLease
 from app.services.twitch_upstream_coordinator import ProcessInspector
 
+REAPED_STARTUP_COMPLETION = "recording_startup_writer_reaped"
+
 
 class CaptureState(Enum):
     ALIVE = "alive"
@@ -111,6 +113,13 @@ def capture_state(
     for lease in leases:
         if lease.state in {"STARTING", "ROTATING", "RECOVERING"}:
             states.append(CaptureState.UNKNOWN)
+        elif (
+            lease.state == "RELEASED"
+            and lease.release_reason == REAPED_STARTUP_COMPLETION
+        ):
+            # Only the completion owner of an already reaped child uses this
+            # release. The writer may have exited before its PID was recorded.
+            states.append(CaptureState.DEAD)
         else:
             states.append(
                 physical_state(
