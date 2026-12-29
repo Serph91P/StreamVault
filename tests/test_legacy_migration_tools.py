@@ -60,7 +60,11 @@ else:
 
 @pytest.fixture(
     params=[
-        ("migrations/manage.py", "migrations.manage", "CONTRIBUTING.md"),
+        (
+            "migrations/manage.py",
+            "migrations.manage",
+            "migrations/README.md#how-migrations-work",
+        ),
         (
             "tests/services/validate_database.py",
             "tests.services.validate_database",

@@ -5,7 +5,7 @@ import sys
 
 NOTICE = (
     "This migration tool is retired; it cannot inspect or change the database.\n"
-    "See CONTRIBUTING.md for migration instructions for your checkout.\n"
+    "See migrations/README.md#how-migrations-work for the supported startup workflow.\n"
     "Only -h or --help on its own is supported."
 )
 
