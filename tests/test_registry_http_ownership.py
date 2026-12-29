@@ -49,10 +49,16 @@ async def test_registry_eventsub_and_user_http_use_only_their_injected_twitch_ow
             after = request.query.get("after")
             cursors.append((owner, after))
             if state["rows"] is not None:
-                return web.json_response({"data": state["rows"], "pagination": {}})
+                return web.json_response(
+                    {
+                        "data": state["rows"],
+                        "pagination": {},
+                        "total": len(state["rows"]),
+                    }
+                )
             if present[owner] and after is None:
                 return web.json_response(
-                    {"data": [], "pagination": {"cursor": "literal"}}
+                    {"data": [], "pagination": {"cursor": "literal"}, "total": 1}
                 )
             if present[owner]:
                 assert after == "literal"
@@ -62,6 +68,7 @@ async def test_registry_eventsub_and_user_http_use_only_their_injected_twitch_ow
                     if present[owner]
                     else [],
                     "pagination": {},
+                    "total": int(present[owner]),
                 }
             )
         if request.method == "POST":
