@@ -1,6 +1,8 @@
 # Actions storage (#1148)
 
-Only release pushes to main/develop export BuildKit `mode=min` to the default `gha` scope, isolated by GitHub ref. Both validation builds import that scope but never export. This bounds writers and scope count, not bytes: cached blobs can outlive an index. Existing layer bypasses, npm/pip caches, release publication and artifact expiry periods are unchanged.
+Only release pushes to main/develop export BuildKit `mode=min` to the default `gha` scope, isolated by GitHub ref. Both validation builds import that scope on the first PR attempt; integration builds on pushes still import it on every attempt. Neither validation build exports it. This bounds writers and scope count, not bytes: cached blobs can outlive an index. Existing layer bypasses, npm/pip caches, release publication and artifact expiry periods are unchanged.
+
+If a PR validation build fails while fetching a cache blob, manually re-run the affected validation job on GitHub. From attempt 2 onward it uses the original SHA without the external BuildKit cache import; the build and its scan or integration checks still run with the same time limits. There is no automatic retry or error suppression. Older runs use their original workflow YAML, so a run created before this change will still import the cache if re-run. This recovery applies only to PR validation: never re-run the Actions Retention job. After a retention failure, let the next scheduled run inventory from scratch.
 
 ## Preview and activation
 
