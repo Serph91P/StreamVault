@@ -627,3 +627,101 @@ async def test_verify_does_not_turn_failed_enumeration_into_absence(environment)
     env = environment
     env.provider.failure_page = 1
     await bounded_rejection(env.registry.verify_subscription("last", max_attempts=1))
+
+
+@pytest.mark.parametrize("page,partial", [(0, False), (0, True), (1, False)])
+@pytest.mark.parametrize("operation", ["GET", "DELETE"])
+async def test_unfiltered_count_shortfall_rejects_snapshot_before_mutation(
+    environment, page, partial, operation
+):
+    env = environment
+    env.provider.invalid_page = page
+    env.provider.invalid_payload = {
+        "data": [subscription("first")] if partial else [],
+        "pagination": {},
+        "total": 2,
+    }
+    response = await env.client.request(operation, "/api/streamers/subscriptions")
+    assert [row["id"] for row in env.provider.rows] == ["first", "last"]
+    expected = [("GET", None, None)]
+    if page:
+        expected.append(("GET", "1", None))
+    assert env.provider.calls == expected
+    assert response.status_code == 500
+
+
+@pytest.mark.parametrize("suffix", ["", "/first"])
+async def test_incomplete_readback_cannot_confirm_deletion(environment, suffix):
+    env = environment
+    env.provider.sticky_delete = True
+
+    class HideReadback(list):
+        def append(self, call):
+            super().append(call)
+            if call[0] == "DELETE":
+                env.provider.invalid_page = 0
+                env.provider.invalid_payload = {
+                    "data": [],
+                    "pagination": {},
+                    "total": 2,
+                }
+
+    env.provider.calls = HideReadback()
+    response = await env.client.delete(f"/api/streamers/subscriptions{suffix}")
+    expected = [("GET", None, None), ("GET", "1", None), ("DELETE", None, "first")]
+    if not suffix:
+        expected.append(("DELETE", None, "last"))
+    assert env.provider.calls == [*expected, ("GET", None, None)]
+    assert [row["id"] for row in env.provider.rows] == ["first", "last"]
+    if suffix:
+        assert response.status_code == 500
+    else:
+        assert response.status_code == 200
+        payload = response.json()
+        assert payload["success"] is False
+        assert (payload["total_deleted"], payload["total_failed"]) == (0, 2)
+        assert payload["remaining"] is None
+
+
+@pytest.mark.parametrize("terminal", ["shrinking", "filtered", "empty_with_cursor"])
+async def test_provider_count_does_not_override_cursor_or_filter(environment, terminal):
+    env = environment
+    if terminal == "shrinking":
+        # The second subscription disappears after the first page was sent.
+        env.provider.invalid_page = 1
+        env.provider.invalid_payload = {"data": [], "pagination": {}, "total": 0}
+        expected = ["first"]
+        after = [None, "1"]
+        user_id = None
+    elif terminal == "filtered":
+        # Helix total is app-wide, not the number of matching subscriptions.
+        env.provider.invalid_page = 0
+        env.provider.invalid_payload = {"data": [], "pagination": {}, "total": 2}
+        expected = []
+        after = [None]
+        user_id = "no-match"
+    else:
+        env.provider.invalid_page = 0
+        env.provider.invalid_payload = {
+            "data": [],
+            "pagination": {"cursor": "0"},
+            "total": 2,
+        }
+
+        # Serve normal pages after the leading empty page, even for an opaque
+        # cursor that happens to refer back to the first result position.
+        class ContinueAfterEmptyPage(list):
+            def append(self, call):
+                super().append(call)
+                if call[1] == "0":
+                    env.provider.invalid_page = None
+
+        env.provider.calls = ContinueAfterEmptyPage()
+        expected = ["first", "last"]
+        after = [None, "0", "1"]
+        user_id = None
+    snapshot = await env.registry.list_subscriptions(user_id=user_id)
+    assert [row["id"] for row in snapshot["data"]] == expected
+    assert snapshot["total"] == len(expected)
+    assert env.provider.calls == [("GET", cursor, None) for cursor in after]
+    assert env.provider.user_filters == [user_id] * len(after)
