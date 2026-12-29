@@ -179,6 +179,7 @@ class TwitchAPIService:
     ) -> EventSubSnapshot:
         """Return a complete cursor traversal or raise, never a partial snapshot."""
         rows: dict[str, dict[str, object]] = {}
+        received_count = 0
         cursors: set[str] = set()
         params = {"user_id": user_id} if user_id is not None else {}
         async with asyncio.timeout(EVENTSUB_FETCH_TIMEOUT):
@@ -206,11 +207,22 @@ class TwitchAPIService:
                     if "condition" in row and not isinstance(row["condition"], dict):
                         raise ValueError("Invalid EventSub subscription condition")
                     rows[subscription_id] = row
+                received_count += len(data)
 
                 cursor = pagination.get("cursor", "")
                 if not isinstance(cursor, str):
                     raise ValueError("Invalid EventSub cursor")
                 if not cursor:
+                    # Helix total is app-wide. At the end of an unfiltered walk,
+                    # more subscriptions than rows received proves a shortfall;
+                    # the reverse is possible with churn or repeated rows.
+                    total = page.get("total")
+                    if (
+                        user_id is None
+                        and type(total) is int
+                        and total > received_count
+                    ):
+                        raise ValueError("Incomplete EventSub enumeration")
                     return {
                         "data": list(rows.values()),
                         "total": len(rows),
