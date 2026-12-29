@@ -16,7 +16,7 @@ from app.services.system.migration_service import MigrationService
 INDEX = "idx_recordings_status_end_time"
 COLUMNS = ["status", "end_time"]
 PREDECESSOR = "20261116_eventsub"
-REVISION = "20261228_recording_history"
+HEAD = "20261229_redundant_lookups"
 
 
 @pytest.fixture
@@ -72,10 +72,10 @@ def test_model_declares_non_unique_recording_history_index():
 def test_fresh_migration_and_restart_create_one_recording_history_index(migrations):
     assert migrations.run_migrations() is True
     _assert_index(migrations)
-    assert migrations._alembic_revision() == REVISION
+    assert migrations._alembic_revision() == HEAD
     indexes = _index_definitions(migrations)
     assert migrations.run_migrations() is True
-    assert migrations._alembic_revision() == REVISION
+    assert migrations._alembic_revision() == HEAD
     assert _index_definitions(migrations) == indexes
 
 
@@ -131,7 +131,7 @@ def test_existing_recordings_and_indexes_survive_upgrade_downgrade_and_reupgrade
     def assert_upgraded():
         assert predecessor.run_migrations() is True
         _assert_index(predecessor)
-        assert predecessor._alembic_revision() == REVISION
+        assert predecessor._alembic_revision() == HEAD
         current_indexes = _index_definitions(predecessor)
         del current_indexes[INDEX]
         assert current_indexes == indexes
@@ -164,7 +164,7 @@ def test_conflicting_index_prevents_upgrade_until_removed(predecessor):
     with predecessor._engine().begin() as connection:
         connection.exec_driver_sql(f"DROP INDEX {INDEX}")
     assert predecessor.run_migrations() is True
-    assert predecessor._alembic_revision() == REVISION
+    assert predecessor._alembic_revision() == HEAD
     _assert_index(predecessor)
     current_indexes = _index_definitions(predecessor)
     del current_indexes[INDEX]
