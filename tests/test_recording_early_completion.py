@@ -114,6 +114,7 @@ async def offline(*args, **kwargs):
         "early_stop",
         "shutdown",
         "shutdown_finalizing",
+        "shutdown_finalizing_unleased",
         "shutdown_unleased",
         "live_stop",
         "early_resume_foreign",
@@ -168,6 +169,7 @@ async def test_finite_writer_admission(tmp_path, monkeypatch, source_ts, mode):
     status_writes = []
     started, release_start = asyncio.Event(), asyncio.Event()
     finalizing, release_finalization = asyncio.Event(), asyncio.Event()
+    shutdown_before_move = mode.startswith("shutdown_finalizing")
 
     async def websocket(message):
         websocket_events.append(message["type"])
@@ -180,7 +182,7 @@ async def test_finite_writer_admission(tmp_path, monkeypatch, source_ts, mode):
 
     async def completed(stream_id, **kwargs):
         notifications.append(stream_id)
-        if mode in {"early_stop", "shutdown_finalizing"}:
+        if mode == "early_stop" or shutdown_before_move:
             assert Path(kwargs["output_path"]).is_file()
             finalizing.set()
             await release_finalization.wait()
@@ -356,7 +358,7 @@ sys.exit(1 if mode == 'exit1' else 0)
             assert not orchestrator.state_manager.active_recordings
             return
         if mode.startswith("shutdown"):
-            if mode == "shutdown_finalizing":
+            if shutdown_before_move:
                 assert await start == 1
                 await asyncio.wait_for(finalizing.wait(), timeout=10)
             else:
@@ -368,7 +370,7 @@ sys.exit(1 if mode == 'exit1' else 0)
             assert not manager._supervised_process_names
             assert not orchestrator.state_manager.recording_tasks
             assert not catalog()[1]
-            assert notifications == ([1] if mode == "shutdown_finalizing" else [])
+            assert notifications == ([1] if shutdown_before_move else [])
             assert not orchestrator.state_manager.active_recordings
             assert (
                 "recording_1" not in queue.queue_manager.progress_tracker.external_tasks
@@ -377,11 +379,10 @@ sys.exit(1 if mode == 'exit1' else 0)
                 segment is not None and segment.read_bytes() == source_ts.read_bytes()
             )
             assert len(launches) == 1 and launches[0].returncode == 0
-            assert catalog()[0].status == (
-                "stopped" if mode.endswith("_unleased") else "recording"
-            )
+            interrupted = catalog()[0]
+            assert interrupted.id == 1 and not Path(interrupted.path).exists()
             release_start.set()
-            if mode != "shutdown_finalizing":
+            if not shutdown_before_move:
                 assert await start is None
             assert not orchestrator.state_manager.active_recordings
             assert (
@@ -442,13 +443,16 @@ sys.exit(1 if mode == 'exit1' else 0)
                     await handler.handle_unified_recovery(scheduled[-1].payload)
                     row, jobs, _ = catalog()
                     jobs = [job for job in jobs if job.task_type != "unified_recovery"]
-                    assert row.id == 1 and row.status == "completed"
+                    assert row.id == interrupted.id and row.status == "completed", (
+                        f"startup {attempt} did not recover recording {interrupted.id} "
+                        f"(shutdown status: {interrupted.status})"
+                    )
                     assert sorted(job.task_type for job in jobs) == RECORDING_JOBS
                     assert all(job.payload["recording_id"] == 1 for job in jobs)
                     final = Path(row.path)
                     if previous is None:
                         assert decoded_frames(final) == decoded_frames(source_ts) == 50
-                        assert final.read_bytes() == source_ts.read_bytes()
+                    assert final.read_bytes() == source_ts.read_bytes()
                     assert segment.read_bytes() == source_ts.read_bytes()
                     assert not list(segment.parent.glob(".early-completion-*"))
                     snapshot = row.path, row.end_time, [job.id for job in jobs]

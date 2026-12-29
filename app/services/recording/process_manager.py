@@ -164,6 +164,7 @@ class StartupCompletion:
     ready: asyncio.Event = field(default_factory=asyncio.Event)
     accepted: bool = False
     has_upstream_lease: bool = False
+    cancelled_before_publication: bool = False
 
 
 class ProcessManager:
@@ -587,7 +588,7 @@ class ProcessManager:
     def _track_segment_completion(
         self,
         process: asyncio.subprocess.Process,
-        startup_ready: asyncio.Event | None = None,
+        startup_completion: StartupCompletion | None = None,
         startup_segment: "SegmentInfo | None" = None,
     ) -> asyncio.Task[int]:
         tasks = getattr(self, "_segment_completion_tasks", None)
@@ -600,8 +601,8 @@ class ProcessManager:
         async def monitor_after_startup() -> int:
             assert startup_segment is not None
             try:
-                if startup_ready is not None:
-                    await startup_ready.wait()
+                if startup_completion is not None:
+                    await startup_completion.ready.wait()
                 return await self.monitor_process(process)
             except asyncio.CancelledError:
                 # The child was reaped before this startup handoff. Until the
@@ -617,13 +618,18 @@ class ProcessManager:
                         del self.long_stream_processes[process_id]
                 await self._release_tracked_process(process, already_reaped=True)
                 self._release_streamlink_output_secrets(process)
+                before_publication = not startup_segment.get(
+                    "startup_publication_started"
+                )
+                if startup_completion is not None:
+                    startup_completion.cancelled_before_publication = before_publication
                 if startup_segment.get("upstream_channel_key"):
                     await self.upstream_coordinator.release(
                         channel_key=startup_segment["upstream_channel_key"],
                         generation=startup_segment["upstream_generation"],
                         reason=(
                             REAPED_STARTUP_COMPLETION
-                            if not startup_segment.get("startup_publication_started")
+                            if before_publication
                             else "recording_completion_cancelled"
                         ),
                     )
@@ -1480,11 +1486,7 @@ class ProcessManager:
                 )
                 if completed_during_startup:
                     self._track_segment_completion(
-                        process,
-                        startup_completion.ready
-                        if startup_completion is not None
-                        else None,
-                        segment_info,
+                        process, startup_completion, segment_info
                     )
                 else:
                     self._track_segment_completion(process)

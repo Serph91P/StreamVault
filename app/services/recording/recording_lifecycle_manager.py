@@ -1565,9 +1565,11 @@ class RecordingLifecycleManager:
             active = self.state_manager.remove_active_recording(recording_id)
             if active is not None and self.queue_service:
                 self.queue_service.remove_external_task(f"recording_{recording_id}")
-            if not startup.ready.is_set() and not startup.has_upstream_lease:
-                # With a lease, the process owner records the reaped writer.
-                # Without one, this row must leave "recording" for recovery.
+            if not startup.has_upstream_lease and (
+                not startup.ready.is_set() or startup.cancelled_before_publication
+            ):
+                # This writer was reaped at admission. Without a lease, record
+                # the interruption only if its completion could not publish.
                 assert self.database_service is not None
                 try:
                     await self.database_service.update_recording_status(
