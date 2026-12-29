@@ -115,7 +115,7 @@ class Provider:
         return web.json_response(
             {
                 "data": selected,
-                "total": len(rows),
+                "total": len({row["id"] for row in self.rows}),
                 "total_cost": len(rows),
                 "max_total_cost": 10000,
                 "pagination": pagination,
@@ -629,7 +629,7 @@ async def test_verify_does_not_turn_failed_enumeration_into_absence(environment)
     await bounded_rejection(env.registry.verify_subscription("last", max_attempts=1))
 
 
-@pytest.mark.parametrize("page,partial", [(0, False), (0, True), (1, False)])
+@pytest.mark.parametrize("page,partial", [(0, False), (0, True), (1, False), (1, True)])
 @pytest.mark.parametrize("operation", ["GET", "DELETE"])
 async def test_unfiltered_count_shortfall_rejects_snapshot_before_mutation(
     environment, page, partial, operation
@@ -650,8 +650,28 @@ async def test_unfiltered_count_shortfall_rejects_snapshot_before_mutation(
     assert response.status_code == 500
 
 
-@pytest.mark.parametrize("suffix", ["", "/first"])
-async def test_incomplete_readback_cannot_confirm_deletion(environment, suffix):
+@pytest.mark.parametrize(
+    "count_fields", [{}, {"total": "0"}, {"total": True}, {"total": -1}]
+)
+@pytest.mark.parametrize("operation", ["GET", "DELETE"])
+async def test_invalid_terminal_count_cannot_confirm_empty_snapshot(
+    environment, count_fields, operation
+):
+    env = environment
+    env.provider.invalid_page = 0
+    env.provider.invalid_payload = {"data": [], "pagination": {}, **count_fields}
+    response = await env.client.request(operation, "/api/streamers/subscriptions")
+    assert env.provider.calls == [("GET", None, None)]
+    assert [row["id"] for row in env.provider.rows] == ["first", "last"]
+    assert response.status_code == 500
+
+
+@pytest.mark.parametrize(
+    "suffix,repeat_first", [("", False), ("/first", False), ("", True), ("/last", True)]
+)
+async def test_incomplete_readback_cannot_confirm_deletion(
+    environment, suffix, repeat_first
+):
     env = environment
     env.provider.sticky_delete = True
 
@@ -659,19 +679,24 @@ async def test_incomplete_readback_cannot_confirm_deletion(environment, suffix):
         def append(self, call):
             super().append(call)
             if call[0] == "DELETE":
-                env.provider.invalid_page = 0
+                env.provider.invalid_page = 1 if repeat_first else 0
                 env.provider.invalid_payload = {
-                    "data": [],
+                    "data": [subscription("first")] if repeat_first else [],
                     "pagination": {},
                     "total": 2,
                 }
 
     env.provider.calls = HideReadback()
     response = await env.client.delete(f"/api/streamers/subscriptions{suffix}")
-    expected = [("GET", None, None), ("GET", "1", None), ("DELETE", None, "first")]
+    expected = [("GET", None, None), ("GET", "1", None)]
     if not suffix:
-        expected.append(("DELETE", None, "last"))
-    assert env.provider.calls == [*expected, ("GET", None, None)]
+        expected.append(("DELETE", None, "first"))
+    expected.extend(
+        [("DELETE", None, suffix.removeprefix("/") or "last"), ("GET", None, None)]
+    )
+    if repeat_first:
+        expected.append(("GET", "1", None))
+    assert env.provider.calls == expected
     assert [row["id"] for row in env.provider.rows] == ["first", "last"]
     if suffix:
         assert response.status_code == 500
