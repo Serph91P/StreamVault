@@ -104,7 +104,6 @@ async def test_orchestrator_callback_uses_real_recording_start_time(
     completion_state, monkeypatch
 ):
     from app.models import Recording
-    from app.services.recording.recording_orchestrator import RecordingOrchestrator
 
     state = completion_state
     started = datetime(2026, 1, 1, 12, 0)
@@ -229,7 +228,7 @@ async def test_segmented_completion_delivers_duration_once(
             args = args[5:]
         assert args[0] == "ffmpeg"
         assert "synthetic_part001.ts" in (segment_dir / "concat_list.txt").read_text()
-        output.write_bytes(segment.read_bytes())
+        Path(args[-1]).write_bytes(segment.read_bytes())
         return CompletedChild()
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", concatenate)

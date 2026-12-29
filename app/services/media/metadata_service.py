@@ -387,7 +387,11 @@ class MetadataService:
         return f"Streams by {streamer.username} on Twitch."
 
     def _prepare_metadata_target(
-        self, stream_id: int, base_path: str, base_filename: str
+        self,
+        stream_id: int,
+        base_path: str,
+        base_filename: str,
+        published_path: Path | None = None,
     ) -> _MetadataTarget | None:
         """Resolve authoritative paths and scalar artwork inputs in one closed scope."""
         try:
@@ -415,9 +419,13 @@ class MetadataService:
                     return None
 
                 # Resolve base path and filename, but prefer the actual recording path from DB to avoid mismatches
-                base_path_obj = Path(base_path)
+                base_path_obj = (
+                    published_path.parent if published_path else Path(base_path)
+                )
+                if published_path:
+                    base_filename = published_path.stem
                 try:
-                    if stream.recording_path:
+                    if published_path is None and stream.recording_path:
                         rec_path = Path(stream.recording_path)
                         if rec_path.exists():
                             rec_dir = rec_path.parent
@@ -454,6 +462,8 @@ class MetadataService:
                             if not self._is_within(
                                 base_path_obj, expected_streamer_dir
                             ):
+                                if published_path is not None:
+                                    return None
                                 # CRITICAL FIX: Before rebasing, validate that the output_dir actually contains wrong streamer content
                                 # This prevents cross-contamination when the wrong streamer context is passed
                                 output_dir_str = (
@@ -612,10 +622,20 @@ class MetadataService:
         )
 
     async def generate_metadata_for_stream(
-        self, stream_id: int, base_path: str, base_filename: str
+        self,
+        stream_id: int,
+        base_path: str,
+        base_filename: str,
+        *,
+        published_path: Path | None = None,
     ) -> bool:
+        """Use a caller-validated publication instead of legacy stream-path correction."""
         target = await run_in_thread_pool(
-            self._prepare_metadata_target, stream_id, base_path, base_filename
+            self._prepare_metadata_target,
+            stream_id,
+            base_path,
+            base_filename,
+            published_path,
         )
         if not target:
             return False
@@ -631,6 +651,7 @@ class MetadataService:
                         target.filename,
                         target.thumbnail_url,
                         target.thumbnail_path,
+                        published_path=published_path,
                     )
                 if stage == "chapters":
                     result = bool(
@@ -1120,14 +1141,21 @@ class MetadataService:
         return None
 
     def _copy_episode_thumbnail(
-        self, source: str, base_path: Path, base_filename: str
+        self,
+        source: str,
+        base_path: Path,
+        base_filename: str,
+        *,
+        preserve_poster: bool = False,
     ) -> str | None:
         if not os.path.exists(source):
             return None
         thumb_path = base_path / f"{base_filename}-thumb.jpg"
         if Path(source) != thumb_path:
             shutil.copy2(source, thumb_path)
-        shutil.copy2(source, base_path / "poster.jpg")
+        poster = base_path / "poster.jpg"
+        if not preserve_poster or not os.path.lexists(poster):
+            shutil.copy2(source, poster)
         return str(thumb_path)
 
     def _find_episode_video(self, base_path: Path) -> str | None:
@@ -1141,8 +1169,13 @@ class MetadataService:
         base_filename: str,
         thumbnail_url: str | None = None,
         local_thumbnail: str | None = None,
+        *,
+        published_path: Path | None = None,
     ) -> str | None:
         try:
+            if published_path is not None:
+                # The stream's cached image may point to a different capture.
+                local_thumbnail = None
             existing = await run_in_thread_pool(
                 self._prepare_episode_thumbnail,
                 stream_id,
@@ -1159,8 +1192,13 @@ class MetadataService:
                     str(thumb_path),
                     base_path,
                     base_filename,
+                    preserve_poster=published_path is not None,
                 )
-            video = await run_in_thread_pool(self._find_episode_video, base_path)
+            if published_path is None:
+                video = await run_in_thread_pool(self._find_episode_video, base_path)
+            else:
+                mp4 = published_path.with_suffix(".mp4")
+                video = str(mp4) if await run_in_thread_pool(mp4.is_file) else None
             if video:
                 extracted = await self.extract_thumbnail(video, stream_id)
                 if extracted:
@@ -1169,6 +1207,7 @@ class MetadataService:
                         extracted,
                         base_path,
                         base_filename,
+                        preserve_poster=published_path is not None,
                     )
             logger.warning("Could not create thumbnail for stream %s", stream_id)
             return None
@@ -1245,16 +1284,23 @@ class MetadataService:
                 f"Using filename preset '{filename_preset}' for media server specific files"
             )
 
-            # Resolve exact target directory and base filename from the actual recording path when available
+            # A resolved episode target must not be redirected by the stream path.
             target_dir = base_path
             resolved_base_filename = base_filename
+            rec_path = None
             try:
                 if stream.recording_path:
-                    rec_path = Path(stream.recording_path)
-                    if rec_path.exists():
-                        target_dir = rec_path.parent
-                        if not resolved_base_filename:
-                            resolved_base_filename = rec_path.stem
+                    candidate = Path(stream.recording_path)
+                    if candidate.exists() and (
+                        not base_filename
+                        or (
+                            candidate.parent == target_dir
+                            and candidate.stem == base_filename
+                        )
+                    ):
+                        rec_path = candidate
+                        target_dir = candidate.parent
+                        resolved_base_filename = candidate.stem
             except (AttributeError, OSError) as e:
                 logger.debug(f"Could not resolve recording path: {e}")
             if not resolved_base_filename:
@@ -1271,7 +1317,7 @@ class MetadataService:
             if not episode_thumb_path or not os.path.exists(episode_thumb_path):
                 try:
                     logger.debug("No thumb path provided, trying to find from metadata")
-                    if db:
+                    if db and (not base_filename or rec_path is not None):
                         metadata = (
                             db.query(StreamMetadata)
                             .filter(StreamMetadata.stream_id == stream.id)
@@ -1490,22 +1536,16 @@ class MetadataService:
                 video_src = None
                 nfo_src = None
                 try:
-                    # Prefer exact recording path
-                    if stream.recording_path:
-                        rp = Path(stream.recording_path)
-                        if rp.exists():
-                            video_src = rp
-                            nfo_candidate = rp.with_suffix(".nfo")
-                            if nfo_candidate.exists():
-                                nfo_src = nfo_candidate
+                    if rec_path is not None:
+                        video_src = rec_path
                     if video_src is None:
                         # Fallback: derive from target_dir + resolved_base_filename
                         candidate = target_dir / f"{resolved_base_filename}.mp4"
                         if candidate.exists():
                             video_src = candidate
-                        nfo_candidate = target_dir / f"{resolved_base_filename}.nfo"
-                        if nfo_candidate.exists():
-                            nfo_src = nfo_candidate
+                    nfo_candidate = target_dir / f"{resolved_base_filename}.nfo"
+                    if nfo_candidate.exists():
+                        nfo_src = nfo_candidate
                 except (AttributeError, OSError) as e:
                     logger.debug(f"Could not find video/nfo source files: {e}")
 
@@ -1518,8 +1558,15 @@ class MetadataService:
                     try:
                         video_dest = target_dir / f"{plex_name}.mp4"
 
-                        # Skip if source and destination are the same file
-                        if video_src.resolve() == video_dest.resolve():
+                        # The canonical MP4 of a TS is reserved for remux, not Plex.
+                        if (
+                            video_src.suffix.lower() == ".ts"
+                            and video_dest == video_src.with_suffix(".mp4")
+                        ):
+                            logger.debug(
+                                "Leaving canonical MP4 to remux: %s", video_dest
+                            )
+                        elif video_src.resolve() == video_dest.resolve():
                             logger.debug(
                                 f"Skipping video symlink creation - source and destination are identical: {video_src}"
                             )
