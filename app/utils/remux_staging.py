@@ -5,7 +5,7 @@ import os
 import stat
 from collections.abc import Iterator
 from contextlib import contextmanager
-from hashlib import file_digest
+from hashlib import file_digest, sha256
 from itertools import islice
 from pathlib import Path
 from uuid import UUID, uuid4
@@ -80,28 +80,24 @@ def remux_publication_lock(output: Path) -> Iterator[None]:
         os.close(fd)
 
 
-def remux_receipt_exists(output: Path, recording_id: int) -> bool:
-    return any(_stage_root(output).glob(f"pending-{recording_id}-*"))
+def pending_remux_receipt(output: Path, recording_id: int) -> Path | None:
+    paths = _stage_root(output).glob(f"pending-{recording_id}-*")
+    receipt = next(paths, None)
+    if next(paths, None) is not None:
+        raise ValueError("Ambiguous remux publication receipt")
+    return receipt
 
 
-def remove_committed_receipts(
-    output: Path, recording_id: int, published: os.stat_result
-) -> None:
-    """Clean up after commit succeeded but the prior worker did not return."""
-    before_digest = f"pending-{recording_id}-"
-    for path in _stage_root(output).glob(f"{before_digest}*"):
-        digest = path.name.removeprefix(before_digest)
-        if len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
-            continue
-        witness = path.lstat()
-        if stat.S_ISREG(witness.st_mode) and os.path.samestat(witness, published):
-            path.unlink()
+def _target_fingerprint(previous: os.stat_result | None) -> str:
+    identity = (
+        (previous.st_dev, previous.st_ino, previous.st_ctime_ns) if previous else None
+    )
+    return sha256(repr(identity).encode()).hexdigest()
 
 
-def remux_receipt(
-    media: Path, output: Path, source: Path, recording_id: int, stream_path: str | None
-) -> Path:
-    """Name the hard-link witness using the validated bytes and their binding."""
+def _media_fingerprint(
+    media: Path, output: Path, source: Path, recording_id: int
+) -> str:
     source_stat = source.lstat()
     if not stat.S_ISREG(source_stat.st_mode):
         raise ValueError("Published TS is not a regular file")
@@ -122,7 +118,6 @@ def remux_receipt(
                 str(output),
                 str(source),
                 recording_id,
-                stream_path,
                 source_stat.st_dev,
                 source_stat.st_ino,
                 source_stat.st_mtime_ns,
@@ -132,7 +127,54 @@ def remux_receipt(
             )
         ).encode()
     )
-    return _stage_root(output) / f"pending-{recording_id}-{digest.hexdigest()}"
+    return digest.hexdigest()
+
+
+def _stream_fingerprint(stream_path: str | None) -> str:
+    return sha256(repr(stream_path).encode()).hexdigest()
+
+
+def remux_receipt(
+    media: Path,
+    output: Path,
+    source: Path,
+    recording_id: int,
+    stream_path: str | None,
+    previous: os.stat_result | None,
+) -> Path:
+    """Bind the witness to the media, the old catalog path and the pre-move target."""
+    media_key = _media_fingerprint(media, output, source, recording_id)
+    stream_key = _stream_fingerprint(stream_path)
+    target_key = _target_fingerprint(previous)
+    return (
+        _stage_root(output)
+        / f"pending-{recording_id}-{media_key}-{stream_key}-{target_key}"
+    )
+
+
+def remux_receipt_matches(
+    receipt: Path,
+    media: Path,
+    output: Path,
+    source: Path,
+    recording_id: int,
+    stream_path: str | None,
+    *,
+    before_move: bool = False,
+    previous: os.stat_result | None = None,
+) -> bool:
+    parts = receipt.name.removeprefix(f"pending-{recording_id}-").split("-")
+    if len(parts) != 3 or any(
+        len(part) != 64 or any(char not in "0123456789abcdef" for char in part)
+        for part in parts
+    ):
+        return False
+    media_key, stream_key, target_key = parts
+    return (
+        (stream_path == str(output) or stream_key == _stream_fingerprint(stream_path))
+        and (not before_move or target_key == _target_fingerprint(previous))
+        and media_key == _media_fingerprint(media, output, source, recording_id)
+    )
 
 
 def create_remux_receipt(stage: Path, receipt: Path) -> None:

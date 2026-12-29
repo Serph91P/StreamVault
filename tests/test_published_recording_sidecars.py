@@ -4,14 +4,17 @@ import asyncio
 import errno
 import json
 import os
+import subprocess
+import sys
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from uuid import uuid4
 from xml.etree import ElementTree
 
 import pytest
 import pytest_asyncio
-from sqlalchemy import event
+from sqlalchemy import event, select
 from sqlalchemy.orm import Session
 
 from app.config.settings import Settings
@@ -30,7 +33,8 @@ from app.services.processing.post_processing_task_handlers import (
 )
 from app.services.processing.recording_task_factory import RecordingTaskFactory
 from app.services.recording.process_manager import ProcessManager
-from app.utils import ffmpeg_utils
+from app.utils import ffmpeg_utils, remux_staging
+from app.utils.queue_ownership import QueueOwnerFile, queue_owner_file
 from tests.image_fixtures import solid_jpeg
 from tests.test_segment_publication_recovery import render_clip, video_frames
 
@@ -552,6 +556,33 @@ async def test_failed_legacy_link_replacement_preserves_link_and_sidecars(
 
 
 @pytest.mark.asyncio
+async def test_remux_does_not_replace_a_legacy_link_swapped_after_receipt(
+    catalog, monkeypatch
+):
+    _, db, handler = catalog
+    ts, mp4, chapters, remux = plex_restart_jobs(catalog)
+    mp4.symlink_to(ts)
+    await handler.handle_chapters_generation(chapters)
+    source = ts.read_bytes()
+    foreign = mp4.with_stem("foreign")
+    foreign.write_bytes(b"foreign file")
+    from app.services.processing import post_processing_task_handlers
+
+    def create_receipt_and_swap(stage, receipt):
+        remux_staging.create_remux_receipt(stage, receipt)
+        foreign.replace(mp4)
+
+    monkeypatch.setattr(
+        post_processing_task_handlers, "create_remux_receipt", create_receipt_and_swap
+    )
+    with pytest.raises(ValueError, match="destination changed"):
+        await handler.handle_mp4_remux(remux)
+    assert mp4.read_bytes() == b"foreign file" and ts.read_bytes() == source
+    with db.sync_session_factory() as session:
+        assert session.get(Stream, 1).recording_path == str(ts)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("legacy_link", [False, True])
 @pytest.mark.parametrize("fault", ["commit", "cancel"])
 @pytest.mark.parametrize("change", [None, "replace", "modify", "link", "stream"])
@@ -647,3 +678,170 @@ async def test_remux_publication_retries_only_the_original_output(
         )
     finally:
         await retry.cleanup()
+
+
+async def crash_remux_worker(payload, root, point):
+    db = DatabaseLifecycle(f"sqlite:///{root.parent / 'recording.db'}")
+    handler = PostProcessingTaskHandlers(
+        session_factory=db.sync_session_factory,
+        connection_manager=ConnectionManager(),
+        recordings_root_provider=lambda: root,
+    )
+    owner = QueueOwnerFile(root.parent / "queue", str(uuid4()))
+    owner.open()
+    queue_owner_file.set(owner)
+
+    if point == "before_move":
+        receipt_link = remux_staging.create_remux_receipt
+
+        def link_and_exit(stage, receipt):
+            receipt_link(stage, receipt)
+            os._exit(79)
+
+        from app.services.processing import post_processing_task_handlers
+
+        post_processing_task_handlers.create_remux_receipt = link_and_exit
+    else:
+
+        def exit_after_commit(session):
+            if session.info.get("exit_after_commit"):
+                os._exit(79)
+
+        def mark_commit(session):
+            if any(
+                isinstance(row, Stream)
+                and row.recording_path == payload["mp4_output_path"]
+                for row in session.dirty
+            ):
+                session.info["exit_after_commit"] = True
+
+        event.listen(Session, "before_commit", mark_commit)
+        event.listen(Session, "after_commit", exit_after_commit)
+
+    await handler.handle_mp4_remux(payload)
+    raise AssertionError("worker did not hit crash point")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("legacy_link", [False, True])
+@pytest.mark.parametrize(
+    ("point", "change"),
+    [
+        ("before_move", None),
+        ("before_move", "changed_target"),
+        ("after_commit", None),
+        ("after_commit", "replaced_inode"),
+        ("after_commit", "modified_inode"),
+    ],
+)
+async def test_remux_recovers_only_the_owned_target_after_worker_exit(
+    catalog, monkeypatch, legacy_link, point, change
+):
+    root, db, handler = catalog
+    ts, mp4, chapters, remux = plex_restart_jobs(catalog)
+    if legacy_link:
+        mp4.symlink_to(ts)
+    await handler.handle_chapters_generation(chapters)
+    saved_job = json.dumps(remux)
+    source = ts.read_bytes()
+    vtt = sidecar(ts, ".vtt")
+    chapter_bytes = vtt.read_bytes()
+    notices = []
+
+    async def notify(message):
+        if message["type"] == "recording_available":
+            notices.append(message)
+
+    monkeypatch.setattr(handler.connection_manager, "send_notification", notify)
+    worker = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import asyncio, json, sys; from pathlib import Path; "
+            "from tests.test_published_recording_sidecars import crash_remux_worker; "
+            "asyncio.run(crash_remux_worker(json.loads(sys.argv[1]), Path(sys.argv[2]), sys.argv[3]))",
+            saved_job,
+            str(root),
+            point,
+        ],
+        cwd=Path(__file__).resolve().parents[1],
+        capture_output=True,
+        timeout=30,
+    )
+    assert worker.returncode == 79, worker.stderr.decode(errors="replace")
+    staging = mp4.with_name(f".{mp4.name}.processing")
+    (receipt,) = staging.glob("pending-*")
+    if point == "before_move":
+        if legacy_link:
+            assert mp4.readlink() == ts
+        else:
+            assert not os.path.lexists(mp4)
+    else:
+        assert mp4.stat().st_ino == receipt.stat().st_ino
+
+    before_path = str(ts if point == "before_move" else mp4)
+    with db.sync_session_factory() as session:
+        assert session.get(Stream, 1).recording_path == before_path
+        state = session.scalar(
+            select(RecordingProcessingState).filter_by(recording_id=2)
+        )
+        assert state.mp4_remux_status == "running"
+
+    if change == "changed_target":
+        if legacy_link:
+            replacement = mp4.with_stem("other-link")
+            replacement.symlink_to(ts)
+            replacement.replace(mp4)
+        else:
+            mp4.write_bytes(receipt.read_bytes())
+    elif change == "replaced_inode":
+        replacement = mp4.with_stem("other-file")
+        replacement.write_bytes(mp4.read_bytes())
+        replacement.replace(mp4)
+        assert mp4.stat().st_ino != receipt.stat().st_ino
+    elif change == "modified_inode":
+        mp4.write_bytes(mp4.read_bytes() + b"modified")
+        assert mp4.stat().st_ino == receipt.stat().st_ino
+
+    target_before = (
+        (mp4.lstat().st_ino, mp4.readlink() if mp4.is_symlink() else mp4.read_bytes())
+        if os.path.lexists(mp4)
+        else None
+    )
+    owner = QueueOwnerFile(root.parent / "queue", str(uuid4()))
+    owner.open()
+    context = queue_owner_file.set(owner)
+    try:
+        if change is not None:
+            with pytest.raises((ValueError, FileExistsError)):
+                await handler.handle_mp4_remux(json.loads(saved_job))
+            assert not notices and receipt.exists()
+            assert (
+                mp4.lstat().st_ino,
+                mp4.readlink() if mp4.is_symlink() else mp4.read_bytes(),
+            ) == target_before
+        else:
+            await handler.handle_mp4_remux(json.loads(saved_job))
+            identity = mp4.stat().st_ino, mp4.read_bytes()
+            await handler.handle_mp4_remux(json.loads(saved_job))
+            assert (mp4.stat().st_ino, mp4.read_bytes()) == identity
+            if point == "after_commit":
+                assert identity == target_before and not notices
+            else:
+                assert len(notices) == 1
+            assert not mp4.is_symlink() and video_frames(mp4) == video_frames(ts)
+            assert not list(staging.glob("pending-*"))
+            assert not list(staging.glob("*/*.mp4"))
+    finally:
+        queue_owner_file.reset(context)
+        owner.close(remove=True)
+
+    with db.sync_session_factory() as session:
+        assert session.get(Stream, 1).recording_path == (
+            str(mp4) if not change else before_path
+        )
+        state = session.scalar(
+            select(RecordingProcessingState).filter_by(recording_id=2)
+        )
+        assert state.mp4_remux_status == ("failed" if change else "completed")
+    assert ts.read_bytes() == source and vtt.read_bytes() == chapter_bytes

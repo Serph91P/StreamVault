@@ -34,12 +34,12 @@ from app.utils.file_paths import RECORDING_SIDECAR_SUFFIXES
 from app.utils.queue_ownership import queue_owner_file
 from app.utils.remux_staging import (
     create_remux_receipt,
+    pending_remux_receipt,
     prepare_remux_stage,
     reap_remux_stages,
-    remove_committed_receipts,
     remux_publication_lock,
     remux_receipt,
-    remux_receipt_exists,
+    remux_receipt_matches,
 )
 from app.utils.structured_logging import log_with_context
 from app.config.constants import CACHE_CONFIG, ASYNC_DELAYS
@@ -654,7 +654,7 @@ class PostProcessingTaskHandlers:
 
     def _owned_remux_target(
         self, payload: "MediaTaskPayload"
-    ) -> tuple[Path, Path, os.stat_result | None, str | None]:
+    ) -> tuple[Path, Path, os.stat_result | None, str | None, Path | None]:
         ts, stream_path = self._owned_ts_paths(payload)
         mp4 = ts.with_suffix(".mp4")
         if Path(payload["mp4_output_path"]) != mp4:
@@ -666,17 +666,54 @@ class PostProcessingTaskHandlers:
             existing = None
         recording_id = payload.get("recording_id")
         assert recording_id is not None  # _owned_ts_paths established the row
-        pending = remux_receipt_exists(mp4, recording_id)
-        if pending and (existing is None or not stat.S_ISREG(existing.st_mode)):
-            raise ValueError("Pending remux destination changed")
+        receipt = pending_remux_receipt(mp4, recording_id)
         if existing is not None:
             if stat.S_ISLNK(existing.st_mode):
                 self._check_legacy_plex_link(ts, mp4, stream_path, payload["stream_id"])
             elif not stat.S_ISREG(existing.st_mode) or (
-                stream_path != str(mp4) and not pending
+                stream_path != str(mp4) and receipt is None
             ):
                 raise FileExistsError("Output file already exists")
-        return ts, mp4, existing, stream_path
+        return ts, mp4, existing, stream_path, receipt
+
+    def _prepare_owned_remux(
+        self, payload: "MediaTaskPayload"
+    ) -> tuple[Path, Path, os.stat_result | None, str | None]:
+        ts, output, previous, stream_path, receipt = self._owned_remux_target(payload)
+        if receipt is None or (previous is not None and stat.S_ISREG(previous.st_mode)):
+            return ts, output, previous, stream_path
+
+        with remux_publication_lock(output):
+            ts, output, previous, stream_path, receipt = self._owned_remux_target(
+                payload
+            )
+            if receipt is not None and (
+                previous is None or not stat.S_ISREG(previous.st_mode)
+            ):
+                recording_id = payload.get("recording_id")
+                assert recording_id is not None
+                witness = receipt.lstat()
+                if (
+                    stream_path == str(output)
+                    or not stat.S_ISREG(witness.st_mode)
+                    or witness.st_nlink < 2
+                    or not remux_receipt_matches(
+                        receipt,
+                        receipt,
+                        output,
+                        ts,
+                        recording_id,
+                        stream_path,
+                        before_move=True,
+                        previous=previous,
+                    )
+                    or not self._same_remux_file(witness, receipt.lstat())
+                ):
+                    raise ValueError("Pending remux destination changed")
+                # The staged inode is still linked and the original destination
+                # is unchanged. Forget this uncommitted attempt before rendering.
+                receipt.unlink()
+            return ts, output, previous, stream_path
 
     @staticmethod
     def _same_remux_file(left: os.stat_result, right: os.stat_result) -> bool:
@@ -695,9 +732,12 @@ class PostProcessingTaskHandlers:
         expected_stream_path: str | None,
     ) -> os.stat_result:
         with remux_publication_lock(output):
-            ts, current_output, current, stream_path = self._owned_remux_target(payload)
+            ts, current_output, current, stream_path, pending = (
+                self._owned_remux_target(payload)
+            )
             if (
                 current_output != output
+                or pending is not None
                 or stream_path != expected_stream_path
                 or (
                     (previous is None and current is not None)
@@ -713,16 +753,21 @@ class PostProcessingTaskHandlers:
                 raise ValueError("Remux destination changed")
             recording_id = payload.get("recording_id")
             assert recording_id is not None
-            receipt = remux_receipt(stage, output, ts, recording_id, stream_path)
+            receipt = remux_receipt(
+                stage, output, ts, recording_id, stream_path, current
+            )
             create_remux_receipt(stage, receipt)
             try:
                 if previous is None:
                     # Never clobber an output that appeared during remux.
                     os.link(stage, output)
                 else:
+                    # Hashing the stage can take time; recheck the link at the move.
+                    if not self._same_remux_file(previous, output.lstat()):
+                        raise ValueError("Remux destination changed")
                     # Replace the verified link itself, never open it for writing.
                     os.replace(stage, output)
-            except OSError:
+            except OSError, ValueError:
                 receipt.unlink()
                 raise
             # Drop the stage name before the DB boundary; the only additional
@@ -740,7 +785,9 @@ class PostProcessingTaskHandlers:
         expected: os.stat_result,
     ) -> RecordingAvailable | None:
         with remux_publication_lock(output):
-            ts, current_output, current, stream_path = self._owned_remux_target(payload)
+            ts, current_output, current, stream_path, receipt = (
+                self._owned_remux_target(payload)
+            )
             if (
                 current_output != output
                 or current is None
@@ -750,18 +797,22 @@ class PostProcessingTaskHandlers:
                 raise ValueError("Remux destination changed before registration")
             recording_id = payload.get("recording_id")
             assert recording_id is not None
-            if stream_path != str(output):
-                # Re-derive it from current bytes and their persisted association,
-                # not from a saved pathname, a playable file or publication intent.
-                receipt = remux_receipt(output, output, ts, recording_id, stream_path)
-                try:
-                    witness = receipt.lstat()
-                except FileNotFoundError as error:
+            if receipt is None:
+                if stream_path != str(output):
                     raise FileExistsError(
                         "Output file already exists without its publication receipt"
-                    ) from error
-                if not stat.S_ISREG(witness.st_mode) or not self._same_remux_file(
-                    current, witness
+                    )
+            else:
+                # The catalog may already name this path after a committed crash.
+                # A surviving receipt still needs to agree with the inode and bytes.
+                witness = receipt.lstat()
+                if (
+                    not stat.S_ISREG(witness.st_mode)
+                    or not self._same_remux_file(current, witness)
+                    or not remux_receipt_matches(
+                        receipt, output, output, ts, recording_id, stream_path
+                    )
+                    or not self._same_remux_file(current, output.lstat())
                 ):
                     raise FileExistsError(
                         "Output does not match its publication receipt"
@@ -770,7 +821,8 @@ class PostProcessingTaskHandlers:
                 payload["stream_id"], str(output), expected_paths=(stream_path,)
             )
             try:
-                remove_committed_receipts(output, recording_id, current)
+                if receipt is not None:
+                    receipt.unlink()
                 owner = queue_owner_file.get()
                 if owner is not None:
                     reap_remux_stages(output, owner)
@@ -835,7 +887,7 @@ class PostProcessingTaskHandlers:
             output = Path(mp4_output_path)
             if owned:
                 source, output, previous, stream_path = await run_in_thread_pool(
-                    self._owned_remux_target, payload
+                    self._prepare_owned_remux, payload
                 )
                 ts_file_path, mp4_output_path = str(source), str(output)
                 already_published = previous is not None and stat.S_ISREG(
