@@ -25,6 +25,21 @@ def _uuid(value: str) -> bool:
 def prepare_remux_stage(output: str, owner: "QueueOwnerFile") -> str:
     root = _stage_root(Path(output))
     root.mkdir(mode=0o700, exist_ok=True)
+    reap_remux_stages(Path(output), owner)
+    directory = root / owner.token
+    if directory.is_symlink():
+        raise OSError("Remux owner scratch must not be a symlink")
+    directory.mkdir(mode=0o700, exist_ok=True)
+    path = directory / f"{uuid4()}.mp4"
+    with path.open("xb"):
+        pass
+    return str(path)
+
+
+def reap_remux_stages(output: Path, owner: "QueueOwnerFile") -> None:
+    root = _stage_root(output)
+    if not root.is_dir():
+        return
     # Bounded, target-local cleanup, never a global scan or expiry-based steal.
     for directory in islice(root.iterdir(), 32):
         if (
@@ -45,14 +60,6 @@ def prepare_remux_stage(output: str, owner: "QueueOwnerFile") -> str:
                 directory.rmdir()
             except OSError:
                 pass  # Unknown files or a bounded remainder stay untouched.
-    directory = root / owner.token
-    if directory.is_symlink():
-        raise OSError("Remux owner scratch must not be a symlink")
-    directory.mkdir(mode=0o700, exist_ok=True)
-    path = directory / f"{uuid4()}.mp4"
-    with path.open("xb"):
-        pass
-    return str(path)
 
 
 def _stage_root(output: Path) -> Path:
@@ -75,6 +82,20 @@ def remux_publication_lock(output: Path) -> Iterator[None]:
 
 def remux_receipt_exists(output: Path, recording_id: int) -> bool:
     return any(_stage_root(output).glob(f"pending-{recording_id}-*"))
+
+
+def remove_committed_receipts(
+    output: Path, recording_id: int, published: os.stat_result
+) -> None:
+    """Clean up after commit succeeded but the prior worker did not return."""
+    before_digest = f"pending-{recording_id}-"
+    for path in _stage_root(output).glob(f"{before_digest}*"):
+        digest = path.name.removeprefix(before_digest)
+        if len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
+            continue
+        witness = path.lstat()
+        if stat.S_ISREG(witness.st_mode) and os.path.samestat(witness, published):
+            path.unlink()
 
 
 def remux_receipt(

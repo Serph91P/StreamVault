@@ -35,6 +35,8 @@ from app.utils.queue_ownership import queue_owner_file
 from app.utils.remux_staging import (
     create_remux_receipt,
     prepare_remux_stage,
+    reap_remux_stages,
+    remove_committed_receipts,
     remux_publication_lock,
     remux_receipt,
     remux_receipt_exists,
@@ -691,7 +693,7 @@ class PostProcessingTaskHandlers:
         stage: Path,
         previous: os.stat_result | None,
         expected_stream_path: str | None,
-    ) -> tuple[os.stat_result, Path]:
+    ) -> os.stat_result:
         with remux_publication_lock(output):
             ts, current_output, current, stream_path = self._owned_remux_target(payload)
             if (
@@ -723,14 +725,19 @@ class PostProcessingTaskHandlers:
             except OSError:
                 receipt.unlink()
                 raise
-            return output.lstat(), receipt
+            # Drop the stage name before the DB boundary; the only additional
+            # media link still needed for a retry is the publication receipt.
+            try:
+                stage.unlink(missing_ok=True)
+            except OSError:
+                logger.warning("Could not remove remux stage", exc_info=True)
+            return output.lstat()
 
     def _register_owned_remux(
         self,
         payload: "MediaTaskPayload",
         output: Path,
         expected: os.stat_result,
-        receipt: Path | None,
     ) -> RecordingAvailable | None:
         with remux_publication_lock(output):
             ts, current_output, current, stream_path = self._owned_remux_target(payload)
@@ -762,13 +769,13 @@ class PostProcessingTaskHandlers:
             notification = self._finish_remux(
                 payload["stream_id"], str(output), expected_paths=(stream_path,)
             )
-            if receipt is not None:
-                try:
-                    receipt.unlink(missing_ok=True)
-                except OSError:
-                    logger.warning(
-                        "Could not remove committed remux receipt", exc_info=True
-                    )
+            try:
+                remove_committed_receipts(output, recording_id, current)
+                owner = queue_owner_file.get()
+                if owner is not None:
+                    reap_remux_stages(output, owner)
+            except OSError:
+                logger.warning("Could not clean committed remux staging", exc_info=True)
             return notification
 
     async def handle_mp4_remux(
@@ -825,7 +832,6 @@ class PostProcessingTaskHandlers:
             already_published = False
             previous = None
             stream_path = None
-            receipt = None
             output = Path(mp4_output_path)
             if owned:
                 source, output, previous, stream_path = await run_in_thread_pool(
@@ -878,14 +884,14 @@ class PostProcessingTaskHandlers:
                     raise ValueError("MP4 validation failed")
                 raise Exception("MP4 validation failed")
             if stage is not None:
-                previous, receipt = await run_in_thread_pool(
+                previous = await run_in_thread_pool(
                     self._publish_remux, payload, output, stage, previous, stream_path
                 )
 
             if owned:
                 assert previous is not None
                 notification = await run_in_thread_pool(
-                    self._register_owned_remux, payload, output, previous, receipt
+                    self._register_owned_remux, payload, output, previous
                 )
             else:
                 notification = await run_in_thread_pool(
