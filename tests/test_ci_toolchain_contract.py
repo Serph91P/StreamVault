@@ -1,7 +1,9 @@
 """Guard the uv bootstrap and keep coverage upload separate from required gates."""
 
+import os
 from pathlib import Path
 import re
+import subprocess
 
 import pytest
 import yaml
@@ -92,3 +94,76 @@ def test_workflow_scanner_versions(action, version_field, version, expected_site
 
     assert sorted(sites) == expected_sites
     assert versions == dict.fromkeys(expected_sites, version)
+
+
+@pytest.fixture
+def hadolint_steps():
+    workflow = yaml.safe_load(
+        (ROOT / ".github/workflows/security-scan.yml").read_text(encoding="utf-8")
+    )
+    steps = workflow["jobs"]["hadolint"]["steps"]
+    return tuple(
+        next(step for step in steps if step.get("name") == name)
+        for name in ("Lint Dockerfile", "Upload Hadolint SARIF")
+    )
+
+
+def test_hadolint_cli_pin_and_sarif_gate(hadolint_steps):
+    lint, upload = hadolint_steps
+    assert "run" in lint and "uses" not in lint
+    assert lint.get("continue-on-error", False) is False
+    assert "https://github.com/hadolint/hadolint/releases/download/v2.18.0/hadolint-linux-x86_64" in lint["run"]
+    assert "5b4c1223c8490760ac79cc6993233a265c6f939ebd76c6abe86b4780b4753c68" in lint["run"]
+    assert "--proto '=https' --proto-redir '=https'" in lint["run"]
+    assert "--format sarif --failure-threshold error docker/Dockerfile" in lint["run"]
+    assert upload["if"] == "always()"
+    assert upload["continue-on-error"] is True
+    assert upload["with"]["category"] == "hadolint"
+    assert upload["with"]["sarif_file"] == f"${{{{ steps.{lint['id']}.outputs.sarif_file }}}}"
+
+
+@pytest.mark.parametrize("download_exit", [22, 0], ids=["download-error", "bad-digest"])
+def test_hadolint_does_not_run_or_write_sarif_on_invalid_download(
+    hadolint_steps, tmp_path, download_exit
+):
+    lint, _ = hadolint_steps
+    assert "run" in lint
+    runner_temp = tmp_path / "runner"
+    runner_temp.mkdir()
+    output = tmp_path / "step-output"
+    output.touch()
+    curl = tmp_path / "curl"
+    curl.write_text(
+        "#!/bin/bash\n"
+        'while [[ "$1" != --output && $# -gt 0 ]]; do shift; done\n'
+        'printf "#!/bin/sh\\nexit 99\\n" > "${2:?missing output}"\n'
+        f"exit {download_exit}\n",
+        encoding="utf-8",
+    )
+    curl.chmod(0o700)
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    foreign_sarif = workspace / "hadolint-results.sarif"
+    foreign_sarif.write_text("unrelated report", encoding="utf-8")
+
+    result = subprocess.run(
+        ["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", lint["run"]],
+        cwd=workspace,
+        env={
+            "PATH": f"{tmp_path}{os.pathsep}{os.defpath}",
+            "RUNNER_TEMP": str(runner_temp),
+            "GITHUB_OUTPUT": str(output),
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert result.returncode == (download_exit or 1), result.stderr
+    (downloaded,) = [path for path in runner_temp.rglob("*") if path.is_file()]
+    assert downloaded.stat().st_mode & 0o111 == 0
+    report = Path(output.read_text(encoding="utf-8").removeprefix("sarif_file=").strip())
+    assert report.is_relative_to(runner_temp)
+    assert report.name == "hadolint-results.sarif"
+    assert not report.exists()
+    assert foreign_sarif.read_text(encoding="utf-8") == "unrelated report"
