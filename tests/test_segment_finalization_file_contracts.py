@@ -7,6 +7,9 @@ at the failing operation; no fake FFmpeg/provider/queue success is claimed.
 """
 
 import asyncio
+import errno
+import os
+import shutil
 from pathlib import Path
 from threading import Event, get_ident
 
@@ -43,12 +46,12 @@ async def test_move_collision_same_path_and_failed_move_preserve_originals(
     failed = {"segment_dir": str(directory), "base_output_path": str(source)}
     threads = []
 
-    def denied_move(*_args, **_kwargs):
+    def denied_publication(*_args, **_kwargs):
         threads.append(get_ident())
         raise PermissionError("synthetic move denial")
 
     with monkeypatch.context() as fault:
-        fault.setattr("shutil.move", denied_move)
+        fault.setattr("os.link", denied_publication)
         await manager._move_concatenated_file_to_parent(failed)
     assert "final_output_path" not in failed
     assert source.read_bytes() == b"retry source"
@@ -56,6 +59,45 @@ async def test_move_collision_same_path_and_failed_move_preserve_originals(
     await manager._move_concatenated_file_to_parent(failed)
     assert Path(failed["final_output_path"]).read_bytes() == b"retry source"
     assert existing.read_bytes() == b"peer bytes"
+
+
+@pytest.mark.asyncio
+async def test_cross_device_move_does_not_expose_a_partial_copy(tmp_path, monkeypatch):
+    manager = bare_manager()
+    directory = tmp_path / "segments"
+    directory.mkdir()
+    source = directory / "final.ts"
+    source.write_bytes(b"complete capture")
+    existing = tmp_path / "final.ts"
+    existing.write_bytes(b"peer bytes")
+    target = tmp_path / "final_copy1.ts"
+    info = {"segment_dir": str(directory), "base_output_path": str(source)}
+    link = os.link
+
+    def cross_device(src, dst):
+        if Path(src).parent == directory:
+            raise OSError(errno.EXDEV, "synthetic cross-device link")
+        link(src, dst)
+
+    def incomplete_copy(_src, dst):
+        assert Path(dst).parent.parent == tmp_path
+        assert not target.exists()
+        Path(dst).write_bytes(b"partial")
+        raise OSError(errno.ENOSPC, "synthetic destination write failure")
+
+    monkeypatch.setattr(os, "link", cross_device)
+    with monkeypatch.context() as fault:
+        fault.setattr(shutil, "copyfile", incomplete_copy)
+        await manager._move_concatenated_file_to_parent(info)
+    assert "final_output_path" not in info and not target.exists()
+    assert existing.read_bytes() == b"peer bytes" and source.read_bytes() == b"complete capture"
+    assert not list(tmp_path.glob(".segment-publish-*"))
+
+    await manager._move_concatenated_file_to_parent(info)
+    assert Path(info["final_output_path"]) == target
+    assert target.read_bytes() == b"complete capture" and not source.exists()
+    assert existing.read_bytes() == b"peer bytes"
+    assert not list(tmp_path.glob(".segment-publish-*"))
 
 
 @pytest.mark.asyncio

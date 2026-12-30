@@ -5,6 +5,19 @@ Utility functions for file path resolution in production and development environ
 from typing import List
 
 
+# Outputs of the recording post-processing chain that share the media stem.
+RECORDING_SIDECAR_SUFFIXES = (
+    ".nfo",
+    ".info.json",
+    ".vtt",
+    ".srt",
+    ".xml",
+    "-ffmpeg-chapters.txt",
+    "-thumb.jpg",
+    ".tbn",
+)
+
+
 def get_file_paths(filename: str, include_dist: bool = False) -> List[str]:
     """
     Get standardized file paths for static files in both production and development environments

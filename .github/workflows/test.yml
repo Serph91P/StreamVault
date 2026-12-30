@@ -582,8 +582,7 @@ jobs:
             BRANCH=${{ github.head_ref || github.ref_name }}
             COMMIT_SHA=${{ github.event.pull_request.head.sha || github.sha }}
             BUILD_DATE=${{ steps.image-identity.outputs.build-date }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: ${{ (github.event_name != 'pull_request' || github.run_attempt == '1') && 'type=gha' || '' }}
           no-cache-filters: base,runtime
 
       - name: Test fresh PostgreSQL migrations, restart, and HTTP surface
