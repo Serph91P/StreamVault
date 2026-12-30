@@ -148,7 +148,7 @@ def test_lock_and_runtime_consumers_are_canonical() -> None:
         == 2
     )
     assert "run: uv run pytest tests/ -v --tb=short" in docker_workflow
-    assert "run: uv run python -m app.migrations_init" in docker_workflow
+    assert "uv run python tests/assert_migration_cli_postgres.py" in docker_workflow
     assert "TWITCH_APP_ID: ci-placeholder" in docker_workflow
     assert "TWITCH_APP_SECRET: ci-placeholder" in docker_workflow
     assert "BASE_URL: http://localhost:7000" in docker_workflow
@@ -160,7 +160,7 @@ def test_lock_and_runtime_consumers_are_canonical() -> None:
         in release_workflow
     )
     assert "run: uv run pytest tests/ -v --tb=short" in release_workflow
-    assert "run: uv run python -m app.migrations_init" in release_workflow
+    assert "uv run python tests/assert_migration_cli_postgres.py" in release_workflow
     assert "TWITCH_APP_ID: ci-placeholder" in release_workflow
     assert "TWITCH_APP_SECRET: ci-placeholder" in release_workflow
     assert "BASE_URL: http://localhost:7000" in release_workflow
