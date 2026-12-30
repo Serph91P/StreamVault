@@ -37,7 +37,7 @@ def test_project_metadata_declares_supported_runtime_and_locked_groups() -> None
     groups = cast(dict[str, list[str]], _configuration()["dependency-groups"])
 
     assert project["requires-python"] == ">=3.14,<3.15"
-    assert "streamlink==8.6.3" in dependencies
+    assert "streamlink==8.7.0" in dependencies
 
     assert {"dev", "test", "typing", "security"} <= set(groups)
     assert "ruff==0.17.8" in groups["dev"]
@@ -148,7 +148,7 @@ def test_lock_and_runtime_consumers_are_canonical() -> None:
         == 2
     )
     assert "run: uv run pytest tests/ -v --tb=short" in docker_workflow
-    assert "run: uv run python -m app.migrations_init" in docker_workflow
+    assert "uv run python tests/assert_migration_cli_postgres.py" in docker_workflow
     assert "TWITCH_APP_ID: ci-placeholder" in docker_workflow
     assert "TWITCH_APP_SECRET: ci-placeholder" in docker_workflow
     assert "BASE_URL: http://localhost:7000" in docker_workflow
@@ -160,7 +160,7 @@ def test_lock_and_runtime_consumers_are_canonical() -> None:
         in release_workflow
     )
     assert "run: uv run pytest tests/ -v --tb=short" in release_workflow
-    assert "run: uv run python -m app.migrations_init" in release_workflow
+    assert "uv run python tests/assert_migration_cli_postgres.py" in release_workflow
     assert "TWITCH_APP_ID: ci-placeholder" in release_workflow
     assert "TWITCH_APP_SECRET: ci-placeholder" in release_workflow
     assert "BASE_URL: http://localhost:7000" in release_workflow

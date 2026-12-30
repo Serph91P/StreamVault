@@ -50,7 +50,7 @@ jobs:
       - name: Install locked test dependencies
         run: |
           python -m pip install --upgrade pip
-          python -m pip install uv==0.11.6
+          python -m pip install uv==0.14.0
           uv lock --check
           uv sync --locked --all-groups --reinstall-package streamvault
 
@@ -63,9 +63,11 @@ jobs:
         run: uv run pytest tests/ -v --tb=short
           
       - name: Check migrations
-        run: uv run python -m app.migrations_init
+        run: |
+          docker exec "${{ job.services.postgres.id }}" createdb -U streamvault_ci streamvault_cli_migration_test
+          uv run python tests/assert_migration_cli_postgres.py
         env:
-          DATABASE_URL: postgresql://streamvault_ci:ci-placeholder@localhost:5432/streamvault_ci
+          DATABASE_URL: postgresql://streamvault_ci:ci-placeholder@localhost:5432/streamvault_cli_migration_test
           TWITCH_APP_ID: ci-placeholder
           TWITCH_APP_SECRET: ci-placeholder
           BASE_URL: http://localhost:7000
@@ -299,6 +301,7 @@ jobs:
           TRIVY_DB_REPOSITORY: 'ghcr.io/aquasecurity/trivy-db:2'
           TRIVY_JAVA_DB_REPOSITORY: 'ghcr.io/aquasecurity/trivy-java-db:1'
         with:
+          version: 'v0.77.0'
           image-ref: ${{ steps.image_name.outputs.full_ref }}
           format: 'sarif'
           output: 'trivy-results.sarif'

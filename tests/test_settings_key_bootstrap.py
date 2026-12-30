@@ -706,7 +706,7 @@ def test_lifespan_bootstraps_keys_immediately_after_migrations() -> None:
     from app import lifespan as lifespan_module
 
     source = inspect.getsource(lifespan_module.lifespan)
-    migration = source.index("MigrationService.run_safe_migrations()")
+    migration = source.index("service.run_safe_migrations(should_stop=should_stop)")
     bootstrap = source.index("bootstrap_persistent_keys()")
     eventsub = source.index("initialize_eventsub()")
 

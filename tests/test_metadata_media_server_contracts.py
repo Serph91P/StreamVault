@@ -2,8 +2,10 @@
 
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+import xml.etree.ElementTree as ET
 
 import pytest
+from sqlalchemy import delete, select
 
 from app.database import Base, DatabaseLifecycle
 from app.models import RecordingSettings, Stream, Streamer, StreamEvent, StreamMetadata
@@ -187,6 +189,61 @@ async def test_manual_chapters_replace_only_owner_events_and_generate_real_forma
     await service._create_media_server_chapters(1, str(video))
     assert "CHAPTER02=00:01:30.000" in video.with_suffix(".chapters.txt").read_text()
     assert text.read_bytes() == original
+    assert database.sync_engine.pool.checkedout() == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("has_end_time", "expected_ffmpeg_end"),
+    [(False, 3600), (True, 137)],
+    ids=["unknown-duration", "known-duration"],
+)
+async def test_single_chapter_writes_sidecars_without_stream_metadata(
+    metadata_catalog, has_end_time, expected_ffmpeg_end
+):
+    service, database, directory, video, _ = metadata_catalog
+    with database.sync_session_factory() as db:
+        stream = db.get(Stream, 1)
+        start = stream.started_at
+        stream.ended_at = start + timedelta(seconds=137) if has_end_time else None
+        db.execute(delete(StreamMetadata).where(StreamMetadata.stream_id == stream.id))
+        db.add(
+            StreamEvent(
+                stream_id=stream.id,
+                event_type="manual.chapter",
+                timestamp=start,
+                title="Opening chapter",
+            )
+        )
+        db.commit()
+
+    # A separate connection sees any committed change made by the chapter worker.
+    with database.sync_engine.connect() as observer:
+        version_before = observer.exec_driver_sql("PRAGMA data_version").scalar_one()
+        result = await service.ensure_all_chapter_formats(1, str(video))
+        version_after = observer.exec_driver_sql("PRAGMA data_version").scalar_one()
+    assert version_after == version_before
+
+    assert result == {
+        "vtt": str(video.with_suffix(".vtt")),
+        "srt": str(video.with_suffix(".srt")),
+        "ffmpeg": str(directory / "original-ffmpeg-chapters.txt"),
+        "xml": str(video.with_suffix(".xml")),
+    }
+    contents = {
+        kind: Path(path).read_text(encoding="utf-8") for kind, path in result.items()
+    }
+    assert contents["ffmpeg"].startswith(";FFMETADATA1\n")
+    assert contents["ffmpeg"].split("\n[CHAPTER]\n")[1:] == [
+        f"TIMEBASE=1/1\nSTART=0\nEND={expected_ffmpeg_end}\ntitle=Opening chapter\n"
+    ]
+    assert contents["vtt"].startswith("WEBVTT")
+    assert contents["vtt"].endswith("\nOpening chapter\n\n")
+    assert contents["srt"].startswith("1\n00:00:00,000 --> ")
+    assert contents["srt"].endswith("\nOpening chapter\n\n")
+    assert ET.fromstring(contents["xml"]).findtext("Chapter/Name") == "Opening chapter"
+    with database.sync_session_factory() as db:
+        assert db.scalars(select(StreamMetadata)).all() == []
     assert database.sync_engine.pool.checkedout() == 0
 
 
