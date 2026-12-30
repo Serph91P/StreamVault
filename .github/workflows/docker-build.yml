@@ -54,7 +54,7 @@ jobs:
       - name: Install locked test dependencies
         run: |
           python -m pip install --upgrade pip
-          python -m pip install uv==0.11.6
+          python -m pip install uv==0.14.0
           uv lock --check
           uv sync --locked --all-groups --reinstall-package streamvault
 
@@ -141,6 +141,7 @@ jobs:
       - name: Run Trivy vulnerability scanner
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
+          version: 'v0.77.0'
           image-ref: 'streamvault:pr-${{ github.event.pull_request.number }}'
           format: 'table'
           severity: 'CRITICAL,HIGH'
@@ -165,7 +166,7 @@ jobs:
       - name: Python dependency security check
         run: |
           python -m pip install --upgrade pip
-          python -m pip install uv==0.11.6
+          python -m pip install uv==0.14.0
           uv lock --check
           uv sync --locked --all-groups --reinstall-package streamvault
           echo "🔍 Running dependency audit..."

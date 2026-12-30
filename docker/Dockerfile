@@ -74,7 +74,7 @@ COPY pyproject.toml uv.lock ./
 # Resolve the production export from the lock and install it into the build
 # interpreter. uv is removed before this stage is copied into the runtime image.
 RUN --mount=type=cache,target=/root/.cache/uv \
-    python -m pip install --no-cache-dir uv==0.11.6 && \
+    python -m pip install --no-cache-dir uv==0.14.0 && \
     uv export --locked --no-dev --no-emit-project --no-hashes \
       --output-file /tmp/requirements.txt && \
     uv pip install --system --no-cache -r /tmp/requirements.txt && \
