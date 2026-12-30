@@ -7,6 +7,8 @@ from datetime import datetime
 
 from app.models import Recording, Stream, Streamer
 
+SEGMENT_PUBLICATION_FAILED = "segment_publication_failed"
+
 
 @dataclass(frozen=True)
 class StreamerIdentity:

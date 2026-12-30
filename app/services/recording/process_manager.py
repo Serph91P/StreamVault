@@ -19,11 +19,16 @@ Dependency Injection:
 import logging
 import asyncio
 from contextlib import closing
+from app.utils.file_paths import RECORDING_SIDECAR_SUFFIXES
 from app.utils.media_process import media_process
+import errno
 import os
 import re
 import signal
 import shutil
+import tempfile
+import stat
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Optional, Callable, Awaitable, TYPE_CHECKING
 
@@ -64,9 +69,13 @@ if TYPE_CHECKING:
         total_segments: list[CapturedSegment]
         monitor_task: asyncio.Task[None] | None
         final_output_path: NotRequired[str]
+        publication_succeeded: NotRequired[bool]
         auth_fallback_to_anonymous: NotRequired[bool]
         auth_handoff_reason: NotRequired[str | None]
         auth_startup_handoff: NotRequired[StartupHandoff]
+        startup_completion: NotRequired[StartupCompletion | None]
+        startup_publication_started: NotRequired[bool]
+        completed_during_startup: NotRequired[bool]
         twitch_auth_priority: NotRequired[int]
         upstream_activated: NotRequired[bool]
         upstream_channel_key: NotRequired[str]
@@ -121,7 +130,11 @@ from app.utils.security import (
     sanitize_streamlink_output,
 )
 from app.utils.process_output import BoundedStreamlinkOutput
-from app.services.recording.media_ownership import LocalCapture
+from app.services.recording.media_ownership import (
+    LocalCapture,
+    REAPED_STARTUP_COMPLETION,
+)
+from app.services.recording.recording_values import SEGMENT_PUBLICATION_FAILED
 from app.services.recording.recording_auth_policy import is_twitch_auth_rejection
 from app.config.constants import ASYNC_DELAYS
 from app.services.twitch_upstream_coordinator import (
@@ -148,6 +161,16 @@ ProcessType = None
 ProcessStatus = None
 
 
+@dataclass
+class StartupCompletion:
+    """Handoff for a writer positively admitted as finished during startup."""
+
+    ready: asyncio.Event = field(default_factory=asyncio.Event)
+    accepted: bool = False
+    has_upstream_lease: bool = False
+    cancelled_before_publication: bool = False
+
+
 class ProcessManager:
     """Manages subprocess execution and cleanup for recording processes
 
@@ -165,6 +188,7 @@ class ProcessManager:
     _initialized: bool = False
     config_manager: ConfigManager | None
     post_processing_callback: Callable[[int, str], Awaitable[None]] | None
+    _database_service: "RecordingDatabaseService | None"
 
     def __new__(
         cls,
@@ -173,6 +197,8 @@ class ProcessManager:
             Callable[[int, str], Awaitable[None]]
         ] = None,
         upstream_coordinator: TwitchUpstreamCoordinator | None = None,
+        *,
+        database_service: "RecordingDatabaseService | None" = None,
     ) -> "ProcessManager":
         """Singleton pattern - return existing instance if available"""
         if cls._instance is None:
@@ -186,6 +212,8 @@ class ProcessManager:
             Callable[[int, str], Awaitable[None]]
         ] = None,
         upstream_coordinator: TwitchUpstreamCoordinator | None = None,
+        *,
+        database_service: "RecordingDatabaseService | None" = None,
     ) -> None:
         # Only initialize once (singleton)
         if ProcessManager._initialized:
@@ -196,9 +224,16 @@ class ProcessManager:
                 self.post_processing_callback = post_processing_callback
             if upstream_coordinator is not None:
                 self.upstream_coordinator = upstream_coordinator
+            if database_service is not None:
+                self._database_service = database_service
             return
 
-        self._initialize(config_manager, post_processing_callback, upstream_coordinator)
+        self._initialize(
+            config_manager,
+            post_processing_callback,
+            upstream_coordinator,
+            database_service=database_service,
+        )
         ProcessManager._initialized = True
 
     @classmethod
@@ -506,8 +541,71 @@ class ProcessManager:
             raise
         segment_info["upstream_generation"] = reservation.generation
 
+    async def _validate_finished_startup_segment(self, segment_path: str) -> bool:
+        from app.utils.async_db_utils import run_in_thread_pool
+
+        path = Path(segment_path)
+
+        def segment_stat() -> os.stat_result | None:
+            if any(candidate != path for candidate in path.parent.glob("*_part*.ts")):
+                # This fast path can prove only the current writer's output.
+                # Resume may share a directory with untracked parts. Don't
+                # publish a truncated or mixed recording in that case.
+                return None
+            return path.lstat()
+
+        try:
+            info = await run_in_thread_pool(segment_stat)
+            # Require regular MPEG-TS packets and actual decodable video frames.
+            if (
+                info is None
+                or not stat.S_ISREG(info.st_mode)
+                or info.st_nlink != 1
+                or not info.st_size
+                or info.st_size % 188
+            ):
+                return False
+            async with asyncio.timeout(10):
+                async with media_process(
+                    "ffmpeg",
+                    "-nostdin",
+                    "-v",
+                    "error",
+                    "-xerror",
+                    "-err_detect",
+                    "explode",
+                    "-f",
+                    "mpegts",
+                    "-i",
+                    segment_path,
+                    "-map",
+                    "0:v:0",
+                    "-map",
+                    "0:a?",
+                    "-abort_on",
+                    "empty_output_stream",
+                    "-f",
+                    "null",
+                    "-",
+                    kind="probe",
+                ) as (process, output):
+                    _, errors = await output.wait()
+            if process.returncode != 0 or errors:
+                return False
+            current = await run_in_thread_pool(segment_stat)
+            return (
+                current is not None
+                and os.path.samestat(info, current)
+                and info.st_ctime_ns == current.st_ctime_ns
+            )
+        except OSError, TimeoutError:
+            return False
+
     def _track_segment_completion(
-        self, process: asyncio.subprocess.Process
+        self,
+        process: asyncio.subprocess.Process,
+        startup_completion: StartupCompletion | None = None,
+        startup_segment: "SegmentInfo | None" = None,
     ) -> asyncio.Task[int]:
         tasks = getattr(self, "_segment_completion_tasks", None)
         if tasks is None:
@@ -516,8 +614,48 @@ class ProcessManager:
         if existing_task is not None:
             return existing_task
 
+        async def monitor_after_startup() -> int:
+            assert startup_segment is not None
+            try:
+                if startup_completion is not None:
+                    await startup_completion.ready.wait()
+                return await self.monitor_process(process)
+            except asyncio.CancelledError:
+                # The child was reaped before this startup handoff. Until the
+                # final move starts, its original segment is recoverable.
+                process_id = f"stream_{startup_segment['stream_id']}"
+                async with self.lock:
+                    if (
+                        self.active_processes.get(process_id) is process
+                        and self.long_stream_processes.get(process_id)
+                        is startup_segment
+                    ):
+                        del self.active_processes[process_id]
+                        del self.long_stream_processes[process_id]
+                await self._release_tracked_process(process, already_reaped=True)
+                self._release_streamlink_output_secrets(process)
+                before_publication = not startup_segment.get(
+                    "startup_publication_started"
+                )
+                if startup_completion is not None:
+                    startup_completion.cancelled_before_publication = before_publication
+                if startup_segment.get("upstream_channel_key"):
+                    await self.upstream_coordinator.release(
+                        channel_key=startup_segment["upstream_channel_key"],
+                        generation=startup_segment["upstream_generation"],
+                        reason=(
+                            REAPED_STARTUP_COMPLETION
+                            if before_publication
+                            else "recording_completion_cancelled"
+                        ),
+                    )
+                raise
+
         task = self._get_task_supervisor().create_task(
-            f"process-{process.pid}:completion", self.monitor_process(process)
+            f"process-{process.pid}:completion",
+            monitor_after_startup()
+            if startup_segment is not None
+            else self.monitor_process(process),
         )
         tasks[process] = task
 
@@ -536,6 +674,7 @@ class ProcessManager:
         recording_id: Optional[int] = None,
         resume_segments_dir: Optional[str] = None,
         recovery_generation: Optional[int] = None,
+        startup_completion: StartupCompletion | None = None,
     ) -> Optional[asyncio.subprocess.Process]:
         """Start a streamlink recording process for a specific stream
 
@@ -596,6 +735,7 @@ class ProcessManager:
                 segment_info["upstream_generation"] = reservation.generation
 
             # Start the first segment
+            segment_info["startup_completion"] = startup_completion
             process = await self._start_segment(
                 stream,
                 segment_info["current_segment_path"],
@@ -604,7 +744,7 @@ class ProcessManager:
                 token_resolution=initial_token_resolution,
             )
 
-            if process:
+            if process and not segment_info.get("completed_during_startup"):
                 # Start monitoring task for long stream management
                 monitor_task = self._get_task_supervisor().create_task(
                     f"stream-{stream.id}:rotation-monitor",
@@ -615,8 +755,23 @@ class ProcessManager:
             return process
 
         except BaseException as e:
+            process_id = f"stream_{stream.id}"
+            if "segment_info" in locals():
+                async with self.lock:
+                    child = self.active_processes.get(process_id)
+                    discard = (
+                        child is not None
+                        and child.returncode is not None
+                        and self.long_stream_processes.get(process_id) is segment_info
+                        and child not in self._segment_completion_tasks
+                    )
+                    if discard:
+                        del self.active_processes[process_id]
+                        del self.long_stream_processes[process_id]
+                if discard and child is not None:
+                    await self._release_tracked_process(child, already_reaped=True)
+                    self._release_streamlink_output_secrets(child)
             if reservation:
-                process_id = f"stream_{stream.id}"
                 owned_process = self.active_processes.get(process_id)
                 stop_authorized = bool(
                     owned_process
@@ -641,7 +796,7 @@ class ProcessManager:
                             ],
                         )
                         stop_authorized = True
-                    except (KeyError, PermissionError):
+                    except KeyError, PermissionError:
                         pass
                 cleanup_complete = (
                     owned_process is None or owned_process.returncode is not None
@@ -1039,8 +1194,14 @@ class ProcessManager:
             process_identity = None
             fallback_attempted = False
             fallback_owner = _handoff_owner
+            completed_during_startup = False
+            initial_capture = "startup_completion" in segment_info
+            startup_completion = segment_info.pop("startup_completion", None)
 
             while True:
+                fresh_segment = initial_capture and not await run_in_thread_pool(
+                    os.path.lexists, segment_path
+                )
                 if fallback_owner is not None:
                     try:
                         async with self.lock:
@@ -1085,6 +1246,8 @@ class ProcessManager:
                     self._track_recording_process(process_id, process)
 
                 if activation_required:
+                    segment_info["upstream_activated"] = False
+                if activation_required and process.returncode != 0:
                     identity_task = asyncio.create_task(
                         self.upstream_coordinator.inspect_process_identity(process.pid)
                     )
@@ -1104,21 +1267,25 @@ class ProcessManager:
                         segment_info["upstream_activated"] = False
                         raise
 
-                    segment_info["upstream_process_group_id"] = (
-                        process_identity.process_group_id
-                    )
-                    segment_info["upstream_process_started_at"] = (
-                        process_identity.started_at
-                    )
-                    segment_info["upstream_process_start_fingerprint"] = (
-                        process_identity.fingerprint
-                    )
-                    segment_info["upstream_activated"] = False
+                    except ProcessLookupError, psutil.NoSuchProcess:
+                        if process.returncode is None:
+                            raise
+                    if process_identity is not None:
+                        segment_info["upstream_process_group_id"] = (
+                            process_identity.process_group_id
+                        )
+                        segment_info["upstream_process_started_at"] = (
+                            process_identity.started_at
+                        )
+                        segment_info["upstream_process_start_fingerprint"] = (
+                            process_identity.fingerprint
+                        )
 
-                if anonymous:
-                    await asyncio.sleep(ASYNC_DELAYS.PROCESS_START_GRACE)
-                else:
-                    await self._wait_for_auth_startup(process, segment_path)
+                if process.returncode is None:
+                    if anonymous:
+                        await asyncio.sleep(ASYNC_DELAYS.PROCESS_START_GRACE)
+                    else:
+                        await self._wait_for_auth_startup(process, segment_path)
                 if process.returncode is None:
                     if not anonymous and not await run_in_thread_pool(
                         self._segment_has_recording_data, segment_path
@@ -1136,6 +1303,30 @@ class ProcessManager:
                             "proxy_settings": proxy_settings,
                             "supported_codecs": supported_codecs,
                         }
+                    break
+
+                if (
+                    process.returncode == 0
+                    and fresh_segment
+                    and await self._validate_finished_startup_segment(segment_path)
+                    and (
+                        not activation_required
+                        or await self.upstream_coordinator.heartbeat(
+                            channel_key=segment_info["upstream_channel_key"],
+                            generation=segment_info["upstream_generation"],
+                        )
+                    )
+                    and not self._is_shutting_down
+                    and self.active_processes.get(process_id) is process
+                    and self.long_stream_processes.get(process_id) is segment_info
+                ):
+                    completed_during_startup = True
+                    segment_info["completed_during_startup"] = True
+                    if startup_completion is not None:
+                        startup_completion.has_upstream_lease = bool(
+                            segment_info.get("upstream_channel_key")
+                        )
+                        startup_completion.accepted = True
                     break
 
                 stdout, stderr = await self._collect_streamlink_output(process)
@@ -1240,7 +1431,7 @@ class ProcessManager:
                         del self.long_stream_processes[process_id]
                 raise ProcessError("Streamlink process failed immediately")
 
-            if activation_required:
+            if activation_required and not completed_during_startup:
                 assert process_identity is not None
                 activation_task = asyncio.create_task(
                     self.upstream_coordinator.activate(
@@ -1309,7 +1500,12 @@ class ProcessManager:
                         "process_pid": process.pid,
                     }
                 )
-                self._track_segment_completion(process)
+                if completed_during_startup:
+                    self._track_segment_completion(
+                        process, startup_completion, segment_info
+                    )
+                else:
+                    self._track_segment_completion(process)
 
             # Register process with ProcessMonitor - temporarily disabled
             # if process_monitor and ProcessType:
@@ -1877,7 +2073,7 @@ class ProcessManager:
                 cleanup_complete = True
             else:
                 cleanup_complete = True
-        except (OSError, ProcessLookupError, KeyError, AttributeError, PermissionError):
+        except OSError, ProcessLookupError, KeyError, AttributeError, PermissionError:
             return
         if cleanup_complete:
             if process is not None:
@@ -2041,6 +2237,10 @@ class ProcessManager:
                 async with rotation_lock:
                     async with self.lock:
                         if self.active_processes.get(process_id) is not process:
+                            if (
+                                published := segment_info.get("publication_succeeded")
+                            ) is not None:
+                                return 0 if published else -1
                             return process.returncode or 0
                         del self.active_processes[process_id]
 
@@ -2048,17 +2248,20 @@ class ProcessManager:
                         # Claim the exact owner before finalization so rotation
                         # cannot replace it.
                         logger.info(
-                            "Segmented recording completed for stream "
+                            "Segmented capture exited for stream "
                             f"{segment_info['stream_id']}"
                         )
-                        await self._finalize_segmented_recording(segment_info)
+                        published = await self._finalize_segmented_recording(
+                            segment_info
+                        )
+                        segment_info["publication_succeeded"] = published
                         if segment_info.get("upstream_channel_key"):
                             await self.upstream_coordinator.release(
                                 channel_key=segment_info["upstream_channel_key"],
                                 generation=segment_info["upstream_generation"],
                                 reason="recording_process_exited",
                             )
-                        return 0  # Success for segmented recording
+                        return 0 if published else -1
                     finally:
                         async with self.lock:
                             if (
@@ -2139,8 +2342,17 @@ class ProcessManager:
             # Cleanup
             await self._cleanup_process(process)
 
-    async def _finalize_segmented_recording(self, segment_info: "SegmentInfo") -> None:
-        """Concatenate all segments into final TS file"""
+    async def _finalize_segmented_recording(
+        self, segment_info: "SegmentInfo", *, recovering: bool = False
+    ) -> bool:
+        """Publish the concatenated TS before admitting work or removing sources."""
+        if "final_output_path" in segment_info:
+            return True
+        segment_dir = Path(segment_info["segment_dir"])
+        pending_path = segment_dir / Path(segment_info["base_output_path"]).name
+        early_completion = bool(segment_info.get("completed_during_startup"))
+        interrupted_before_move = False
+        staging: tempfile.TemporaryDirectory[str] | None = None
         try:
             logger.info(
                 f"Finalizing segmented recording for stream {segment_info['stream_id']}"
@@ -2152,13 +2364,27 @@ class ProcessManager:
 
             from app.utils.async_db_utils import run_in_thread_pool
 
-            segment_dir = Path(segment_info["segment_dir"])
+            if early_completion:
+                # Recovery reads top-level *.ts files as original segments.
+                # Keep our derived TS and concat list in a private directory,
+                # even if shutdown interrupts FFmpeg before the move.
+                staging = tempfile.TemporaryDirectory(
+                    dir=segment_dir,
+                    prefix=".early-completion-",
+                    ignore_cleanup_errors=True,
+                )
+            work_dir = Path(staging.name) if staging is not None else segment_dir
 
             def prepare() -> tuple[list[str], Path]:
-                # Include prior-session segments, not only this actor's tracked list.
                 if segment_dir.exists():
-                    all_ts_files = sorted(
-                        segment_dir.glob("*_part*.ts"), key=lambda path: path.name
+                    # Early admission validated exactly one owned part. The
+                    # regular path still includes prior-session segments.
+                    all_ts_files = (
+                        [Path(segment_info["current_segment_path"])]
+                        if early_completion
+                        else sorted(
+                            segment_dir.glob("*_part*.ts"), key=lambda path: path.name
+                        )
                     )
                     segment_files = [
                         str(path)
@@ -2179,10 +2405,14 @@ class ProcessManager:
                         if Path(segment["path"]).exists()
                         and Path(segment["path"]).stat().st_size > 0
                     ]
-                concat_list_path = segment_dir / "concat_list.txt"
+                concat_list_path = work_dir / "concat_list.txt"
                 if segment_files:
                     with open(concat_list_path, "w") as file:
                         for segment_file in segment_files:
+                            if early_completion:
+                                segment_file = str(
+                                    Path(segment_file).absolute()
+                                ).replace("'", "'\\''")
                             file.write(f"file '{segment_file}'\n")
                 return segment_files, concat_list_path
 
@@ -2191,13 +2421,12 @@ class ProcessManager:
                 logger.error(
                     f"No valid segment files found for stream {segment_info['stream_id']}"
                 )
-                return
+                return False
 
             # Use FFmpeg to concatenate segments
             # Concatenate inside the owned segment directory; never truncate
             # an existing destination before collision resolution/publication.
-            output_path = str(segment_dir / Path(segment_info["base_output_path"]).name)
-            segment_info["base_output_path"] = output_path
+            output_path = work_dir / f".{pending_path.name}.concat"
             cmd = [
                 "ffmpeg",
                 "-f",
@@ -2208,120 +2437,254 @@ class ProcessManager:
                 str(concat_list_path),
                 "-c",
                 "copy",
+                "-f",
+                "mpegts",
                 "-y",
-                output_path,
+                str(output_path),
             ]
 
             logger.info(
                 f"Concatenating {len(segment_files)} segments for stream {segment_info['stream_id']}"
             )
             async with media_process(*cmd) as (process, output):
-                stdout, stderr = await output.wait()
+                _, stderr = await output.wait()
 
-            if process.returncode == 0:
-                logger.info(f"Successfully concatenated segments into {output_path}")
-
-                # Send Apprise notification for recording_completed (NEW)
-                try:
-                    duration_seconds = (
-                        int(
-                            (
-                                datetime.now() - segment_info["segment_start_time"]
-                            ).total_seconds()
-                        )
-                        if segment_info.get("segment_start_time")
-                        else 0
-                    )
-                    await self._get_external_notification_service().send_recording_completion(
-                        segment_info["stream_id"],
-                        output_path=output_path,
-                        duration_seconds=duration_seconds,
-                    )
-                except Exception as apprise_error:
-                    logger.error(
-                        "Recording completion notification failed (%s)",
-                        type(apprise_error).__name__,
-                    )
-
-                # Move concatenated file from segments directory to parent directory
-                await self._move_concatenated_file_to_parent(segment_info)
-
-                # Trigger post-processing for the moved file
-                await self._trigger_post_processing_for_segmented_recording(
-                    segment_info
-                )
-
-                # Clean up segment files and directory only after post-processing starts
-                await self._cleanup_segments(segment_info)
-            else:
+            if process.returncode != 0:
                 logger.error(
                     f"Failed to concatenate segments: {stderr.decode('utf-8', errors='replace')[:500]}"
                 )
-
+                return False
+            if early_completion:
+                segment_info["startup_publication_started"] = True
+            publication = asyncio.create_task(
+                self._finish_segment_publication(
+                    segment_info,
+                    output_path,
+                    tuple(segment_files) if recovering else None,
+                    staging=staging,
+                )
+            )
+            try:
+                await asyncio.shield(publication)
+            except asyncio.CancelledError:
+                # The worker may already have published the file. Settle that
+                # publication before relinquishing the capture's rotation lock.
+                while not publication.done():
+                    try:
+                        await asyncio.shield(publication)
+                    except asyncio.CancelledError:
+                        continue
+                publication.result()
+                raise
+        except asyncio.CancelledError:
+            interrupted_before_move = early_completion and not segment_info.get(
+                "startup_publication_started"
+            )
+            raise
         except Exception as e:
             logger.error(f"Error finalizing segmented recording: {e}", exc_info=True)
+        finally:
+            if staging is not None:
+                staging.cleanup()
+            recording_id = segment_info.get("recording_id")
+            if (
+                not interrupted_before_move
+                and "final_output_path" not in segment_info
+                and recording_id is not None
+            ):
+                database = getattr(self, "_database_service", None)
+                if database is not None:
+                    await database.mark_segment_publication_failed(
+                        recording_id, str(pending_path)
+                    )
+        return "final_output_path" in segment_info
+
+    async def _finish_segment_publication(
+        self,
+        segment_info: "SegmentInfo",
+        stage: Path,
+        recovered_sources: tuple[str, ...] | None,
+        *,
+        staging: tempfile.TemporaryDirectory[str] | None = None,
+    ) -> None:
+        from app.utils.async_db_utils import run_in_thread_pool
+
+        await self._move_concatenated_file_to_parent(segment_info, stage=stage)
+        if staging is not None:
+            staging.cleanup()
+        final_path = segment_info.get("final_output_path")
+        if final_path is None:
+            return
+        try:
+            started = segment_info.get("segment_start_time")
+            duration = (
+                int((datetime.now(started.tzinfo) - started).total_seconds())
+                if started
+                else 0
+            )
+            await self._get_external_notification_service().send_recording_completion(
+                segment_info["stream_id"],
+                output_path=final_path,
+                duration_seconds=duration,
+            )
+        except Exception as error:
+            logger.error(
+                "Recording completion notification failed (%s)", type(error).__name__
+            )
+        await self._trigger_post_processing_for_segmented_recording(segment_info)
+        if recovered_sources is None:
+            await self._cleanup_segments(segment_info)
+        else:
+            await run_in_thread_pool(
+                self._cleanup_segment_files,
+                segment_info["segment_dir"],
+                recovered_sources,
+            )
+
+    async def retry_segment_publication(
+        self, recording_id: int, stream_id: int
+    ) -> bool:
+        """Revalidate an exited capture under the same lock as stop/monitor."""
+        process_id = f"stream_{stream_id}"
+        async with self.rotation_locks.setdefault(process_id, asyncio.Lock()):
+            if (
+                process_id in self.active_processes
+                or process_id in self.long_stream_processes
+            ):
+                return False
+            database = self._database_service
+            if database is None:
+                return False
+            recording = await database.get_recording_by_id(recording_id)
+            if (
+                recording is None
+                or recording.stream_id != stream_id
+                or not recording.path
+                or recording.failure_reason != SEGMENT_PUBLICATION_FAILED
+            ):
+                return False
+            info: SegmentInfo = {
+                "recording_id": recording_id,
+                "stream_id": stream_id,
+                "base_output_path": recording.path,
+                "segment_dir": str(Path(recording.path).parent),
+                "monitor_task": None,
+                "total_segments": [],
+                "current_segment_path": "",
+                "segment_count": 0,
+                "segment_start_time": recording.start_time,
+            }
+            return await self._finalize_segmented_recording(info, recovering=True)
 
     async def _move_concatenated_file_to_parent(
-        self, segment_info: "SegmentInfo"
+        self, segment_info: "SegmentInfo", *, stage: Path | None = None
     ) -> None:
-        """Move concatenated TS file from segments directory to parent directory"""
+        """Promote the TS and persist its path before exposing final_output_path."""
         from app.utils.async_db_utils import run_in_thread_pool
 
         final_path = await run_in_thread_pool(
             self._move_concatenated_file,
             segment_info["segment_dir"],
             segment_info["base_output_path"],
+            stage,
         )
-        if final_path is not None:
-            segment_info["final_output_path"] = final_path
+        if final_path is None:
+            return
+        database = getattr(self, "_database_service", None)
+        recording_id = segment_info.get("recording_id")
+        if stage is not None and database is not None and recording_id is not None:
+            try:
+                await database.update_recording_status(
+                    recording_id, "completed", path=final_path
+                )
+            except Exception:
+                # Only undo the new publication if the catalogue did not commit it.
+                recording = await database.get_recording_by_id(recording_id)
+                if (
+                    recording is None
+                    or recording.status != "completed"
+                    or recording.path != final_path
+                ):
+                    await run_in_thread_pool(Path(final_path).unlink, missing_ok=True)
+                    raise
+        segment_info["final_output_path"] = final_path
 
     @staticmethod
-    def _move_concatenated_file(segment_directory: str, output_path: str) -> str | None:
+    def _move_concatenated_file(
+        segment_directory: str, output_path: str, stage: Path | None = None
+    ) -> str | None:
         try:
             segment_dir = Path(segment_directory)
             parent_dir = segment_dir.parent
-            concatenated_file = Path(output_path)
+            concatenated_file = stage if stage is not None else Path(output_path)
 
             # Create new filename in parent directory
-            final_path = parent_dir / concatenated_file.name
+            final_path = parent_dir / Path(output_path).name
 
-            if concatenated_file.resolve() == final_path.resolve():
+            if concatenated_file.stat().st_size == 0:
+                return None
+            if concatenated_file == final_path:
                 return str(final_path)
-
-            # Check if target file already exists and create unique name if needed
-            if final_path.exists():
-                counter = 1
-                base_name = final_path.stem
-                extension = final_path.suffix
-                while final_path.exists():
-                    final_path = parent_dir / f"{base_name}_copy{counter}{extension}"
-                    counter += 1
-                logger.warning(f"Target file existed, using unique name: {final_path}")
-
-            # Move the file
-            if concatenated_file.exists():
-                shutil.move(str(concatenated_file), str(final_path))
-                logger.info(
-                    f"Moved concatenated file from {concatenated_file} to {final_path}"
+            try:
+                final_path = ProcessManager._publish_without_overwrite(
+                    concatenated_file, final_path
                 )
+            except OSError as error:
+                if error.errno != errno.EXDEV:
+                    raise
+                # Across mounts, copy privately on the destination filesystem.
+                with tempfile.TemporaryDirectory(
+                    prefix=".segment-publish-",
+                    dir=parent_dir,
+                    ignore_cleanup_errors=True,
+                ) as stage_dir:
+                    stage = Path(stage_dir) / "capture"
+                    shutil.copyfile(concatenated_file, stage)
+                    final_path = ProcessManager._publish_without_overwrite(
+                        stage, final_path
+                    )
 
-                return str(final_path)
-            else:
-                logger.error(f"Concatenated file not found: {concatenated_file}")
+            try:
+                concatenated_file.unlink()
+            except OSError:
+                logger.warning(
+                    "Published %s but could not remove stage %s",
+                    final_path,
+                    concatenated_file,
+                )
+            return str(final_path)
 
         except Exception as e:
             logger.error(f"Error moving concatenated file: {e}", exc_info=True)
         return None
 
+    @staticmethod
+    def _publish_without_overwrite(source: Path, destination: Path) -> Path:
+        # A link publishes the complete inode or leaves the destination untouched.
+        candidate = destination
+        counter = 0
+        while True:
+            # A previous capture may have left its MP4 or sidecars but no TS.
+            if not any(
+                os.path.lexists(candidate.with_name(candidate.stem + suffix))
+                for suffix in (".mp4", *RECORDING_SIDECAR_SUFFIXES)
+            ):
+                try:
+                    os.link(source, candidate)
+                    return candidate
+                except FileExistsError:
+                    pass
+            counter += 1
+            candidate = destination.with_stem(f"{destination.stem}_copy{counter}")
+
     async def _trigger_post_processing_for_segmented_recording(
         self, segment_info: "SegmentInfo"
     ) -> None:
         """Trigger post-processing for the segmented recording using injected callback"""
+        output_path = segment_info.get("final_output_path")
+        if output_path is None:
+            return
         try:
-            # Use the final output path (moved file) for post-processing
-            output_path = segment_info.get(
-                "final_output_path", segment_info["base_output_path"]
-            )
             stream_id = segment_info["stream_id"]
             # Get recording_id from segment_info if available
             recording_id = segment_info.get("recording_id")
@@ -2487,10 +2850,16 @@ class ProcessManager:
             self._cleanup_segment_files,
             segment_info["segment_dir"],
             tuple(segment["path"] for segment in segment_info["total_segments"]),
+            clean_concat_list=not segment_info.get("completed_during_startup"),
         )
 
     @staticmethod
-    def _cleanup_segment_files(segment_directory: str, paths: tuple[str, ...]) -> None:
+    def _cleanup_segment_files(
+        segment_directory: str,
+        paths: tuple[str, ...],
+        *,
+        clean_concat_list: bool = True,
+    ) -> None:
         try:
             segment_dir = Path(segment_directory)
 
@@ -2505,7 +2874,7 @@ class ProcessManager:
 
             # Remove concat list file
             concat_list_path = segment_dir / "concat_list.txt"
-            if concat_list_path.exists():
+            if clean_concat_list and concat_list_path.exists():
                 concat_list_path.unlink()
 
             # Remove segment directory if empty
@@ -2543,12 +2912,8 @@ class ProcessManager:
         Gracefully terminate a process (handles segmented recordings)
 
         Returns:
-            bool: True if process was terminated or already terminated, False if termination failed
-
-        Note: Process not found is considered SUCCESS because:
-        - Process may have already terminated naturally (common with Streamlink)
-        - Recording data is intact and should not be marked as failed
-        - This prevents false negatives in recording status
+            bool: True if stopped and any owned segments were published.
+            False if termination or segment publication failed.
         """
         rotation_locks = getattr(self, "rotation_locks", None)
         if rotation_locks is None:
@@ -2556,11 +2921,10 @@ class ProcessManager:
         recording_lock = rotation_locks.setdefault(process_id, asyncio.Lock())
         async with recording_lock:
             async with self.lock:
-                if process_id not in self.active_processes:
-                    logger.info("Process %s already terminated", process_id)
-                    return True
-                process = self.active_processes[process_id]
+                process = self.active_processes.get(process_id)
                 segment_info = self.long_stream_processes.get(process_id)
+                if segment_info and segment_info.get("completed_during_startup"):
+                    return False  # The natural completion task owns this exited writer.
                 if (
                     recording_id is not None
                     and segment_info is not None
@@ -2570,6 +2934,24 @@ class ProcessManager:
                         "Refusing stop for replacement recording on %s", process_id
                     )
                     return False
+            if process is None:
+                # The monitor may have finalized while stop waited for this lock.
+                database = getattr(self, "_database_service", None)
+                if database is not None and recording_id is not None:
+                    try:
+                        recording = await database.get_recording_by_id(recording_id)
+                    except Exception as error:
+                        logger.warning(
+                            "Cannot confirm segment publication (%s)",
+                            type(error).__name__,
+                        )
+                        return False
+                    if (
+                        recording
+                        and recording.failure_reason == SEGMENT_PUBLICATION_FAILED
+                    ):
+                        return False
+                return True
             if segment_info and segment_info.get("upstream_channel_key"):
                 if segment_info.get("upstream_activated", True):
                     try:
@@ -2635,8 +3017,10 @@ class ProcessManager:
 
                 # Keep the segment owner visible until finalization/admission ends.
                 # Heavy admission must never hold the global capture registry lock.
+                published = True
                 if segment_info:
-                    await self._finalize_segmented_recording(segment_info)
+                    published = await self._finalize_segmented_recording(segment_info)
+                    segment_info["publication_succeeded"] = published
 
                 if segment_info and segment_info.get("upstream_channel_key"):
                     await self.upstream_coordinator.release(
@@ -2645,7 +3029,7 @@ class ProcessManager:
                         reason="recording_stopped",
                     )
 
-                return True
+                return published
             except asyncio.CancelledError:
                 if process.returncode is None:
                     async with self.lock:
@@ -2659,12 +3043,11 @@ class ProcessManager:
                 logger.warning(f"Process {process_id} killed after timeout")
                 self._release_streamlink_output_secrets(process)
 
-                # Still try to finalize if it was segmented
+                # An exited capture still needs to publish its segments.
                 if segment_info:
-                    async with self.lock:
-                        if self.long_stream_processes.get(process_id) is segment_info:
-                            self.long_stream_processes.pop(process_id)
-                    await self._finalize_segmented_recording(segment_info)
+                    published = await self._finalize_segmented_recording(segment_info)
+                    segment_info["publication_succeeded"] = published
+                    return published
 
                 return True
             except Exception as e:
@@ -2777,6 +3160,8 @@ class ProcessManager:
                     info.get("upstream_process_group_id") if info else None,
                     info.get("upstream_process_start_fingerprint") if info else None,
                     process is not None and process.returncode is not None,
+                    segment_recording_id=info.get("recording_id") if info else None,
+                    segment_directory=info.get("segment_dir") if info else None,
                 )
             return snapshots
 
@@ -2816,7 +3201,7 @@ class ProcessManager:
                         "upstream_process_start_fingerprint"
                     ],
                 )
-            except (PermissionError, KeyError):
+            except PermissionError, KeyError:
                 authorized = False
         async with self.lock:
             if (

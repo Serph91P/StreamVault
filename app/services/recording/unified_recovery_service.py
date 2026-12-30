@@ -31,7 +31,7 @@ from typing import (
 )
 from dataclasses import dataclass
 
-from sqlalchemy import select
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.orm import Session, joinedload
 
 from app.core.exceptions import DomainError
@@ -39,13 +39,16 @@ from app.database import SessionLocal
 from app.config.settings import Settings
 from app.utils.async_db_utils import run_in_thread_pool
 from app.dependencies import get_recording_manager
-from app.models import Recording, Stream, Streamer
+from app.models import Recording, RecordingProcessingState, Stream, Streamer
+from app.models.background_task import BackgroundTask
+from app.services.recording.recording_values import SEGMENT_PUBLICATION_FAILED
 from app.services.system.logging_service import LoggingService, logging_service
 from app.services.init.background_queue_init import enqueue_recording_post_processing
 
 if TYPE_CHECKING:
     from app.services.api.twitch_api import TwitchAPIService
     from app.services.background_queue_service import BackgroundQueueService
+    from app.services.recording.process_manager import ProcessManager
     from app.services.recording.recording_manager import RecordingManager
 
 logger = logging.getLogger("streamvault")
@@ -83,9 +86,10 @@ class FailedPostProcessing(TypedDict):
     recording_id: int
     ts_path: Path
     mp4_path: Path
-    type: Literal["missing_mp4", "needs_concatenation"]
+    type: Literal["missing_mp4", "needs_concatenation", "segment_publication"]
     streamer_name: str
     segments_dir: NotRequired[Path]
+    stream_id: NotRequired[int]
 
 
 @dataclass(frozen=True)
@@ -337,6 +341,12 @@ class UnifiedRecoveryService:
 
             # Batch query all recording IDs at once
             if potential_orphans:
+                pending_directories = self._unpublished_segment_directories()
+                potential_orphans = [
+                    orphan
+                    for orphan in potential_orphans
+                    if orphan["segments_dir"] not in pending_directories
+                ]
                 expected_paths = [
                     str(orphan["expected_ts_path"]) for orphan in potential_orphans
                 ]
@@ -364,6 +374,15 @@ class UnifiedRecoveryService:
             f"🔍 ORPHANED_SCAN_COMPLETE: Found {len(orphaned)} orphaned recordings across all streamers"
         )
         return orphaned
+
+    def _unpublished_segment_directories(self) -> set[Path]:
+        with self._sessions() as db:
+            paths = db.scalars(
+                select(Recording.path).where(
+                    Recording.failure_reason == SEGMENT_PUBLICATION_FAILED
+                )
+            )
+            return {Path(path).parent for path in paths if path}
 
     async def _scan_failed_post_processing(
         self, max_age_hours: int
@@ -395,8 +414,19 @@ class UnifiedRecoveryService:
                     .join(Streamer)
                     .options(joinedload(Recording.stream).joinedload(Stream.streamer))
                     .filter(
-                        Recording.status.in_(["completed", "stopped"]),
-                        Recording.start_time >= cutoff_time,
+                        or_(
+                            and_(
+                                Recording.status.in_(["completed", "stopped"]),
+                                Recording.start_time >= cutoff_time,
+                            ),
+                            and_(
+                                Recording.failure_reason == SEGMENT_PUBLICATION_FAILED,
+                                func.coalesce(
+                                    Recording.failure_timestamp, Recording.end_time
+                                )
+                                >= cutoff_time,
+                            ),
+                        ),
                     )
                     .all()
                 )
@@ -414,6 +444,18 @@ class UnifiedRecoveryService:
 
                     ts_path = Path(recording.path)
                     mp4_path = ts_path.with_suffix(".mp4")
+                    if recording.failure_reason == SEGMENT_PUBLICATION_FAILED:
+                        failed.append(
+                            {
+                                "recording_id": recording.id,
+                                "stream_id": recording.stream_id,
+                                "ts_path": ts_path,
+                                "mp4_path": mp4_path,
+                                "type": "segment_publication",
+                                "streamer_name": recording.stream.streamer.username,
+                            }
+                        )
+                        continue
 
                     # Case 1: TS file exists but no MP4 (post-processing never started or failed)
                     if ts_path.exists() and not mp4_path.exists():
@@ -480,7 +522,9 @@ class UnifiedRecoveryService:
             expected_ts_path = recording_info["expected_ts_path"]
             recording_id = recording_info["recording_id"]
             streamer_name = recording_info["streamer_name"]
-            if str(expected_ts_path) in await self._get_active_recording_paths():
+            if segments_dir in await run_in_thread_pool(
+                self._unpublished_segment_directories
+            ):
                 return False
 
             if str(expected_ts_path) in await self._get_active_recording_paths():
@@ -640,6 +684,12 @@ class UnifiedRecoveryService:
 
             logger.info(f"🔄 RETRY_POST_PROCESSING: recording_id={recording_id}")
 
+            if recording_info["type"] == "segment_publication":
+                manager: ProcessManager = self._recording_owner().process_manager
+                return await manager.retry_segment_publication(
+                    recording_id, recording_info["stream_id"]
+                )
+
             # If we need concatenation first
             if recording_info["type"] == "needs_concatenation":
                 segments_dir = recording_info.get("segments_dir")
@@ -689,6 +739,37 @@ class UnifiedRecoveryService:
             if recording is None:
                 logger.error("Recording %s not found in database", recording_id)
                 return None
+            if recording.failure_reason == SEGMENT_PUBLICATION_FAILED:
+                return None
+            state = db.scalar(
+                select(RecordingProcessingState).where(
+                    RecordingProcessingState.recording_id == recording_id
+                )
+            )
+            if state is not None:
+                ids = state.get_task_ids()
+                if isinstance(ids, dict) and isinstance(
+                    remux_id := ids.get("mp4_remux"), str
+                ):
+                    task_ids = [
+                        value for value in ids.values() if isinstance(value, str)
+                    ]
+                    statuses = {
+                        task_id: status
+                        for task_id, status in db.execute(
+                            select(BackgroundTask.id, BackgroundTask.status).where(
+                                BackgroundTask.id.in_(task_ids)
+                            )
+                        )
+                    }
+                    if (
+                        len(statuses) == len(ids)
+                        and statuses.get(remux_id, "")
+                        in {"pending", "running", "retrying"}
+                        and "failed" not in statuses.values()
+                    ):
+                        # The durable chain owns this retry unless a step needs revival.
+                        return None
             if recording.start_time is None:
                 logger.warning(
                     "Recording %s has no start_time; cannot trigger post-processing accurately",
@@ -1585,6 +1666,17 @@ class UnifiedRecoveryService:
                             or recording.status == "recording"
                         ):
                             paths.add(recording.path)
+                # Resumed captures can own a directory not named after Recording.path.
+                for local in snapshots.values():
+                    if local.segment_directory:
+                        directory = Path(local.segment_directory)
+                        paths.add(
+                            str(
+                                directory.with_name(
+                                    directory.name.replace("_segments", ".ts")
+                                )
+                            )
+                        )
                 return paths
 
             return await run_in_thread_pool(protected_paths)
