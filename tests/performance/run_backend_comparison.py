@@ -14,6 +14,9 @@ import time
 import uuid
 
 
+POSTGRES_IMAGE = "postgres:18.7-alpine3.24"
+
+
 def command(*args, **kwargs):
     return subprocess.run(
         list(args), check=True, capture_output=True, text=True, **kwargs
@@ -35,7 +38,7 @@ def main():
     record = {
         "source_head": args.source_head,
         "image": args.image,
-        "pg_image": "postgres:18-alpine",
+        "pg_image": POSTGRES_IMAGE,
         "network": "none; app joins only owned PG netns",
         "instrumentation": "byte-identical benchmark-only ingress and SQL driver execute counters",
         "status": "not_finished",
@@ -64,7 +67,7 @@ def main():
             "POSTGRES_HOST_AUTH_METHOD=trust",
             "-e",
             f"POSTGRES_DB={database}",
-            "postgres:18-alpine",
+            POSTGRES_IMAGE,
         )
         containers.append(pg)
         record["pg_image_id"] = command("docker", "inspect", "-f", "{{.Image}}", pg)

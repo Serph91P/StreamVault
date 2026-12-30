@@ -11,6 +11,9 @@ import yaml
 
 
 ROOT = Path(__file__).resolve().parents[1]
+# Advance the PostgreSQL patch and Alpine variant together after upgrade/restore
+# verification; a floating major tag can change both without such a check.
+POSTGRES_IMAGE = "postgres:18.7-alpine3.24"
 
 
 def jobs(workflow):
@@ -53,12 +56,23 @@ def test_release_creation_retains_main_and_tags_but_excludes_develop():
     assert release["needs"] == ["prepare", "build-and-push"]
 
 
+@pytest.mark.parametrize("compose", ["docker-compose.yml", "docker-compose.dev.yml"])
+def test_compose_uses_the_validated_postgres_image(compose):
+    services = yaml.safe_load((ROOT / "docker" / compose).read_text())["services"]
+    assert services["db"]["image"] == POSTGRES_IMAGE
+
+
+def test_fresh_migration_smoke_uses_the_validated_postgres_image():
+    smoke = (ROOT / "tests/run_fresh_postgres_proxy_migrations.sh").read_text()
+    assert f"    {POSTGRES_IMAGE} >/dev/null" in smoke
+
+
 @pytest.mark.parametrize("workflow", ["release.yml", "docker-build.yml"])
 def test_migration_configuration_uses_a_real_isolated_postgres_service(workflow):
     test = jobs(workflow)["test"]
     assert test["timeout-minutes"] == 25
     postgres = test["services"]["postgres"]
-    assert postgres["image"] == "postgres:18.6-alpine3.23"
+    assert postgres["image"] == POSTGRES_IMAGE
     assert "pg_isready" in postgres["options"]
     assert postgres["ports"] == ["5432:5432"]
     migration = next(
