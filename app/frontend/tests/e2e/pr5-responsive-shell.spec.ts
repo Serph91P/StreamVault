@@ -414,9 +414,17 @@ for (const snapshot of snapshots) {
     test.skip(testInfo.project.name !== 'desktop')
     await page.setViewportSize({ width: snapshot.width, height: snapshot.height })
     await preparePage(page, snapshot.theme)
+    if (snapshot.route === '/') {
+      // Match the reference screenshots' elapsed days for the fixed mock stream dates.
+      await page.clock.setFixedTime('2026-11-03T14:00:00Z')
+    }
     await page.goto(snapshot.route)
     if (snapshot.route === '/') {
       await expect(page.getByRole('heading', { name: 'Meine Kanäle', exact: true })).toBeVisible()
+      if (snapshot.width === 1440) {
+        await expect(page.getByText('Last stream 352d ago', { exact: true })).toBeVisible()
+        await expect(page.getByText('Last stream 348d ago', { exact: true })).toBeVisible()
+      }
     }
     if (snapshot.route === '/settings') {
       await expect(page.getByRole('heading', { name: 'Twitch-Verbindung', exact: true }).first()).toBeVisible()
