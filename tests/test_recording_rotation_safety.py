@@ -494,6 +494,7 @@ async def test_monitor_finalization_and_rotation_cannot_both_win() -> None:
         assert info is segment_info
         finalization_started.set()
         await release_finalization.wait()
+        return True
 
     manager._finalize_segmented_recording = finalize_segmented_recording
     monitor = asyncio.create_task(manager.monitor_process(old_process))
@@ -567,6 +568,7 @@ async def test_segmented_monitor_drains_logs_and_releases_exact_secret_context(
             raise RuntimeError("injected finalization failure")
         if finalization_outcome == "cancelled":
             raise asyncio.CancelledError
+        return True
 
     segment_info.update(
         {"upstream_channel_key": "stable-channel", "upstream_generation": 4}
@@ -1016,7 +1018,7 @@ async def test_segment_start_and_rotation_own_one_exact_completion_drain_task(
     )
 
     async def finalize(_segment_info):
-        return None
+        return True
 
     manager._finalize_segmented_recording = finalize
 
@@ -1910,7 +1912,7 @@ async def test_recording_stop_authorizes_unactivated_startup_child_locally() -> 
         return True
 
     async def finalize(_segment_info):
-        return None
+        return True
 
     manager.upstream_coordinator = Coordinator()
     manager._terminate_process_group = terminate_process_group

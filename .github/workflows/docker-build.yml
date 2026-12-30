@@ -135,8 +135,7 @@ jobs:
           push: false
           load: true
           tags: streamvault:pr-${{ github.event.pull_request.number }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: ${{ (github.event_name != 'pull_request' || github.run_attempt == '1') && 'type=gha' || '' }}
           no-cache-filters: base,runtime
 
       - name: Run Trivy vulnerability scanner

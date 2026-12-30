@@ -20,7 +20,7 @@ from tests.test_processing_callback_ownership import close_owned
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "change",
-    ["valid", "missing-file", "missing-row", "unwritable", "rejected-admission"],
+    ["valid", "missing-file", "missing-row", "unwritable", "rejected-admission", "blocked-chain"],
 )
 async def test_native_retry_revalidates_discovered_values_before_acknowledging_admission(
     image_applications, monkeypatch, change
@@ -66,6 +66,11 @@ async def test_native_retry_revalidates_discovered_values_before_acknowledging_a
         dependencies.get_application_recovery_service,
         HTTPConnection({"type": "http", "app": app}),
     )
+    if change == "blocked-chain":
+        assert await service.retry_failed_recordings() == 1
+        with database.sync_session_factory.begin() as db:
+            db.query(BackgroundTask).filter_by(task_type="metadata_generation").one().status = "failed"
+            assert db.query(BackgroundTask).filter_by(task_type="mp4_remux").one().status == "pending"
     native_scan = service._scan_failed_post_processing
 
     async def scan(max_age_hours):
@@ -112,14 +117,16 @@ async def test_native_retry_revalidates_discovered_values_before_acknowledging_a
     event.listen(database.sync_engine, "before_cursor_execute", sql)
     try:
         admitted = await service.retry_failed_recordings()
-        assert admitted == (1 if change == "valid" else 0)
+        assert admitted == (1 if change in {"valid", "blocked-chain"} else 0)
         assert queries and loop_thread not in queries
         if change in {"unwritable", "rejected-admission"}:
             assert [kind for kind, _thread in faults] == [change]
             assert all(thread != loop_thread for _kind, thread in faults)
         event.remove(database.sync_engine, "before_cursor_execute", sql)
         with database.sync_session_factory() as db:
-            assert (db.query(BackgroundTask).count() > 0) is (change == "valid")
+            assert (db.query(BackgroundTask).count() > 0) is (change in {"valid", "blocked-chain"})
+            if change == "blocked-chain":
+                assert db.query(BackgroundTask).filter_by(task_type="metadata_generation").one().status == "pending"
             if change != "missing-row":
                 assert db.get(Recording, 7).status == "stopped"
         with databases[1].sync_session_factory() as db:

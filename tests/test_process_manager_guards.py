@@ -152,7 +152,8 @@ async def test_segmented_post_processing_and_move_guards(tmp_path):
         {
             "stream_id": 5,
             "recording_id": 9,
-            "base_output_path": str(tmp_path / "final.ts"),
+            "base_output_path": str(tmp_path / "unpublished.ts"),
+            "final_output_path": str(tmp_path / "final.ts"),
         }
     )
     assert admitted == [(9, str(tmp_path / "final.ts"))]
