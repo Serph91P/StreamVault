@@ -125,9 +125,48 @@ def test_public_openapi_routes_and_middleware_preserve_verified_base():
     readiness["description"] = expected["openapi"]["paths"]["/api/health/ready"]["get"][
         "description"
     ]
+    expected_openapi = copy.deepcopy(expected["openapi"])
+    # #1027 changes only the two browser OAuth operations. The callback
+    # validates query values itself so rejections redirect instead of returning 422.
+    auth_url = expected_openapi["paths"]["/api/twitch/auth-url"]["get"]
+    auth_url["description"] = (
+        "Start a browser link. The legacy `state` input is only a return hint."
+    )
+    state_hint = auth_url["parameters"][0]["schema"]
+    assert state_hint.pop("type") == "string"
+    state_hint["anyOf"] = [{"type": "string"}, {"type": "null"}]
+    callback = expected_openapi["paths"]["/api/twitch/callback"]["get"]
+    callback["description"] = (
+        "Consume the current browser's link grant before any provider or storage effect."
+    )
+    callback["parameters"] = [
+        {
+            "name": "state",
+            "in": "query",
+            "required": True,
+            "schema": {"type": "string"},
+            "description": "One-time state returned by Twitch.",
+        },
+        {
+            "name": "code",
+            "in": "query",
+            "required": False,
+            "schema": {"type": "string"},
+            "description": "Authorization code on successful consent.",
+        },
+        {
+            "name": "error",
+            "in": "query",
+            "required": False,
+            "schema": {"type": "string"},
+            "description": "Provider error on cancelled or failed consent.",
+        },
+    ]
+    callback["responses"] = {
+        "307": {"description": "Redirect to the application with the link outcome."}
+    }
     # #1028 intentionally tightens only these retention fields. Keep the frozen
     # baseline and compare every other property and route without exceptions.
-    expected_openapi = copy.deepcopy(expected["openapi"])
     policy_schemas = expected_openapi["components"]["schemas"]
     policy = policy_schemas["CleanupPolicySchema"]
     policy["additionalProperties"] = False
