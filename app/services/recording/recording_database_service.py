@@ -21,6 +21,7 @@ from app.models import (
     TwitchUpstreamLease,
 )
 from app.services.recording.recording_values import (
+    SEGMENT_PUBLICATION_FAILED,
     RecordingStream,
     RecordingValue,
     StreamerIdentity,
@@ -88,6 +89,12 @@ class RecordingDatabaseService:
             row.status = status
             if path:
                 row.path = path
+                if (
+                    status == "completed"
+                    and row.failure_reason == SEGMENT_PUBLICATION_FAILED
+                ):
+                    row.failure_reason = row.error_message = None
+                    row.failure_timestamp = None
             if duration_seconds is not None:
                 row.duration = duration_seconds
             if status in ("completed", "failed"):
@@ -242,6 +249,25 @@ class RecordingDatabaseService:
             row.end_time = datetime.utcnow()
             if error_message:
                 row.error_message = error_message
+
+        await self._run(work)
+
+    async def mark_segment_publication_failed(
+        self, recording_id: int, pending_path: str
+    ) -> None:
+        def work(session: Session) -> None:
+            row = self._required_recording(session, recording_id)
+            now = datetime.now(timezone.utc)
+            if row.failure_reason != SEGMENT_PUBLICATION_FAILED:
+                row.failure_timestamp = now
+            row.status = "failed"
+            row.failure_reason = SEGMENT_PUBLICATION_FAILED
+            row.error_message = "Segment publication failed; source segments retained"
+            row.end_time = row.end_time or now
+            # Bind the retry to this recording's exact source directory and
+            # intended basename, not a stream-wide directory or the old TS.
+            # No media is written to this path while publication is pending.
+            row.path = pending_path
 
         await self._run(work)
 

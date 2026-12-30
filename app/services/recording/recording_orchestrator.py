@@ -112,10 +112,16 @@ class RecordingOrchestrator:
                     recording_id
                 )
                 if recording_data:
-                    # Update recording status first
-                    await self.database_service.update_recording_status(
-                        recording_id=recording_id, status="completed", path=file_path
-                    )
+                    # The segment owner normally persists the path before this callback.
+                    if (
+                        recording_data.status != "completed"
+                        or recording_data.path != file_path
+                    ):
+                        await self.database_service.update_recording_status(
+                            recording_id=recording_id,
+                            status="completed",
+                            path=file_path,
+                        )
 
                     # Get additional data needed for post-processing
                     stream_data = await self.database_service.get_stream_by_id(
@@ -181,6 +187,7 @@ class RecordingOrchestrator:
             else ProcessManager(
                 config_manager=self.config_manager,
                 post_processing_callback=post_processing_callback,
+                database_service=self.database_service,
             )
         )
 
