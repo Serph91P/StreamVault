@@ -57,6 +57,31 @@ def test_release_creation_retains_main_and_tags_and_accepts_trusted_develop_push
     assert release["needs"] == ["prepare", "build-and-push"]
 
 
+def test_develop_release_notes_contain_copyable_registry_refs(tmp_path):
+    release = jobs("release.yml")["create-release"]
+    notes = next(step for step in release["steps"] if step.get("id") == "notes")
+    env = {
+        **os.environ,
+        "GITHUB_REF": "refs/heads/develop",
+        "CHANGELOG_CONTENT": "",
+        "VERSION": "2.28.539-auto-dev",
+        "REPO_OWNER": "Serph91P",
+        "REPO": "Serph91P/StreamVault",
+    }
+    subprocess.run(
+        ["bash", "-eo", "pipefail", "-c", notes["run"]],
+        cwd=tmp_path,
+        env=env,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    text = (tmp_path / "release_notes.md").read_text()
+    for image in ("ghcr.io/serph91p/streamvault", "frequency2098/streamvault"):
+        assert f"docker pull {image}:2.28.539-auto-dev" in text
+        assert f"docker pull {image}:dev" in text
+
+
 def test_release_triggers_remain_push_only_and_develop_publishers_queue():
     # BaseLoader preserves the GitHub Actions 'on' key as a string.
     workflow = yaml.load(

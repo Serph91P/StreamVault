@@ -444,6 +444,9 @@ jobs:
           REPO_OWNER: ${{ github.repository_owner }}
           REPO: ${{ github.repository }}
         run: |
+          if [[ "$GITHUB_REF" == refs/heads/develop ]]; then
+            REPO_OWNER=${REPO_OWNER,,}
+          fi
           cat > release_notes.md << EOF
           ## What's Changed in ${VERSION}
           
