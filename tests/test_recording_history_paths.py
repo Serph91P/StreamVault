@@ -104,8 +104,9 @@ async def read_history(client, statements, path):
 
 
 @pytest.mark.parametrize("linked_directory", [False, True], ids=["direct", "alias"])
+@pytest.mark.parametrize("sibling_id", [None, 6, 8], ids=["alone", "older", "newer"])
 async def test_history_reports_the_mp4_after_real_remux_and_cleanup(
-    tmp_path, linked_directory
+    tmp_path, linked_directory, sibling_id
 ):
     root = tmp_path / "recordings"
     async with history_app(root) as (client, sessions, statements, transport):
@@ -117,6 +118,7 @@ async def test_history_reports_the_mp4_after_real_remux_and_cleanup(
             directory.symlink_to(disk, target_is_directory=True)
         source = directory / "episode.ts"
         published = disk / "episode.mp4"
+        sibling = directory / "other-episode.ts"
         subprocess.run(
             [
                 "ffmpeg",
@@ -151,6 +153,8 @@ async def test_history_reports_the_mp4_after_real_remux_and_cleanup(
             check=True,
             timeout=30,
         )
+        if sibling_id is not None:
+            sibling.write_bytes(source.read_bytes())
         with sessions.begin() as db:
             db.add(Streamer(id=1, username="sample", twitch_id="sample"))
             db.flush()
@@ -165,15 +169,21 @@ async def test_history_reports_the_mp4_after_real_remux_and_cleanup(
             )
             db.flush()
             db.add(capture(7, 1, str(source)))
+            if sibling_id is not None:
+                db.add(capture(sibling_id, 1, str(sibling)))
 
-        async def history_paths():
+        async def assert_history_paths(episode):
             latest, _ = await read_history(client, statements, LATEST)
             recent, _ = await read_history(client, statements, RECENT)
-            return latest["recording"]["file_path"], recent["recordings"][0][
-                "file_path"
-            ]
+            expected = {7: str(episode)}
+            if sibling_id is not None:
+                expected[sibling_id] = str(sibling)
+            assert latest["recording"] == recent["recordings"][0]
+            assert [
+                (row["id"], row["file_path"]) for row in recent["recordings"]
+            ] == sorted(expected.items(), reverse=True)
 
-        assert await history_paths() == (str(source), str(source))
+        await assert_history_paths(source)
         tasks = RecordingTaskFactory.create_post_processing_chain(
             1,
             7,
@@ -197,6 +207,8 @@ async def test_history_reports_the_mp4_after_real_remux_and_cleanup(
         finally:
             await handlers.cleanup()
         assert not source.exists()
+        if sibling_id is not None:
+            assert sibling.is_file()
         with sessions() as db:
             state = db.query(RecordingProcessingState).one()
             assert (
@@ -215,7 +227,7 @@ async def test_history_reports_the_mp4_after_real_remux_and_cleanup(
             assert len(response.content) == 64
             assert response.content == media.read(64)
         for _ in range(2):
-            assert await history_paths() == (str(published), str(published))
+            await assert_history_paths(published)
 
 
 @pytest.mark.parametrize("endpoint", [LATEST, RECENT])
@@ -513,6 +525,10 @@ async def test_history_auth_and_publication_are_bound_to_the_application_owner(
     "conflict",
     [
         "sibling",
+        "direct-sibling",
+        "sibling-mp4",
+        "unknown-sibling",
+        "different-directory-sibling",
         "canonical-claim",
         "outside-root",
         "linked-ts",
@@ -521,7 +537,7 @@ async def test_history_auth_and_publication_are_bound_to_the_application_owner(
         "broken-directory",
     ],
 )
-async def test_history_keeps_the_capture_path_when_directory_alias_is_uncertain(
+async def test_history_requires_an_unambiguous_publication_with_directory_aliases(
     tmp_path, conflict
 ):
     root = tmp_path / "recordings"
@@ -531,8 +547,11 @@ async def test_history_keeps_the_capture_path_when_directory_alias_is_uncertain(
             disk.mkdir()
         mount = root / "mount"
         mount.symlink_to(disk, target_is_directory=True)
-        source = mount / "episode.ts"
-        published = disk / "episode.mp4"
+        canonical_source = disk / 'episode_"%.ts'
+        source = (
+            disk if conflict == "direct-sibling" else mount
+        ) / canonical_source.name
+        published = canonical_source.with_suffix(".mp4")
         if conflict == "linked-mp4":
             other = disk / "other.mp4"
             other.touch()
@@ -548,16 +567,26 @@ async def test_history_keeps_the_capture_path_when_directory_alias_is_uncertain(
             db.add(Stream(id=2, streamer_id=1))
             db.flush()
             db.add(capture(7, 1, str(source)))
-            if conflict == "sibling":
+            if conflict in {"sibling", "direct-sibling", "sibling-mp4"}:
                 other_mount = root / "other-mount"
                 other_mount.symlink_to(disk, target_is_directory=True)
-                db.add(capture(6, 1, str(other_mount / "episode.ts")))
+                peer = other_mount / (
+                    published.name if conflict == "sibling-mp4" else source.name
+                )
+                db.add(capture(6, 1, str(peer)))
+            elif conflict == "unknown-sibling":
+                db.add(capture(6, 1, None, status="recording"))
+            elif conflict == "different-directory-sibling":
+                other_directory = root / "different-disk"
+                other_directory.mkdir()
+                db.add(capture(6, 1, str(other_directory / source.name)))
             elif conflict == "canonical-claim":
-                db.add(capture(6, 2, str(disk / "episode.ts")))
+                db.add(capture(6, 2, str(canonical_source)))
             db.flush()
             db.add(processing(7))
 
         latest, _ = await read_history(client, statements, LATEST)
         recent, _ = await read_history(client, statements, RECENT)
-        assert latest["recording"]["file_path"] == str(source)
+        expected = published if conflict == "different-directory-sibling" else source
+        assert latest["recording"]["file_path"] == str(expected)
         assert recent["recordings"][0] == latest["recording"]

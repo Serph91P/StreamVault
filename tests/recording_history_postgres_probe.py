@@ -61,7 +61,8 @@ def test_history_catalog_work_does_not_scale_with_page_size(tmp_path, alias):
             )
             conn.exec_driver_sql(
                 "INSERT INTO recordings (id, stream_id, start_time, end_time, status, path) "
-                "SELECT id, id, timestamp '2020-01-01', timestamp '2020-01-01' + id * interval '1 minute', "
+                f"SELECT id, CASE WHEN id <= 50 THEN id + {CATALOG_SIZE - 50} ELSE id END, "
+                "timestamp '2020-01-01', timestamp '2020-01-01' + id * interval '1 minute', "
                 "'completed', %s || '/' || id || '.ts' FROM streams",
                 (source_dir,),
             )
@@ -69,8 +70,9 @@ def test_history_catalog_work_does_not_scale_with_page_size(tmp_path, alias):
                 "INSERT INTO recording_processing_state "
                 "(recording_id, stream_id, streamer_id, mp4_remux_status, mp4_validation_status, "
                 "metadata_status, chapters_status, thumbnail_status, cleanup_status) "
-                "SELECT id, id, streamer_id, 'completed', 'completed', "
-                "'completed', 'completed', 'completed', 'completed' FROM streams"
+                "SELECT recordings.id, stream_id, streamer_id, 'completed', 'completed', "
+                "'completed', 'completed', 'completed', 'completed' FROM recordings "
+                "JOIN streams ON streams.id = stream_id"
             )
             for table in (
                 "streamers",
@@ -109,6 +111,20 @@ def test_history_catalog_work_does_not_scale_with_page_size(tmp_path, alias):
                 # plus ample room for keyed lookups, including missing siblings.
                 assert catalog_rows(plan, "streams") <= CATALOG_SIZE + 10 * limit
                 assert catalog_rows(plan, "recordings") <= 2 * CATALOG_SIZE + 10 * limit
+            if alias:
+                # The older sibling is outside every page. A different alias
+                # of the same directory now makes its claim indistinguishable.
+                peer_alias = tmp_path / "other-link"
+                peer_alias.symlink_to(canonical, target_is_directory=True)
+                conn.exec_driver_sql(
+                    "UPDATE recordings SET path = %s WHERE id = 50",
+                    (str(peer_alias / f"{CATALOG_SIZE}.ts"),),
+                )
+                with Session(conn) as session:
+                    latest = get_latest_recording(session, str(tmp_path))["recording"]
+                    recent = get_recent_recordings(50, session, str(tmp_path))["recordings"]
+                assert latest == recent[0]
+                assert latest["file_path"] == f"{source_dir}/{CATALOG_SIZE}.ts"
             transaction.rollback()
     finally:
         engine.dispose()

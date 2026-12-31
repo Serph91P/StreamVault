@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Annotated
 
 from fastapi import APIRouter, HTTPException, Depends, Query, Request
-from sqlalchemy import String, and_, case, func, or_, select
+from sqlalchemy import JSON, String, and_, case, func, or_, select
 from sqlalchemy.orm import Session, aliased, contains_eager
 
 from app.bootstrap.settings import resolve_app_settings
@@ -56,6 +56,27 @@ def _matches_canonical_publication(
         )
     except OSError, ValueError:
         return False
+
+
+def _has_conflicting_capture(
+    source: Path, peers: list[str | None], *, through_alias: bool
+) -> bool:
+    # Only paths with a matching file name (or no stored path) reach here.
+    # Compare directories rather than resolving the TS that cleanup removed.
+    try:
+        for path in peers:
+            if not path:
+                if through_alias:
+                    return True
+                continue
+            peer = Path(path)
+            if not peer.is_absolute() or peer.parent.resolve(
+                strict=True
+            ) == source.parent.resolve(strict=True):
+                return True
+    except OSError, ValueError:
+        return True
+    return False
 
 
 def _read_recording_history(
@@ -145,37 +166,62 @@ def _read_recording_history(
             candidates.c.recording_path,
         )
     )
-    # With a directory alias a sibling could name the same source differently.
-    # If ownership cannot be proved from this snapshot, keep the capture path.
+    # A directory alias cannot change the file name. Read only potential
+    # same-stream claims in the history SELECT, including peers outside the page.
+    if db.get_bind().dialect.name == "sqlite":
+        # Quote before splitting so unusual characters remain literal JSON data.
+        def filename(path):
+            return func.json_extract(
+                func.replace(func.json_array(path), "/", '","'), "$[#-1]"
+            )
+
+        aggregate_paths = func.json_group_array
+    else:
+
+        def filename(path):
+            return func.split_part(path, "/", -1)
+
+        aggregate_paths = func.json_agg
+
+    peers = (
+        select(aggregate_paths(other_capture.path, type_=JSON))
+        .where(
+            other_capture.stream_id == candidates.c.stream_id,
+            other_capture.id != candidates.c.id,
+            or_(
+                other_capture.path.is_(None),
+                other_capture.path == "",
+                filename(other_capture.path).in_(
+                    (filename(canonical_source), filename(publication_path))
+                ),
+            ),
+        )
+        .scalar_subquery()
+    )
     unambiguous_alias = case(
         (
             canonical_source != candidates.c.path,
-            and_(
-                ~canonical_source.in_(select(capture_claims.c.path)),
-                ~select(other_capture.id)
-                .where(
-                    other_capture.stream_id == candidates.c.stream_id,
-                    other_capture.id != candidates.c.id,
-                )
-                .exists(),
-            ),
+            ~canonical_source.in_(select(capture_claims.c.path)),
         )
     )
     history_recording = aliased(Recording, page)
     statement = (
-        select(history_recording, published_path, unambiguous_alias)
+        select(history_recording, published_path, unambiguous_alias, peers)
         .outerjoin(history_recording.stream)
         .options(contains_eager(history_recording.stream).joinedload(Stream.streamer))
         .outerjoin(candidates, candidates.c.id == history_recording.id)
         .order_by(history_recording.end_time.desc(), history_recording.id.desc())
     )
     results = []
-    for recording, publication, alias_allowed in db.execute(statement):
+    for recording, publication, alias_allowed, peer_paths in db.execute(statement):
         stream = recording.stream
         streamer = stream.streamer if stream else None
         file_path = recording.path
         if streamer and file_path and publication:
             source = Path(file_path)
+            direct = source.suffix == ".ts" and publication == str(
+                source.with_suffix(".mp4")
+            )
             # Normal remux publishes the same absolute capture path with an MP4 suffix.
             if (
                 source.is_absolute()
@@ -183,7 +229,7 @@ def _read_recording_history(
                 and ".." not in source.parts
                 and source.suffix == ".ts"
                 and (
-                    publication == str(source.with_suffix(".mp4"))
+                    direct
                     or (
                         alias_allowed
                         and recording_directory is not None
@@ -191,6 +237,9 @@ def _read_recording_history(
                             source, publication, recording_directory
                         )
                     )
+                )
+                and not _has_conflicting_capture(
+                    source, peer_paths or [], through_alias=not direct
                 )
             ):
                 file_path = publication
