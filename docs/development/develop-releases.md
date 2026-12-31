@@ -29,7 +29,9 @@ prerelease is a no-op, and an occupied or unverifiable Git tag stops the run.
 A newer push is the recovery path for a superseded run. The workflow token's
 release creation does not trigger a second tag-push run.
 
-To stop automatic develop publication, revert the enabling PR on `develop`.
+To stop automatic develop publication, revert the publication changes on
+`develop`. If any `-auto-dev` tags have already been published, retain the
+changelog tag filter so those tags still cannot affect regular release notes.
 Previously published releases and tags are not deleted by the revert. Pin the
 test stack to a previously verified version or digest before switching off
 rolling updates; do not use `stable` or `latest` as a development rollback.

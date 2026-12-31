@@ -394,6 +394,10 @@ jobs:
             LAST_TAG=$(git tag -l --merged HEAD --no-contains HEAD --sort=-creatordate | grep -E '(^vdev\.|.*-dev$)' | head -n1 || echo "")
             echo "Looking for dev tags"
           else
+            # Hide only automatic develop tags in this job's disposable checkout.
+            # git-cliff groups tags by commit before applying --ignore-tags, which
+            # could also hide a historical tag pointing to the same commit.
+            git for-each-ref --format='delete %(refname)' 'refs/tags/v*-auto-dev' | git update-ref --stdin
             LAST_TAG=$(git tag -l 'v*' --sort=-version:refname | grep -vE '(^vdev\.|.*-dev$)' | head -n1 || echo "")
             echo "Looking for stable tags"
           fi
