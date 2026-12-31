@@ -44,6 +44,24 @@ def digest(path):
         return hashlib.file_digest(handle,'sha256').hexdigest()
 
 
+def _capture_chain_completed(sessions, recording_id):
+    with sessions() as db:
+        state = db.scalar(select(RecordingProcessingState).where(
+            RecordingProcessingState.recording_id == recording_id,
+        ))
+        if state is None or state.cleanup_status != "completed":
+            return False
+        task_ids = state.get_task_ids()
+        if not isinstance(task_ids, dict) or len(task_ids) != 6:
+            return False
+        # A primary-key lookup only yields distinct, referenced rows.
+        completed_ids = db.scalars(select(BackgroundTask.id).where(
+            BackgroundTask.id.in_(list(task_ids.values())),
+            BackgroundTask.status == "completed",
+        )).all()
+        return len(completed_ids) == 6
+
+
 def test_full_app_sigkill_pg_restart_preserves_real_processing_and_live_capture(tmp_path):
     url=os.environ.get('STREAMVAULT_RESTART_POSTGRES_URL')
     container=os.environ.get('STREAMVAULT_RESTART_TEST_CONTAINER')
@@ -222,13 +240,9 @@ def test_full_app_sigkill_pg_restart_preserves_real_processing_and_live_capture(
                     page=response.json(); assert len(page['items'])<=50 and page['total']>=50000
                 load_results.append({'status':response.status_code,'elapsed_s':time.perf_counter()-began})
                 time.sleep(.1)
-        def capture_chain_completed():
-            with sessions() as db:
-                state=db.scalar(select(RecordingProcessingState).where(RecordingProcessingState.recording_id==control_recording_id))
-                return state is not None and state.cleanup_status=='completed'
         with ThreadPoolExecutor(max_workers=8) as executor:
             workers=[executor.submit(library_load,n) for n in range(8)]
-            try: wait_for(capture_chain_completed,timeout=90)
+            try: wait_for(lambda: _capture_chain_completed(sessions, control_recording_id), timeout=90)
             finally: load_stop.set()
             for worker in workers: worker.result()
         assert len(load_results)>=80
