@@ -1,4 +1,4 @@
-"""Develop validates builds without publishing; complete CI gates stay intact."""
+"""Develop publishes only validated pushes; complete CI gates stay intact."""
 
 import json
 import os
@@ -25,11 +25,13 @@ def jobs(workflow):
         "Push verified Docker images",
     ],
 )
-def test_develop_skips_every_registry_publication_step(name):
+def test_develop_registry_publication_requires_a_successful_push_guard(name):
     steps = jobs("release.yml")["build-and-push"]["steps"]
     step = next(step for step in steps if step.get("name") == name)
-    # Both main and tag publications retain their original successful-job gate.
-    assert step.get("if") == "github.ref != 'refs/heads/develop'"
+    assert step["if"] == (
+        "github.event_name == 'push' && "
+        "(github.ref != 'refs/heads/develop' || steps.develop_publish.outputs.publish == 'true')"
+    )
 
 
 def test_develop_build_and_security_scan_are_not_skipped():
@@ -45,12 +47,33 @@ def test_develop_build_and_security_scan_are_not_skipped():
     assert image["with"]["load"] is True
 
 
-def test_release_creation_retains_main_and_tags_but_excludes_develop():
+def test_release_creation_retains_main_and_tags_and_accepts_trusted_develop_pushes():
     release = jobs("release.yml")["create-release"]
     assert release["if"] == (
-        "startsWith(github.ref, 'refs/tags/v') || github.ref == 'refs/heads/main'"
+        "github.event_name == 'push' && "
+        "(startsWith(github.ref, 'refs/tags/v') || github.ref == 'refs/heads/main' || "
+        "(github.ref == 'refs/heads/develop' && github.repository == 'Serph91P/StreamVault'))"
     )
     assert release["needs"] == ["prepare", "build-and-push"]
+
+
+def test_release_triggers_remain_push_only_and_develop_publishers_queue():
+    # BaseLoader preserves the GitHub Actions 'on' key as a string.
+    workflow = yaml.load(
+        (ROOT / ".github/workflows/release.yml").read_text(), Loader=yaml.BaseLoader
+    )
+    assert workflow["on"] == {"push": {"branches": ["main", "develop"], "tags": ["v*"]}}
+    build = workflow["jobs"]["build-and-push"]
+    release = workflow["jobs"]["create-release"]
+    assert build["concurrency"] == release["concurrency"]
+    assert build["concurrency"]["queue"] == "max"
+    assert "cancel-in-progress" not in build["concurrency"]
+    names = [step.get("name") for step in build["steps"]]
+    assert (
+        names.index("Run Trivy vulnerability scanner")
+        < names.index("Guard develop publication")
+        < names.index("Log in to GitHub Container Registry")
+    )
 
 
 @pytest.mark.parametrize("workflow", ["release.yml", "docker-build.yml"])
