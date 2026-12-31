@@ -3,6 +3,7 @@
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from secrets import token_urlsafe
+import subprocess
 
 import httpx
 import pytest
@@ -14,6 +15,10 @@ from app.database import Base, DatabaseLifecycle
 from app.lifespan import _close_application_images
 from app.main import create_app
 from app.models import Recording, RecordingProcessingState, Stream, Streamer
+from app.services.processing.post_processing_task_handlers import (
+    PostProcessingTaskHandlers,
+)
+from app.services.processing.recording_task_factory import RecordingTaskFactory
 
 LATEST = "/api/recordings/latest"
 RECENT = "/api/recordings/recent"
@@ -96,6 +101,121 @@ async def read_history(client, statements, path):
     assert all(is_read for _, is_read in statements), statements
     assert sum("FROM recordings" in sql for sql, _ in statements) == 1, statements
     return response.json(), len(statements)
+
+
+@pytest.mark.parametrize("linked_directory", [False, True], ids=["direct", "alias"])
+async def test_history_reports_the_mp4_after_real_remux_and_cleanup(
+    tmp_path, linked_directory
+):
+    root = tmp_path / "recordings"
+    async with history_app(root) as (client, sessions, statements, transport):
+        disk = root / "disk"
+        disk.mkdir()
+        directory = disk
+        if linked_directory:
+            directory = root / "mount"
+            directory.symlink_to(disk, target_is_directory=True)
+        source = directory / "episode.ts"
+        published = disk / "episode.mp4"
+        subprocess.run(
+            [
+                "ffmpeg",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=s=640x360:r=25",
+                "-f",
+                "lavfi",
+                "-i",
+                "anullsrc",
+                "-t",
+                "8",
+                "-c:v",
+                "mpeg2video",
+                "-b:v",
+                "8M",
+                "-minrate",
+                "8M",
+                "-maxrate",
+                "8M",
+                "-bufsize",
+                "16M",
+                "-threads",
+                "1",
+                "-c:a",
+                "aac",
+                str(source),
+            ],
+            check=True,
+            timeout=30,
+        )
+        with sessions.begin() as db:
+            db.add(Streamer(id=1, username="sample", twitch_id="sample"))
+            db.flush()
+            db.add(
+                Stream(
+                    id=1,
+                    streamer_id=1,
+                    title="Episode",
+                    started_at=START,
+                    recording_path=str(source),
+                )
+            )
+            db.flush()
+            db.add(capture(7, 1, str(source)))
+
+        async def history_paths():
+            latest, _ = await read_history(client, statements, LATEST)
+            recent, _ = await read_history(client, statements, RECENT)
+            return latest["recording"]["file_path"], recent["recordings"][0][
+                "file_path"
+            ]
+
+        assert await history_paths() == (str(source), str(source))
+        tasks = RecordingTaskFactory.create_post_processing_chain(
+            1,
+            7,
+            str(source),
+            str(directory),
+            "sample",
+            START.isoformat(),
+            settings=Settings(RECORDING_DIRECTORY=str(root), _env_file=None),
+            session_factory=sessions,
+        )
+        payloads = {task.type: task.payload for task in tasks}
+        handlers = PostProcessingTaskHandlers(
+            session_factory=sessions,
+            connection_manager=transport.app.state.websocket_manager,
+            recordings_root_provider=lambda: root,
+        )
+        try:
+            await handlers.handle_mp4_remux(payloads["mp4_remux"])
+            await handlers.handle_mp4_validation(payloads["mp4_validation"])
+            await handlers.handle_cleanup(payloads["cleanup"])
+        finally:
+            await handlers.cleanup()
+        assert not source.exists()
+        with sessions() as db:
+            state = db.query(RecordingProcessingState).one()
+            assert (
+                state.mp4_remux_status
+                == state.mp4_validation_status
+                == state.cleanup_status
+                == "completed"
+            )
+            assert db.get(Recording, 7).path == str(source)
+            assert db.get(Stream, 1).recording_path == str(published)
+        response = await client.get(
+            "/api/videos/1/stream", headers={"Range": "bytes=0-63"}
+        )
+        assert response.status_code == 206
+        with published.open("rb") as media:
+            assert len(response.content) == 64
+            assert response.content == media.read(64)
+        for _ in range(2):
+            assert await history_paths() == (str(published), str(published))
 
 
 @pytest.mark.parametrize("endpoint", [LATEST, RECENT])
@@ -387,3 +507,57 @@ async def test_history_auth_and_publication_are_bound_to_the_application_owner(
                 row = data["recording"] if endpoint == LATEST else data["recordings"][0]
                 assert row["file_path"] == str(expected)
                 assert row["streamer_name"] == expected.parent.name
+
+
+@pytest.mark.parametrize(
+    "conflict",
+    [
+        "sibling",
+        "canonical-claim",
+        "outside-root",
+        "linked-ts",
+        "linked-mp4",
+        "missing-mp4",
+        "broken-directory",
+    ],
+)
+async def test_history_keeps_the_capture_path_when_directory_alias_is_uncertain(
+    tmp_path, conflict
+):
+    root = tmp_path / "recordings"
+    async with history_app(root) as (client, sessions, statements, _):
+        disk = (tmp_path if conflict == "outside-root" else root) / "disk"
+        if conflict != "broken-directory":
+            disk.mkdir()
+        mount = root / "mount"
+        mount.symlink_to(disk, target_is_directory=True)
+        source = mount / "episode.ts"
+        published = disk / "episode.mp4"
+        if conflict == "linked-mp4":
+            other = disk / "other.mp4"
+            other.touch()
+            published.symlink_to(other)
+        elif conflict not in {"missing-mp4", "broken-directory"}:
+            published.touch()
+        if conflict == "linked-ts":
+            source.symlink_to(disk / "other.ts")
+        with sessions.begin() as db:
+            db.add(Streamer(id=1, username="sample", twitch_id="sample"))
+            db.flush()
+            db.add(Stream(id=1, streamer_id=1, recording_path=str(published)))
+            db.add(Stream(id=2, streamer_id=1))
+            db.flush()
+            db.add(capture(7, 1, str(source)))
+            if conflict == "sibling":
+                other_mount = root / "other-mount"
+                other_mount.symlink_to(disk, target_is_directory=True)
+                db.add(capture(6, 1, str(other_mount / "episode.ts")))
+            elif conflict == "canonical-claim":
+                db.add(capture(6, 2, str(disk / "episode.ts")))
+            db.flush()
+            db.add(processing(7))
+
+        latest, _ = await read_history(client, statements, LATEST)
+        recent, _ = await read_history(client, statements, RECENT)
+        assert latest["recording"]["file_path"] == str(source)
+        assert recent["recordings"][0] == latest["recording"]

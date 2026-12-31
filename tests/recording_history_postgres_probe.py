@@ -3,6 +3,7 @@
 import os
 from uuid import uuid4
 
+import pytest
 from sqlalchemy import create_engine, event
 from sqlalchemy.orm import Session
 
@@ -23,7 +24,18 @@ def catalog_rows(plan, relation):
     return own + sum(catalog_rows(child, relation) for child in plan.get("Plans", ()))
 
 
-def test_history_catalog_work_does_not_scale_with_page_size():
+@pytest.mark.parametrize("alias", [False, True], ids=["direct", "alias"])
+def test_history_catalog_work_does_not_scale_with_page_size(tmp_path, alias):
+    published_dir = "/synthetic"
+    source_dir = published_dir
+    if alias:
+        canonical = tmp_path / "canonical"
+        canonical.mkdir()
+        linked = tmp_path / "linked"
+        linked.symlink_to(canonical, target_is_directory=True)
+        published_dir, source_dir = str(canonical), str(linked)
+        for i in range(CATALOG_SIZE, CATALOG_SIZE - 50, -1):
+            (canonical / f"{i}.mp4").touch()
     engine = create_engine(os.environ["STREAMVAULT_POSTGRES_TEST_URL"])
     try:
         with engine.connect() as conn, conn.begin() as transaction:
@@ -44,12 +56,14 @@ def test_history_catalog_work_does_not_scale_with_page_size():
             )
             conn.exec_driver_sql(
                 "INSERT INTO streams (id, streamer_id, recording_path) "
-                f"SELECT n, 1, '/synthetic/' || n || '.mp4' FROM generate_series(1, {CATALOG_SIZE}) n"
+                f"SELECT n, 1, %s || '/' || n || '.mp4' FROM generate_series(1, {CATALOG_SIZE}) n",
+                (published_dir,),
             )
             conn.exec_driver_sql(
                 "INSERT INTO recordings (id, stream_id, start_time, end_time, status, path) "
                 "SELECT id, id, timestamp '2020-01-01', timestamp '2020-01-01' + id * interval '1 minute', "
-                "'completed', '/synthetic/' || id || '.ts' FROM streams"
+                "'completed', %s || '/' || id || '.ts' FROM streams",
+                (source_dir,),
             )
             conn.exec_driver_sql(
                 "INSERT INTO recording_processing_state "
@@ -77,13 +91,13 @@ def test_history_catalog_work_does_not_scale_with_page_size():
                 try:
                     with Session(conn) as session:
                         if limit == 1:
-                            rows = [get_latest_recording(session)["recording"]]
+                            rows = [get_latest_recording(session, str(tmp_path))["recording"]]
                         else:
-                            rows = get_recent_recordings(limit, session)["recordings"]
+                            rows = get_recent_recordings(limit, session, str(tmp_path))["recordings"]
                 finally:
                     event.remove(conn, "before_cursor_execute", capture)
                 assert [(r["id"], r["file_path"]) for r in rows] == [
-                    (i, f"/synthetic/{i}.mp4")
+                    (i, f"{published_dir}/{i}.mp4")
                     for i in range(CATALOG_SIZE, CATALOG_SIZE - limit, -1)
                 ]
                 ((sql, params),) = statements

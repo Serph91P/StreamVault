@@ -6,11 +6,13 @@ Provides endpoints for recordings management and querying.
 
 import logging
 from pathlib import Path
+from typing import Annotated
 
-from fastapi import APIRouter, HTTPException, Depends, Query
-from sqlalchemy import and_, case, func, or_, select
+from fastapi import APIRouter, HTTPException, Depends, Query, Request
+from sqlalchemy import String, and_, case, func, or_, select
 from sqlalchemy.orm import Session, aliased, contains_eager
 
+from app.bootstrap.settings import resolve_app_settings
 from app.database import SessionLocal
 from app.dependencies import get_db, require_scopes
 from app.models import Recording, RecordingProcessingState, Streamer, Stream
@@ -27,8 +29,37 @@ def get_recording_service():
     return get_recording_manager()
 
 
+def _recording_directory(request: Request) -> str:
+    return resolve_app_settings(request.app).RECORDING_DIRECTORY
+
+
+def _matches_canonical_publication(
+    source: Path, publication: str, recording_directory: str
+) -> bool:
+    # Remux resolves the directory, but never accepts a symlink as the TS.
+    # Resolve only the parent: successful cleanup may have removed the TS.
+    root = Path(recording_directory)
+    try:
+        canonical_root = root.resolve(strict=True)
+        if not (
+            source.is_relative_to(root.absolute())
+            or source.is_relative_to(canonical_root)
+        ):
+            return False
+        parent = source.parent.resolve(strict=True)
+        target = parent / source.with_suffix(".mp4").name
+        return (
+            parent.is_relative_to(canonical_root)
+            and str(target) == publication
+            and not source.is_symlink()
+            and target.is_file(follow_symlinks=False)
+        )
+    except OSError, ValueError:
+        return False
+
+
 def _read_recording_history(
-    db: Session, limit: int
+    db: Session, limit: int, recording_directory: str | None
 ) -> list[dict[str, str | int | float | None]]:
     state = RecordingProcessingState
     page = (
@@ -58,11 +89,23 @@ def _read_recording_history(
     # Keep page-key membership as a filter, not a semi-join that can put a
     # full catalog scan inside a loop over the page's keys (PostgreSQL 19).
     other_capture = aliased(Recording)
+    publication_path = candidates.c.recording_path
+    canonical_source = case(
+        (
+            publication_path.endswith(".mp4"),
+            func.substr(
+                publication_path, 1, func.length(publication_path) - 4, type_=String
+            )
+            + ".ts",
+        )
+    )
     capture_claims = (
         select(other_capture.path, func.count().label("claims"))
         .where(
             other_capture.path.in_(
-                select(candidates.c.path).union_all(select(candidates.c.recording_path))
+                select(candidates.c.path).union_all(
+                    select(candidates.c.recording_path), select(canonical_source)
+                )
             ).is_(True)
         )
         .group_by(other_capture.path)
@@ -102,16 +145,32 @@ def _read_recording_history(
             candidates.c.recording_path,
         )
     )
+    # With a directory alias a sibling could name the same source differently.
+    # If ownership cannot be proved from this snapshot, keep the capture path.
+    unambiguous_alias = case(
+        (
+            canonical_source != candidates.c.path,
+            and_(
+                ~canonical_source.in_(select(capture_claims.c.path)),
+                ~select(other_capture.id)
+                .where(
+                    other_capture.stream_id == candidates.c.stream_id,
+                    other_capture.id != candidates.c.id,
+                )
+                .exists(),
+            ),
+        )
+    )
     history_recording = aliased(Recording, page)
     statement = (
-        select(history_recording, published_path)
+        select(history_recording, published_path, unambiguous_alias)
         .outerjoin(history_recording.stream)
         .options(contains_eager(history_recording.stream).joinedload(Stream.streamer))
         .outerjoin(candidates, candidates.c.id == history_recording.id)
         .order_by(history_recording.end_time.desc(), history_recording.id.desc())
     )
     results = []
-    for recording, publication in db.execute(statement):
+    for recording, publication, alias_allowed in db.execute(statement):
         stream = recording.stream
         streamer = stream.streamer if stream else None
         file_path = recording.path
@@ -123,7 +182,16 @@ def _read_recording_history(
                 and str(source) == file_path
                 and ".." not in source.parts
                 and source.suffix == ".ts"
-                and publication == str(source.with_suffix(".mp4"))
+                and (
+                    publication == str(source.with_suffix(".mp4"))
+                    or (
+                        alias_allowed
+                        and recording_directory is not None
+                        and _matches_canonical_publication(
+                            source, publication, recording_directory
+                        )
+                    )
+                )
             ):
                 file_path = publication
         result: dict[str, str | int | float | None] = {
@@ -144,10 +212,13 @@ def _read_recording_history(
 
 
 @router.get("/latest")
-def get_latest_recording(db: Session = Depends(get_db)):
+def get_latest_recording(
+    db: Session = Depends(get_db),
+    recording_directory: Annotated[str | None, Depends(_recording_directory)] = None,
+):
     """Get the most recent completed recording for performance optimization"""
     try:
-        recordings = _read_recording_history(db, 1)
+        recordings = _read_recording_history(db, 1, recording_directory)
         return {"recording": recordings[0] if recordings else None}
     except Exception as e:
         logger.error(f"Error getting latest recording: {e}")
@@ -156,11 +227,13 @@ def get_latest_recording(db: Session = Depends(get_db)):
 
 @router.get("/recent")
 def get_recent_recordings(
-    limit: int = Query(default=10, ge=1, le=50), db: Session = Depends(get_db)
+    limit: int = Query(default=10, ge=1, le=50),
+    db: Session = Depends(get_db),
+    recording_directory: Annotated[str | None, Depends(_recording_directory)] = None,
 ):
     """Get recent recordings for performance optimization"""
     try:
-        return {"recordings": _read_recording_history(db, limit)}
+        return {"recordings": _read_recording_history(db, limit, recording_directory)}
     except Exception as e:
         logger.error(f"Error getting recent recordings: {e}")
         raise HTTPException(status_code=500, detail="Failed to get recent recordings")
