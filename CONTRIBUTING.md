@@ -21,10 +21,10 @@ By participating in this project, you agree to maintain a respectful and inclusi
 
 ### Prerequisites
 
-- Python 3.12+
-- Node.js 18+
-- Docker and Docker Compose
-- Git
+- Python 3.14.x and [uv](https://docs.astral.sh/uv/getting-started/installation/) for the backend. The Python lockfile targets 3.14 only.
+- Node.js 24.24.0 or a newer 24.x release, with npm, for the frontend (matching CI's `^24.24.0`).
+- Git.
+- FFmpeg on `PATH` for recording, playback, and media tests. Docker and Docker Compose are only needed for container-based workflows.
 
 ### Fork and Clone
 
@@ -39,61 +39,70 @@ cd StreamVault
 
 ### Backend Setup
 
-1. **Create a virtual environment**:
-```bash
-python -m venv venv
-source venv/bin/activate  # On Windows: venv\Scripts\activate
-```
+Run the backend commands from the repository root. The examples use Bash on Linux or macOS.
 
-2. **Install dependencies**:
-```bash
-pip install -r requirements.txt
-```
-
-3. **Set up environment variables**:
-```bash
-cp .env.example .env
-# Edit .env with your configuration
-```
-
-4. **Start database**:
-```bash
-docker-compose up -d db
-```
-
-5. **Run migrations** from the repository root. Set `DATABASE_URL` in the
-   environment or in `.env` to the intended development PostgreSQL database,
-   including its database name. The command modifies that database; back up
-   any data you need to keep before running it.
+1. **Install locked dependencies** (including the development and test groups):
    ```bash
-   python -m app.migrations_init
+   uv sync --locked --all-groups --python 3.14
    ```
-   This runs the application's legacy and Alembic migrations. A successful
-   run can be repeated; missing or invalid configuration and migration failures
-   exit nonzero without printing connection details. CI checks the CLI on a
-   dedicated disposable database, separate from the two databases used by the
-   scoped migration check.
+
+2. **Activate the environment** in each backend shell:
+   ```bash
+   source "${UV_PROJECT_ENVIRONMENT:-.venv}/bin/activate"
+   ```
+   `uv` uses `.venv` by default. If you set `UV_PROJECT_ENVIRONMENT` before
+   syncing, use an absolute path to a virtual environment dedicated to this checkout.
+   You can run the [backend smoke test](#backend-smoke-test) now, before configuring the app.
+
+3. **Prepare a development database** on a dedicated, non-production PostgreSQL
+   instance already reachable from the host running Python. Use the PostgreSQL
+   major version of the image pinned at `services.db.image` in this checkout's
+   [development Compose file](docker/docker-compose.dev.yml).
+   Create a database and give the development
+   role permission to create and modify its schema. Do not use shared or production data.
+
+   `db` in `docker/docker-compose.dev.yml` is reachable as `db:5432` on the Compose
+   network, but has no published host port. It is not the database endpoint for
+   host Python; do not add a port mapping for this setup. There is no root Compose file.
+
+4. **Configure the app**: copy `.env.example` to `.env` if you do not already have
+   one, and edit it for local development. Set `DATABASE_URL` to the host-reachable
+   development database, including its database name, and ensure the shell does
+   not export a conflicting `DATABASE_URL`. The sample's `POSTGRES_*` variables do
+   not identify a host endpoint. Set `ENVIRONMENT=development` and `BASE_URL` to
+   `http://127.0.0.1:8000` for the server below. Replace the sample Twitch
+   credentials with your development app's `TWITCH_APP_ID` and `TWITCH_APP_SECRET`;
+   both settings are required. Set `RECORDING_DIRECTORY` and `ARTWORK_BASE_PATH`
+   to absolute local paths writable by the user running Python. Before starting
+   the server in step 6, set `LOGS_BASE_DIR` to a writable local directory (for
+   example, `LOGS_BASE_DIR=./logs` when running from the repository root) so the
+   app does not fall back to `/app/logs`. Never commit `.env`.
+
+5. **Run migrations**:
+```bash
+python -m app.migrations_init
+```
 
 6. **Start development server**:
 ```bash
-uvicorn app.main:app --reload --host 0.0.0.0 --port 8000
+python -m uvicorn app.main:app --reload --host 127.0.0.1 --port 8000
 ```
 
 ### Frontend Setup
 
-1. **Navigate to frontend directory**:
+1. **Navigate to the frontend directory** from the repository root in a separate terminal:
 ```bash
 cd app/frontend
 ```
 
-2. **Install dependencies**:
+2. **Install from the lockfile**:
 ```bash
-npm install
+npm ci
 ```
 
-3. **Start development server**:
+3. **Start the frontend with mock data** for UI work without a running backend:
 ```bash
-npm run dev
+npm run dev:mock
 ```
 
 ## Making Changes
@@ -199,39 +208,68 @@ npm run lint
 
 ## Testing
 
-### Backend Tests
+### Backend Smoke Test
+
+Run from the repository root with the backend environment activated. Use a clean
+shell and a checkout without an app `.env` or exported app settings. This test
+uses temporary SQLite databases and needs no running app, PostgreSQL, or Twitch
+credentials.
 
 ```bash
-# Run all tests
-pytest
-
-# Run with coverage
-pytest --cov=app
-
-# Run specific test file
-pytest tests/test_recording_service.py
+python -m pytest -q tests/test_migration_foundation.py
 ```
+
+For broader local coverage, use `python -m pytest tests/ --cov=app` in the same
+clean environment with FFmpeg on `PATH`. This is not a substitute for the opt-in PostgreSQL checks.
+
+### Optional PostgreSQL Tests
+
+For each run, use a freshly created, empty, disposable PostgreSQL database that
+you own, never the development database or an existing deployment. The recording
+contract tests create and drop tables. Give the database a name starting with
+`streamvault_test_` and connect as its owner, a dedicated role with exactly the
+same name as the database.
+
+Use a clean shell and a checkout without an app `.env` or exported app settings.
+Set `STREAMVAULT_POSTGRES_TEST_URL` to the test database's SQLAlchemy
+`postgresql+psycopg://` URL, including its database name, with a literal loopback
+IP (`127.0.0.1` or `[::1]` in the URL) and no query options. Set
+`STREAMVAULT_POSTGRES_TEST_DISPOSABLE` to the exact database name to explicitly
+confirm it is your empty disposable database. Neither setting belongs in your
+development `.env`. Run from the repository root with the backend environment
+activated:
+
+```bash
+STREAMVAULT_POSTGRES_TEST_URL="${STREAMVAULT_POSTGRES_TEST_URL:?Set the disposable PostgreSQL test URL first}" \
+STREAMVAULT_POSTGRES_TEST_DISPOSABLE="${STREAMVAULT_POSTGRES_TEST_DISPOSABLE:?Confirm the exact disposable PostgreSQL database name first}" \
+  python -m pytest -q tests/test_recording_postgres_contract.py
+```
+
+The command does not start pytest unless both settings are non-empty. If pytest
+collects the recording contract tests directly without the URL, their fixture
+skips them; a skip is not PostgreSQL coverage. The
+[Tests workflow](.github/workflows/test.yml) separately runs Docker integration
+checks with a built application image and fresh PostgreSQL.
 
 ### Frontend Tests
 
+From the repository root, enter `app/frontend`. After `npm ci`, run the focused
+unit test:
+
 ```bash
 cd app/frontend
-
-# Run unit tests
-npm run test:unit
-
-# Run e2e tests
-npm run test:e2e
+npm run test:unit -- tests/unit/adminCleanup.spec.ts
 ```
 
-### Integration Tests
+Run `npm run test:unit` without a file argument for the full frontend unit suite.
+
+The browser suite is optional. From `app/frontend`, install the Playwright
+browsers and their system dependencies first; the default suite builds and
+serves a mock-data frontend on loopback.
 
 ```bash
-# Start test environment
-docker-compose -f docker-compose.test.yml up -d
-
-# Run integration tests
-pytest tests/integration/
+npx playwright install --with-deps
+npm run test:e2e
 ```
 
 ## Documentation
