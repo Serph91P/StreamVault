@@ -243,6 +243,63 @@ def _wheel_version(wheel: Path) -> str:
     raise AssertionError("wheel metadata did not contain a version")
 
 
+@pytest.mark.parametrize(
+    ("tag", "tagged", "following"),
+    [
+        ("v2.28.539-auto-dev", "2.28.539.dev0", "2.28.539.dev1"),
+        ("v2.28.540-auto-dev", "2.28.540.dev0", "2.28.540.dev1"),
+        ("v2.29.0rc1", "2.29.0rc1", "2.29.0rc1.post1.dev1"),
+    ],
+)
+def test_wheel_version_from_git_tag_and_following_commit(
+    tmp_path: Path, tag: str, tagged: str, following: str
+) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    shutil.copy2(PYPROJECT, repo / PYPROJECT.name)
+    if (setup := ROOT / "setup.py").is_file():
+        shutil.copy2(setup, repo / setup.name)
+    (repo / "README.md").write_text("Packaging test fixture\n", encoding="utf-8")
+
+    def git(*args: str) -> None:
+        subprocess.run(
+            [
+                "git",
+                "-c",
+                "user.name=Packaging Test",
+                "-c",
+                "user.email=test@example.com",
+                *args,
+            ],
+            cwd=repo,
+            check=True,
+            capture_output=True,
+        )
+
+    def build_and_check(label: str, expected: str) -> None:
+        output = tmp_path / label
+        built = subprocess.run(
+            ["uv", "build", "--wheel", "--out-dir", str(output)],
+            cwd=repo,
+            capture_output=True,
+            text=True,
+        )
+        assert built.returncode == 0, built.stderr
+        (wheel,) = output.glob("streamvault-*.whl")
+        assert _wheel_version(wheel) == expected
+
+    git("init", "--quiet", "--template=")
+    git("add", ".")
+    git("commit", "--no-gpg-sign", "-m", "Package source")
+    git("tag", "--no-sign", "v2.28.0")
+    build_and_check("stable", "2.28.0")
+    git("commit", "--no-gpg-sign", "--allow-empty", "-m", "Tagged commit")
+    git("tag", "--no-sign", tag)
+    build_and_check("tagged", tagged)
+    git("commit", "--no-gpg-sign", "--allow-empty", "-m", "Following commit")
+    build_and_check("following", following)
+
+
 def test_reinstalled_project_metadata_matches_same_head_wheel(tmp_path: Path) -> None:
     subprocess.run(
         [
