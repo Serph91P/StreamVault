@@ -3,8 +3,17 @@ from __future__ import annotations
 import logging
 
 import asyncio
-from typing import Dict, Callable, Awaitable, Any, Optional, TYPE_CHECKING
-from datetime import datetime
+from typing import (
+    Dict,
+    Callable,
+    Awaitable,
+    Any,
+    Literal,
+    Optional,
+    TYPE_CHECKING,
+    TypedDict,
+    cast,
+)
 from cachetools import TTLCache
 
 from app.database import SessionLocal
@@ -26,6 +35,7 @@ from app.services.communication.websocket_manager import ConnectionManager
 from app.services.notification_service import NotificationService
 from app.services.recording.config_manager import ConfigManager
 from app.services.api.twitch_api import (
+    EventSubSnapshot,
     TwitchAPIService,
     twitch_api as default_twitch_api,
 )
@@ -35,8 +45,17 @@ from app.models import (
 )
 from app.config.settings import Settings, settings as app_settings
 from app.config.constants import CACHE_CONFIG, ASYNC_DELAYS
+from app.utils.retry_decorator import NonRetryableError
 
 logger = logging.getLogger("streamvault")
+EVENTSUB_DELETE_TIMEOUT = 60.0
+
+
+class EventSubDeletion(TypedDict):
+    success: bool
+    results: list[dict[str, str]]
+    remaining: list[str] | None
+
 
 if TYPE_CHECKING:
     from app.services.recording.recording_manager import RecordingManager
@@ -82,8 +101,10 @@ class EventHandlerRegistry:
         self.twitch_api = twitch_api or default_twitch_api
 
         self.eventsub: dict[str, str | None] | None = None
-        # TTLCache for event deduplication (prevents memory leaks with automatic expiration)
-        self._processed_events: TTLCache[str, datetime] = TTLCache(
+        # A running delivery belongs to its callback until the handler has drained.
+        # Only successful deliveries may expire or be evicted.
+        self._pending_events: set[str] = set()
+        self._processed_events: TTLCache[str, None] = TTLCache(
             maxsize=CACHE_CONFIG.DEFAULT_CACHE_SIZE,
             ttl=CACHE_CONFIG.EVENT_DEDUPLICATION_TTL,
         )
@@ -133,76 +154,53 @@ class EventHandlerRegistry:
     async def verify_subscription(
         self, subscription_id: str, max_attempts: int = 10
     ) -> bool:
-        await self.get_access_token()
-        for _ in range(max_attempts):
-            try:
-                payload = await self.list_subscriptions()
-                values = payload.get("data", [])
-                if isinstance(values, list):
-                    for sub in values:
-                        if (
-                            isinstance(sub, dict)
-                            and sub.get("id") == subscription_id
-                            and sub.get("status") == "enabled"
-                        ):
-                            return True
-            except Exception as exc:
-                logger.error("EventSub verification failed (%s)", type(exc).__name__)
-            await asyncio.sleep(ASYNC_DELAYS.HANDLER_REGISTRY_RETRY)
+        for attempt in range(max_attempts):
+            snapshot = await self.list_subscriptions()
+            if any(
+                sub["id"] == subscription_id and sub.get("status") == "enabled"
+                for sub in snapshot["data"]
+            ):
+                return True
+            if attempt + 1 < max_attempts:
+                await asyncio.sleep(ASYNC_DELAYS.HANDLER_REGISTRY_RETRY)
         return False
 
-    def is_duplicate_message(
+    def claim_message(
         self,
         message_id: Optional[str],
         event_type: Optional[str],
         broadcaster_id: Optional[str],
-    ) -> bool:
-        """Deduplicate EventSub deliveries by Twitch message id.
-
-        Twitch retries notifications that are not acknowledged with a 2xx in
-        time; every retry reuses the same Twitch-Eventsub-Message-Id header.
-        Must be called from the webhook endpoint BEFORE dispatching to a
-        handler (handlers only receive the flat event payload, which does not
-        contain the message id).
-        """
-        try:
-            if not message_id:
-                return False
-
-            event_fingerprint = f"{message_id}:{event_type}:{broadcaster_id}"
-
-            # TTLCache automatically handles expiration - no manual cleanup needed!
-            if event_fingerprint in self._processed_events:
-                logger.info(
-                    f"Ignoring duplicate EventSub delivery: {event_type} for "
-                    f"broadcaster {broadcaster_id} (message_id={message_id})"
-                )
-                return True
-
-            self._processed_events[event_fingerprint] = datetime.now()
-            return False
-
-        except Exception as e:
-            logger.error(f"Error checking for duplicate event: {e}", exc_info=True)
-            return False
-
-    def forget_message(
-        self,
-        message_id: Optional[str],
-        event_type: Optional[str],
-        broadcaster_id: Optional[str],
-    ) -> None:
-        """Remove a delivery fingerprint so a Twitch retry can be reprocessed.
-
-        Called when handling failed (timeout/exception) and we return a non-2xx
-        status: the retry must not be swallowed by the dedup cache.
-        """
-        try:
-            self._processed_events.pop(
-                f"{message_id}:{event_type}:{broadcaster_id}", None
+    ) -> Literal["claimed", "pending", "processed"]:
+        """Check and reserve a delivery without yielding to another callback."""
+        if not message_id:
+            return "claimed"
+        event_fingerprint = f"{message_id}:{event_type}:{broadcaster_id}"
+        if event_fingerprint in self._pending_events:
+            return "pending"
+        if event_fingerprint in self._processed_events:
+            logger.info(
+                f"Ignoring duplicate EventSub delivery: {event_type} for "
+                f"broadcaster {broadcaster_id} (message_id={message_id})"
             )
-        except Exception as e:
-            logger.error(f"Error forgetting event fingerprint: {e}", exc_info=True)
+            return "processed"
+        self._pending_events.add(event_fingerprint)
+        return "claimed"
+
+    def finish_message(
+        self,
+        message_id: Optional[str],
+        event_type: Optional[str],
+        broadcaster_id: Optional[str],
+        *,
+        succeeded: bool,
+    ) -> None:
+        """Release the owner's claim; acknowledge future duplicates only on success."""
+        if not message_id:
+            return
+        event_fingerprint = f"{message_id}:{event_type}:{broadcaster_id}"
+        self._pending_events.discard(event_fingerprint)
+        if succeeded:
+            self._processed_events[event_fingerprint] = None
 
     async def _notify_stream(self, **kwargs: Any) -> None:
         try:
@@ -472,93 +470,118 @@ class EventHandlerRegistry:
             logger.error("Error handling stream update (%s)", type(error).__name__)
             raise
 
-    async def list_subscriptions(self) -> dict[str, object]:
-        return await self.twitch_api.list_eventsub_subscriptions()
+    async def list_subscriptions(
+        self, *, user_id: str | None = None
+    ) -> EventSubSnapshot:
+        return await self.twitch_api.list_eventsub_subscriptions(user_id=user_id)
+
+    async def _subscription_ids(
+        self,
+        user_id: str | None,
+        subscription_id: str | None,
+        *,
+        confirm_absence_of: list[str] | None = None,
+    ) -> list[str]:
+        snapshot = await self.twitch_api.list_eventsub_subscriptions(
+            user_id=user_id, confirm_absence_of=confirm_absence_of
+        )
+        ids = []
+        for row in snapshot["data"]:
+            identity = cast(str, row["id"])  # Validated by the adapter.
+            if subscription_id is not None and identity != subscription_id:
+                continue
+            if user_id is not None:
+                condition = row.get("condition")
+                if not isinstance(condition, dict):
+                    raise ValueError("Invalid EventSub subscription condition")
+                if condition.get("broadcaster_user_id") != user_id:
+                    continue
+            ids.append(identity)
+        return ids
+
+    async def _delete_subscriptions(
+        self, *, user_id: str | None = None, subscription_id: str | None = None
+    ) -> EventSubDeletion:
+        ids = await self._subscription_ids(user_id, subscription_id)
+        results: list[dict[str, str]] = []
+        if not ids:
+            return {"success": True, "results": results, "remaining": []}
+
+        try:
+            async with asyncio.timeout(EVENTSUB_DELETE_TIMEOUT):
+                for identity in ids:
+                    result = {"id": identity, "status": "failed"}
+                    try:
+                        status = await self.twitch_api.delete_eventsub_subscription(
+                            identity
+                        )
+                    except (OSError, NonRetryableError):
+                        result["error"] = "DELETE outcome unknown"
+                    else:
+                        if status == 204:
+                            result["status"] = "deleted"
+                        else:
+                            result["error"] = f"Status code: {status}"
+                    results.append(result)
+        except TimeoutError:
+            # The in-flight request may have applied; don't retry any mutation.
+            results.extend(
+                {
+                    "id": identity,
+                    "status": "failed",
+                    "error": "DELETE time budget exceeded",
+                }
+                for identity in ids[len(results) :]
+            )
+
+        try:
+            remaining = await self._subscription_ids(
+                user_id,
+                subscription_id,
+                confirm_absence_of=[
+                    row["id"] for row in results if row["status"] == "deleted"
+                ],
+            )
+        except (OSError, NonRetryableError, ValueError) as error:
+            logger.warning(
+                "EventSub deletion readback failed (%s)", type(error).__name__
+            )
+            remaining = None
+
+        remaining_ids = set(remaining or ())
+        for result in results:
+            if result["status"] == "deleted":
+                if remaining is None:
+                    result.update(
+                        status="failed", error="Deletion could not be verified"
+                    )
+                elif result["id"] in remaining_ids:
+                    result.update(status="failed", error="Subscription still present")
+        return {
+            "success": remaining == []
+            and all(row["status"] == "deleted" for row in results),
+            "results": results,
+            "remaining": remaining,
+        }
 
     async def delete_subscription(self, subscription_id: str) -> dict[str, str]:
-        status = await self.twitch_api.delete_eventsub_subscription(subscription_id)
-        if status == 204:
-            return {"id": subscription_id, "status": "deleted"}
+        outcome = await self._delete_subscriptions(subscription_id=subscription_id)
+        if outcome["results"]:
+            return outcome["results"][0]
         return {
             "id": subscription_id,
             "status": "failed",
-            "error": f"Status code: {status}",
+            "error": "Subscription not found",
         }
 
     async def unsubscribe_from_events(self, twitch_id: str) -> None:
         """Unsubscribe from all EventSub events for a specific streamer"""
-        try:
-            # Get all subscriptions
-            subscriptions = await self.list_subscriptions()
+        outcome = await self._delete_subscriptions(user_id=twitch_id)
+        if not outcome["success"]:
+            raise RuntimeError("EventSub unsubscribe incomplete or unconfirmed")
 
-            if not subscriptions or "data" not in subscriptions:
-                logger.warning(
-                    f"No subscriptions found to unsubscribe from for twitch_id: {twitch_id}"
-                )
-                return
-
-            # Find and delete subscriptions for this broadcaster
-            deleted_count = 0
-            values = subscriptions["data"]
-            if not isinstance(values, list):
-                raise ValueError("Invalid EventSub subscription data")
-            for sub in values:
-                if not isinstance(sub, dict):
-                    raise ValueError("Invalid EventSub subscription row")
-                subscription_id = sub.get("id")
-                condition = sub.get("condition", {})
-                if not isinstance(subscription_id, str) or not isinstance(
-                    condition, dict
-                ):
-                    raise ValueError("Invalid EventSub subscription identity")
-                if condition.get("broadcaster_user_id") == twitch_id:
-                    try:
-                        await self.delete_subscription(subscription_id)
-                        deleted_count += 1
-                        logger.info(
-                            f"Deleted subscription {sub['id']} ({sub.get('type')}) for {twitch_id}"
-                        )
-                    except Exception as e:
-                        logger.error(f"Failed to delete subscription {sub['id']}: {e}")
-
-            if deleted_count > 0:
-                logger.info(
-                    f"Unsubscribed from {deleted_count} events for twitch_id: {twitch_id}"
-                )
-            else:
-                logger.warning(f"No subscriptions found for twitch_id: {twitch_id}")
-
-        except Exception as e:
-            logger.error(
-                f"Error unsubscribing from events for {twitch_id}: {e}", exc_info=True
-            )
-            raise
-
-    async def delete_all_subscriptions(self) -> dict[str, object]:
-        subs = await self.list_subscriptions()
-        results = []
-
-        values = subs.get("data", [])
-        if not isinstance(values, list):
-            raise ValueError("Invalid EventSub subscription data")
-        for sub in values:
-            if not isinstance(sub, dict) or not isinstance(sub.get("id"), str):
-                raise ValueError("Invalid EventSub subscription identity")
-            subscription_id = sub["id"]
-            try:
-                result = await self.delete_subscription(subscription_id)
-                results.append(result)
-            except Exception as e:
-                logger.error(f"Failed to delete subscription {sub['id']}: {e}")
-                results.append(
-                    {
-                        "id": sub["id"],
-                        "status": "failed",
-                        "error": "Failed to delete subscription",
-                    }
-                )
-
-        return {"success": True, "results": results}
+    async def delete_all_subscriptions(self) -> EventSubDeletion:
+        return await self._delete_subscriptions()
 
     async def get_user_info(self, user_id: str) -> Optional[Dict[str, Any]]:
         """Get user info from Twitch API including profile image"""

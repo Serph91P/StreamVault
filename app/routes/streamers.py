@@ -316,44 +316,15 @@ async def delete_all_subscriptions(
 ):
     """Delete all EventSub subscriptions"""
     try:
-        logger.debug("Attempting to delete all subscriptions")
-
-        # Get all existing subscriptions
-        existing_subs = await event_registry.list_subscriptions()
-        logger.debug(
-            f"Found {len(existing_subs.get('data', []))} subscriptions to delete"
-        )
-
-        # Delete each subscription
-        results = []
-        for sub in existing_subs.get("data", []):
-            try:
-                await event_registry.delete_subscription(sub["id"])
-                logger.info(f"Deleted subscription {sub['id']}")
-                results.append({"id": sub["id"], "status": "deleted"})
-            except Exception as sub_error:
-                logger.error(
-                    f"Failed to delete subscription {sub['id']}: {sub_error}",
-                    exc_info=True,
-                )
-                results.append(
-                    {
-                        "id": sub["id"],  # FIXED: closed the string literal properly
-                        "status": "failed",
-                        "error": str(sub_error),
-                    }
-                )
-
-        # Summary of results
+        outcome = await event_registry.delete_all_subscriptions()
+        results = outcome["results"]
+        deleted = sum(row["status"] == "deleted" for row in results)
         return {
-            "success": True,
+            "success": outcome["success"],
             "deleted_subscriptions": results,
-            "total_deleted": len(
-                [res for res in results if res.get("status") == "deleted"]
-            ),
-            "total_failed": len(
-                [res for res in results if res.get("status") == "failed"]
-            ),
+            "total_deleted": deleted,
+            "total_failed": len(results) - deleted,
+            "remaining": outcome["remaining"],
         }
 
     except Exception as e:
@@ -630,7 +601,6 @@ async def delete_streamer(
     streamer_id: int,
     delete_recordings: bool = False,
     streamer_service: StreamerService = Depends(get_streamer_service),
-    event_registry: EventHandlerRegistry = Depends(get_event_registry),
     db: Session = Depends(get_db),
 ):
     """
@@ -646,7 +616,6 @@ async def delete_streamer(
         if not streamer:
             raise HTTPException(status_code=404, detail="Streamer not found")
 
-        twitch_id = streamer.twitch_id
         streamer_username = streamer.username
 
         # If user wants to delete recordings too, collect and delete files first
@@ -807,20 +776,7 @@ async def delete_streamer(
                 )
                 # Continue with deletion even if file deletion fails
 
-        # Delete EventSub subscriptions
-        try:
-            subscriptions = await event_registry.list_subscriptions()
-            if subscriptions and "data" in subscriptions:
-                for sub in subscriptions["data"]:
-                    if sub.get("condition", {}).get("broadcaster_user_id") == twitch_id:
-                        await event_registry.delete_subscription(sub["id"])
-                        logger.info(
-                            f"Deleted subscription {sub['id']} for streamer {twitch_id}"
-                        )
-        except Exception as e:
-            logger.error(f"Error deleting subscriptions for streamer: {e}")
-
-        # Delete streamer from database (this cascades to streams, recordings, etc.)
+        # The service owns EventSub cleanup and the cascading database deletion.
         deleted = await streamer_service.delete_streamer(streamer_id)
 
         if not deleted:
@@ -1150,26 +1106,19 @@ async def list_subscriptions(
     try:
         subscriptions = await event_registry.list_subscriptions()
 
-        # Transform the data for better readability
-        if subscriptions and "data" in subscriptions:
-            formatted_subs = []
-            for sub in subscriptions["data"]:
-                formatted_subs.append(
-                    {
-                        "id": sub["id"],
-                        "type": sub["type"],
-                        "status": sub["status"],
-                        "created_at": sub.get("created_at", ""),
-                        "condition": sub.get("condition", {}),
-                    }
-                )
-
-            return {
-                "total": subscriptions.get("total", 0),
-                "subscriptions": formatted_subs,
-            }
-
-        return {"total": 0, "subscriptions": []}
+        return {
+            "total": subscriptions["total"],
+            "subscriptions": [
+                {
+                    "id": sub["id"],
+                    "type": sub["type"],
+                    "status": sub["status"],
+                    "created_at": sub.get("created_at", ""),
+                    "condition": sub.get("condition", {}),
+                }
+                for sub in subscriptions["data"]
+            ],
+        }
 
     except Exception as e:
         logger.error(f"Error listing subscriptions: {e}", exc_info=True)
@@ -1185,11 +1134,15 @@ async def delete_subscription(
 ):
     """Delete a specific EventSub subscription"""
     try:
-        await event_registry.delete_subscription(subscription_id)
-        return {"success": True, "message": f"Subscription {subscription_id} deleted"}
+        result = await event_registry.delete_subscription(subscription_id)
     except Exception as e:
         logger.error(f"Error deleting subscription: {e}", exc_info=True)
         raise HTTPException(status_code=500, detail="Internal server error")
+    if result["status"] != "deleted":
+        raise HTTPException(
+            status_code=500, detail="Failed to confirm subscription deletion"
+        )
+    return {"success": True, "message": f"Subscription {subscription_id} deleted"}
 
 
 @router.get("/{streamer_id}/streams", response_model=dict)
