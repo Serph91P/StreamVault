@@ -147,7 +147,7 @@ def test_bridge_stamps_complete_legacy_history_without_touching_application_data
             connection.execute(
                 text("SELECT version_num FROM alembic_version")
             ).scalar_one()
-            == "20261228_recording_history"
+            == "20261229_redundant_lookups"
         )
 
     # Immediate restart is a no-op and preserves both identity and data.
@@ -218,4 +218,4 @@ def test_documented_historical_alias_is_accepted(bridge_engine):
         revision = connection.execute(
             text("SELECT version_num FROM alembic_version")
         ).scalar_one()
-    assert revision == "20261228_recording_history"
+    assert revision == "20261229_redundant_lookups"
