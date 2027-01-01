@@ -1,5 +1,7 @@
+import asyncio
 import os
 import shutil
+import signal
 import sys
 import threading
 from types import SimpleNamespace
@@ -49,14 +51,15 @@ async def test_configured_lifespan_migrates_and_disposes_only_its_database_off_l
 
     class FailedMigrations:
         @staticmethod
-        def run_safe_migrations():
+        def run_safe_migrations(*, should_stop):
+            assert not should_stop()
             return migration_success
 
     def bind(engine):
         bound_calls.append((engine, threading.get_ident()))
         return FailedMigrations
 
-    def forbidden_default():
+    def forbidden_default(**_):
         raise AssertionError("Configured application used process-default migrations")
 
     def forbidden_default_keys():
@@ -137,13 +140,276 @@ async def test_lifespan_fails_startup_when_database_migrations_fail(monkeypatch)
     monkeypatch.setattr(
         MigrationService,
         "run_safe_migrations",
-        staticmethod(lambda: False),
+        staticmethod(lambda **_: False),
     )
 
     with pytest.raises(
         RuntimeError, match="Database migrations did not complete successfully"
     ):
         await lifespan(None).__aenter__()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("termination", ["SIGTERM", "cancellation"])
+async def test_stop_during_migration_prevents_next_startup_phase(
+    monkeypatch, termination
+):
+    from fastapi import FastAPI
+
+    from app import lifespan as module
+    from app.bootstrap import storage
+    from app.services.system import persistent_key_service
+    from app.services.system.migration_service import MigrationService
+
+    loop = asyncio.get_running_loop()
+    entered = asyncio.Event()
+    release = threading.Event()
+    signals = []
+    shutdown = []
+
+    def migrations(*, should_stop=lambda: False):
+        loop.call_soon_threadsafe(entered.set)
+        if termination == "SIGTERM":
+            assert release.wait(5), "test did not release its migration worker"
+        else:
+            # Keep the worker active until cancellation reaches the callback;
+            # time bounds are test guards, not the condition for success.
+            for _ in range(500):
+                if should_stop():
+                    break
+                release.wait(0.01)
+            else:
+                pytest.fail("cancellation never reached the migration worker")
+        shutdown.append("worker-finished")
+        return True
+
+    def bootstrap_keys():
+        pytest.fail("a startup stopped during migrations must not bootstrap keys")
+
+    async def dispose():
+        shutdown.append("disposed")
+
+    def server_term(signum, _frame):
+        signals.append(signum)
+
+    monkeypatch.setattr(MigrationService, "run_safe_migrations", migrations)
+    monkeypatch.setattr(storage, "prepare_storage_directories", lambda _: None)
+    monkeypatch.setattr(
+        persistent_key_service, "bootstrap_persistent_keys", bootstrap_keys
+    )
+    monkeypatch.setattr(module, "database_lifecycle", SimpleNamespace(adispose=dispose))
+    application = FastAPI()
+
+    async def startup():
+        async with module.lifespan(application):
+            pytest.fail("a signalled startup must not reach ready")
+
+    original = signal.signal(signal.SIGTERM, server_term)
+    try:
+        task = asyncio.create_task(startup())
+        try:
+            await asyncio.wait_for(entered.wait(), 5)
+            if termination == "SIGTERM":
+                signal.raise_signal(signal.SIGTERM)
+                release.set()
+                with pytest.raises(RuntimeError, match="Startup interrupted"):
+                    await task
+            else:
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+        finally:
+            release.set()
+            if not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+        assert signal.getsignal(signal.SIGTERM) is server_term
+    finally:
+        signal.signal(signal.SIGTERM, original)
+
+    assert signals == ([signal.SIGTERM] if termination == "SIGTERM" else [])
+    assert shutdown == ["worker-finished", "disposed"]
+    assert application.state.startup_phases == []
+    assert not application.state.startup_complete
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("first_to_finish", [1, 0], ids=["nested", "overlap"])
+@pytest.mark.parametrize("replace_handler", [False, True], ids=["server", "foreign"])
+async def test_two_startups_restore_server_handler_on_failure(
+    tmp_path, first_to_finish, replace_handler
+):
+    from fastapi import FastAPI
+    from sqlalchemy import event
+
+    from app.config.settings import get_settings
+    from app.database import DatabaseLifecycle
+    from app.lifespan import lifespan
+
+    class InjectedMigrationFailure(RuntimeError):
+        pass
+
+    loop = asyncio.get_running_loop()
+    entered = [asyncio.Event(), asyncio.Event()]
+    release = [threading.Event(), threading.Event()]
+    tasks = []
+    calls = []
+
+    def server_term(signum, _frame):
+        calls.append(signum)
+
+    def foreign_term(signum, _frame):
+        calls.append(signum)
+
+    async def start(idx):
+        app = FastAPI()
+        db = DatabaseLifecycle(f"sqlite:///{tmp_path / f'{idx}.sqlite'}")
+        app.state.legacy_default = False
+        app.state.database_lifecycle = db
+        app.state.settings = get_settings().model_copy(
+            update={"RECORDING_DIRECTORY": str(tmp_path / str(idx))}
+        )
+
+        @event.listens_for(db.sync_engine, "before_cursor_execute")
+        def gate(*_args):
+            loop.call_soon_threadsafe(entered[idx].set)
+            assert release[idx].wait(10), "gate not released"
+            raise InjectedMigrationFailure("injected during migration")
+
+        with pytest.raises(InjectedMigrationFailure):
+            async with lifespan(app):
+                pytest.fail("must never enter ready state")
+        assert not app.state.startup_complete
+        assert db._sync_engine is None
+
+    prior = signal.signal(signal.SIGTERM, server_term)
+    try:
+        for idx in (0, 1):
+            tasks.append(asyncio.create_task(start(idx)))
+            await asyncio.wait_for(entered[idx].wait(), 5)
+        if replace_handler:
+            signal.signal(signal.SIGTERM, foreign_term)
+        for idx in (first_to_finish, 1 - first_to_finish):
+            release[idx].set()
+            await tasks[idx]
+        assert calls == []
+        assert signal.getsignal(signal.SIGTERM) is (
+            foreign_term if replace_handler else server_term
+        )
+    finally:
+        for gate in release:
+            gate.set()
+        try:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        finally:
+            signal.signal(signal.SIGTERM, prior)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "first_exit",
+    [None, "cancelled", "failed"],
+    ids=["both-active", "cancelled", "failed"],
+)
+@pytest.mark.parametrize("replace_handler", [False, True], ids=["server", "foreign"])
+async def test_overlapping_startups_forward_sigterm_once_and_stop_active_migrations(
+    monkeypatch, tmp_path, first_exit, replace_handler
+):
+    from fastapi import FastAPI
+
+    from app.config.settings import get_settings
+    from app.database import DatabaseLifecycle
+    from app.lifespan import lifespan
+    from app.services.system.migration_service import (
+        MigrationService,
+        MigrationStartupInterrupted,
+    )
+
+    loop = asyncio.get_running_loop()
+    entered = [asyncio.Event(), asyncio.Event()]
+    release = [threading.Event(), threading.Event()]
+    apps = [FastAPI(), FastAPI()]
+    engines = {}
+    stops = {}
+    calls = []
+    tasks = []
+
+    for idx, app in enumerate(apps):
+        db = DatabaseLifecycle(f"sqlite:///{tmp_path / f'{idx}.sqlite'}")
+        app.state.legacy_default = False
+        app.state.database_lifecycle = db
+        app.state.settings = get_settings().model_copy(
+            update={"RECORDING_DIRECTORY": str(tmp_path / str(idx))}
+        )
+        engines[db.sync_engine] = idx
+
+    def for_engine(engine):
+        idx = engines[engine]
+
+        def migrate(*, should_stop):
+            stops[idx] = should_stop
+            loop.call_soon_threadsafe(entered[idx].set)
+            assert release[idx].wait(5), "gate not released"
+            if idx == 0 and first_exit == "failed":
+                raise RuntimeError("injected migration failure")
+            return True
+
+        return SimpleNamespace(run_safe_migrations=migrate)
+
+    def server_term(signum, _frame):
+        calls.append(("server", signum))
+
+    def foreign_term(signum, _frame):
+        calls.append(("foreign", signum))
+
+    async def start(app):
+        async with lifespan(app):
+            pytest.fail("stopped startup must not reach ready")
+
+    monkeypatch.setattr(MigrationService, "for_engine", staticmethod(for_engine))
+    prior = signal.signal(signal.SIGTERM, server_term)
+    try:
+        for idx, app in enumerate(apps):
+            tasks.append(asyncio.create_task(start(app)))
+            await asyncio.wait_for(entered[idx].wait(), 5)
+            if idx == 0 and replace_handler:
+                signal.signal(signal.SIGTERM, foreign_term)
+        assert not stops[0]() and not stops[1]()
+        if first_exit == "cancelled":
+            tasks[0].cancel()
+            release[0].set()
+            with pytest.raises(asyncio.CancelledError):
+                await tasks[0]
+            assert apps[0].state.database_lifecycle._sync_engine is None
+            assert stops[0]() and not stops[1]()
+        elif first_exit == "failed":
+            release[0].set()
+            with pytest.raises(RuntimeError, match="injected migration failure"):
+                await tasks[0]
+            assert apps[0].state.database_lifecycle._sync_engine is None
+            assert not stops[0]() and not stops[1]()
+
+        signal.raise_signal(signal.SIGTERM)
+        assert calls == [("foreign" if replace_handler else "server", signal.SIGTERM)]
+        if first_exit == "failed":
+            assert not stops[0]()
+        for idx in range(int(first_exit is not None), 2):
+            assert stops[idx]()
+            release[idx].set()
+            with pytest.raises(MigrationStartupInterrupted):
+                await tasks[idx]
+        assert signal.getsignal(signal.SIGTERM) is (
+            foreign_term if replace_handler else server_term
+        )
+        assert all(not app.state.startup_complete for app in apps)
+        assert all(app.state.database_lifecycle._sync_engine is None for app in apps)
+    finally:
+        for gate in release:
+            gate.set()
+        try:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        finally:
+            signal.signal(signal.SIGTERM, prior)
 
 
 @pytest.mark.asyncio
@@ -185,7 +451,7 @@ async def test_lifespan_uses_factory_service_overrides_for_startup_and_shutdown(
         return EventRegistry()
 
     monkeypatch.setattr(
-        MigrationService, "run_safe_migrations", staticmethod(lambda: True)
+        MigrationService, "run_safe_migrations", staticmethod(lambda **_: True)
     )
 
     monkeypatch.setattr(

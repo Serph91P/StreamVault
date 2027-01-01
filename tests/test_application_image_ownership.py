@@ -66,7 +66,7 @@ async def test_factory_image_provider_is_lazy_and_fault_shutdown_is_owner_local(
         monkeypatch.setattr(
             MigrationService,
             "for_engine",
-            lambda _: SimpleNamespace(run_safe_migrations=lambda: False),
+            lambda _: SimpleNamespace(run_safe_migrations=lambda **_: False),
         )
         with pytest.raises(RuntimeError, match="migrations"):
             async with lifespan(applications[0]):

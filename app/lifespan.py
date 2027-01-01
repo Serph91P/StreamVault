@@ -1,9 +1,11 @@
 import asyncio
-from collections.abc import Callable, Awaitable, AsyncIterator
+import signal
+import threading
+from collections.abc import Callable, Awaitable, AsyncIterator, Iterator
 from typing import TYPE_CHECKING
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 from functools import partial
-from types import SimpleNamespace
+from types import FrameType, SimpleNamespace
 
 from fastapi import FastAPI
 from sqlalchemy.orm import Session
@@ -182,6 +184,41 @@ async def _close_application_twitch(app: FastAPI) -> None:
     app.state.event_registry = None
 
 
+# Active starts outlive a wrapper if another component replaces SIGTERM.
+_startup_term_stops: set[Callable[[], None]] = set()
+
+
+class _StartupTermHandler:
+    def __init__(self, previous: Callable[[int, FrameType | None], object]) -> None:
+        self.previous = previous
+
+    def __call__(self, signum: int, frame: FrameType | None) -> None:
+        for stop in _startup_term_stops:
+            stop()
+        self.previous(signum, frame)
+
+
+@contextmanager
+def _observe_startup_sigterm(stop: Callable[[], None]) -> Iterator[None]:
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+
+    _startup_term_stops.add(stop)
+    try:
+        current = signal.getsignal(signal.SIGTERM)
+        if callable(current) and not isinstance(current, _StartupTermHandler):
+            signal.signal(signal.SIGTERM, _StartupTermHandler(current))
+        yield
+    finally:
+        _startup_term_stops.remove(stop)
+        if not _startup_term_stops:
+            # Only restore the handler we currently wrap, if still installed.
+            handler = signal.getsignal(signal.SIGTERM)
+            if isinstance(handler, _StartupTermHandler):
+                signal.signal(signal.SIGTERM, handler.previous)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     """Run ordered startup phases and reverse, idempotent shutdown ownership."""
@@ -224,17 +261,50 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         from app.bootstrap.storage import prepare_storage_directories
 
         await run_in_thread_pool(prepare_storage_directories, runtime_settings)
-        from app.services.system.migration_service import MigrationService
+        from app.services.system.migration_service import (
+            MigrationService,
+            MigrationStartupInterrupted,
+        )
+
+        stopping = False
+
+        def should_stop() -> bool:
+            return stopping
+
+        def stop() -> None:
+            nonlocal stopping
+            stopping = True
 
         def run_migrations() -> bool:
-            if legacy_context:
-                return MigrationService.run_safe_migrations()
-            return MigrationService.for_engine(
-                runtime_database.sync_engine
-            ).run_safe_migrations()
+            service = (
+                MigrationService
+                if legacy_context
+                else MigrationService.for_engine(runtime_database.sync_engine)
+            )
+            return service.run_safe_migrations(should_stop=should_stop)
 
-        if not await run_in_thread_pool(run_migrations):
+        # Uvicorn handles SIGTERM, but does not interrupt an outstanding ASGI
+        # startup. Observe it only while waiting for migrations and let the
+        # server retain its original signal handling and exit semantics.
+        with _observe_startup_sigterm(stop):
+            migrations = asyncio.create_task(run_in_thread_pool(run_migrations))
+            try:
+                migrated = await asyncio.shield(migrations)
+            except asyncio.CancelledError:
+                stop()
+                migrations.cancel()
+                # The thread helper drains the owned connection (and any DDL
+                # already in progress) before lifespan disposes the engine.
+                await asyncio.gather(migrations, return_exceptions=True)
+                raise
+        if not migrated:
             raise RuntimeError("Database migrations did not complete successfully")
+        if stopping:
+            # Report ASGI startup.failed rather than opening a listener for an
+            # application that is intentionally not ready.
+            raise MigrationStartupInterrupted(
+                "Startup interrupted during database migrations"
+            )
         phase("migrations")
 
         # Persistent identities must only be touched after a current schema exists.

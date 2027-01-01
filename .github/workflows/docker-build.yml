@@ -57,7 +57,7 @@ jobs:
       - name: Install locked test dependencies
         run: |
           python -m pip install --upgrade pip
-          python -m pip install uv==0.11.6
+          python -m pip install uv==0.14.0
           uv lock --check
           uv sync --locked --all-groups --reinstall-package streamvault
 
@@ -70,9 +70,11 @@ jobs:
         run: uv run pytest tests/ -v --tb=short
           
       - name: Check migrations
-        run: uv run python -m app.migrations_init
+        run: |
+          docker exec "${{ job.services.postgres.id }}" createdb -U streamvault_ci streamvault_cli_migration_test
+          uv run python tests/assert_migration_cli_postgres.py
         env:
-          DATABASE_URL: postgresql://streamvault_ci:ci-placeholder@localhost:5432/streamvault_ci
+          DATABASE_URL: postgresql://streamvault_ci:ci-placeholder@localhost:5432/streamvault_cli_migration_test
           TWITCH_APP_ID: ci-placeholder
           TWITCH_APP_SECRET: ci-placeholder
           BASE_URL: http://localhost:7000
@@ -104,31 +106,19 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
     
-      # Setup Node.js with caching (always needed for Docker build context)
+      # Cache npm downloads only; Docker consumes dist from this checkout.
       - name: Setup Node.js
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: '^24.24.0'
           cache: 'npm'
           cache-dependency-path: 'app/frontend/package-lock.json'
-          
-      - name: Cache frontend build
-        id: frontend-cache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
-        with:
-          path: |
-            app/frontend/dist
-            app/frontend/node_modules
-          key: frontend-build-${{ hashFiles('app/frontend/package-lock.json', 'app/frontend/src/**') }}
-          restore-keys: |
-            frontend-build-
-          
+
       - name: Build Frontend
-        if: steps.frontend-cache.outputs.cache-hit != 'true'
         working-directory: app/frontend
         run: |
           npm ci
-          rm -rf dist || true
+          rm -rf dist
           npm run build
     
       # Docker build (no push)
@@ -145,13 +135,13 @@ jobs:
           push: false
           load: true
           tags: streamvault:pr-${{ github.event.pull_request.number }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: ${{ (github.event_name != 'pull_request' || github.run_attempt == '1') && 'type=gha' || '' }}
           no-cache-filters: base,runtime
 
       - name: Run Trivy vulnerability scanner
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
+          version: 'v0.77.0'
           image-ref: 'streamvault:pr-${{ github.event.pull_request.number }}'
           format: 'table'
           severity: 'CRITICAL,HIGH'
@@ -198,7 +188,7 @@ jobs:
       - name: Python dependency security check
         run: |
           python -m pip install --upgrade pip
-          python -m pip install uv==0.11.6
+          python -m pip install uv==0.14.0
           uv lock --check
           uv sync --locked --all-groups --reinstall-package streamvault
           echo "🔍 Running dependency audit..."

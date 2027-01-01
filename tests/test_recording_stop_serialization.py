@@ -62,6 +62,7 @@ async def native_recordings(*, ignoring_first=False):
         finalized.append(segment_info)
         entered.set()
         await release.wait()
+        return True
 
     manager._finalize_segmented_recording = slow_media_boundary
     try:
