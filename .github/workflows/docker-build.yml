@@ -98,9 +98,15 @@ jobs:
 
   # Build Docker image (no push) to validate it builds correctly
   build:
+    name: ${{ matrix.cache == 'cold' && 'build (cold cache)' || 'build' }}
     needs: [test]
     runs-on: ubuntu-latest
     timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        # Docker changes also exercise a cache miss without touching shared caches.
+        cache: ${{ contains(github.event.pull_request.labels.*.name, 'area:docker') && fromJSON('["warm","cold"]') || fromJSON('["warm"]') }}
     permissions:
       contents: read
     steps:
@@ -123,19 +129,21 @@ jobs:
     
       # Docker build (no push)
       - name: Set up Docker Buildx
+        id: runtime-builder
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
           
       - name: Build Docker image (validation only)
         id: runtime-build
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
         with:
+          builder: ${{ steps.runtime-builder.outputs.name }}
           context: .
           file: docker/Dockerfile
           platforms: linux/amd64
           push: false
           load: true
           tags: streamvault:pr-${{ github.event.pull_request.number }}
-          cache-from: ${{ (github.event_name != 'pull_request' || github.run_attempt == '1') && 'type=gha' || '' }}
+          cache-from: ${{ (github.event_name != 'pull_request' || github.run_attempt == '1') && (matrix.cache == 'cold' && format('type=gha,scope=pr-cold-{0}', github.run_id) || 'type=gha') || '' }}
           no-cache-filters: base,runtime
 
       - name: Run Trivy vulnerability scanner
@@ -147,10 +155,16 @@ jobs:
           severity: 'CRITICAL,HIGH'
           exit-code: '1'
 
+      # The final target must not reuse the runtime build's local BuildKit state.
+      - name: Set up fresh Buildx for final stage
+        id: final-builder
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+
       - name: Build final Docker stage (validation only)
         id: final-build
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
         with:
+          builder: ${{ steps.final-builder.outputs.name }}
           context: .
           file: docker/Dockerfile
           target: final
@@ -158,7 +172,7 @@ jobs:
           push: false
           load: true
           tags: streamvault:pr-${{ github.event.pull_request.number }}-final
-          cache-from: ${{ (github.event_name != 'pull_request' || github.run_attempt == '1') && 'type=gha' || '' }}
+          cache-from: ${{ (github.event_name != 'pull_request' || github.run_attempt == '1') && (matrix.cache == 'cold' && format('type=gha,scope=pr-cold-{0}', github.run_id) || 'type=gha') || '' }}
           no-cache-filters: base
 
       - name: Smoke-test runtime and final Docker stages
