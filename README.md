@@ -118,11 +118,14 @@ Open your `BASE_URL` in the browser. The container exposes port `7000` internall
 
 Plan downtime for a [logical PostgreSQL major upgrade](https://www.postgresql.org/docs/19/upgrading.html).
 The PostgreSQL 19 image does not migrate an existing PostgreSQL 18 `db_data`
-volume. With the shipped parent mount and default `PGDATA`, the image rejects
-the old cluster rather than initializing a new database alongside it. If you
+volume. With the shipped parent mount and the standard PostgreSQL 18 layout
+(`/var/lib/postgresql/18/docker`), the image rejects the old cluster rather
+than initializing a new database alongside it. Verify the actual mount and
+data directory before changing the image, especially with a custom layout. If you
 already changed the image and `db` will not start, stop `app` and restore the old
 Compose configuration and PostgreSQL 18 image on the original volume first.
-Do not delete the volume, change the mount or override `PGDATA` to get past the error.
+Do not delete the volume (including with `down -v`), change the mount or
+override `PGDATA` to get past the error.
 
 1. **Freeze writes and keep the old deployment.** Stop or disable unattended
    deployment and all writers (including external clients and jobs) for the
@@ -131,8 +134,9 @@ Do not delete the volume, change the mount or override `PGDATA` to get past the 
    your old Compose files, environment, settings and persistent keys. Preserve
    `app_data`, logs, recordings and config mounts. Keep copies of the old Compose
    files in the same directory as the originals so relative paths resolve the
-   same way. Ensure the saved configuration selects the original images (or
-   build/source revision for development) and original storage for rollback.
+   same way. Pin the saved configuration to the original images, not moving
+   tags (or keep the original build/source revision for development), and
+   ensure it selects the original storage for rollback.
 
    Use Bash from the deployment directory. Replace the example project and
    env-file path with your existing values. With development, use
@@ -237,10 +241,13 @@ Do not delete the volume, change the mount or override `PGDATA` to get past the 
    `"${new[@]}" restart db`, wait for the TCP probe to succeed again and recheck
    representative data before cutover.
 
-5. **Cut over, or roll back before accepting writes.** Only after the database
-   checks pass, run `"${new[@]}" up -d app`. Check application readiness, sign-in,
-   settings and recording history, a representative write, and persistence after
-   `"${new[@]}" restart app`. Use the same `new` configuration (including the existing
+5. **Validate in maintenance mode, then reopen writes.** Keep normal traffic,
+   jobs and external clients blocked. Only after the database checks pass, run
+   `"${new[@]}" up -d app`. Check application readiness, sign-in, settings,
+   recording history and a controlled test write that persists after
+   `"${new[@]}" restart app`. Startup itself may already write to PostgreSQL 19.
+   Reopen writes only after you accept the rollback limit below. Use the same
+   `new` configuration (including the existing
    project, volume name and override) for every future Compose operation or
    deployment. Protect the old volume and backup until recovery is no longer needed.
 

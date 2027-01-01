@@ -177,7 +177,7 @@ def public_contract() -> dict:
             }
         )
     return {
-        "openapi": canonical_openapi(application.openapi()),
+        "openapi": application.openapi(),
         "routes_in_registration_order": routes,
         "middleware_in_registration_order": [
             f"{item.cls.__module__}.{item.cls.__qualname__}"
@@ -193,6 +193,9 @@ def capture(root: Path, revision: str) -> dict:
     import app.models  # noqa: F401 - register the canonical metadata
 
     public = public_contract()
+    # Only the frozen #842 capture needs the historical ID normalization.
+    if revision == "36e968774bb41b222296a75b3a406c0be385badd":
+        public["openapi"] = canonical_openapi(public["openapi"])
     dialect = postgresql.dialect()
     schema = []
     for table in Base.metadata.sorted_tables:

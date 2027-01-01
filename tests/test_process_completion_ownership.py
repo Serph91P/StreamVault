@@ -116,7 +116,7 @@ async def test_native_completion_notifies_from_closed_owned_catalogs(
                         streamer_id=1, quality=("720p", "480p")[index]
                     )
                 )
-                if entry.startswith("failure"):
+                if entry == "finalize" or entry.startswith("failure"):
                     session.add(
                         Recording(
                             id=8,
@@ -258,6 +258,8 @@ async def test_native_completion_notifies_from_closed_owned_catalogs(
                 admitted = []
 
                 async def postprocessing(recording_id, path):
+                    catalog = await manager._get_recording_database_service().get_recording_by_id(recording_id)
+                    assert catalog is not None and (catalog.status, catalog.path) == ("completed", path)
                     admitted.append((recording_id, path))
 
                 manager.post_processing_callback = postprocessing

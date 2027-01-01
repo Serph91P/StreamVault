@@ -16,6 +16,8 @@ from sqlalchemy.orm import Session, object_session
 from app.models import Recording, Stream, Streamer, TwitchUpstreamLease
 from app.services.twitch_upstream_coordinator import ProcessInspector
 
+REAPED_STARTUP_COMPLETION = "recording_startup_writer_reaped"
+
 
 class CaptureState(Enum):
     ALIVE = "alive"
@@ -30,6 +32,8 @@ class LocalCapture:
     process_group_id: int | None
     fingerprint: str | None
     exited: bool
+    segment_recording_id: int | None = None
+    segment_directory: str | None = None
 
 
 async def recording_is_protected(
@@ -102,9 +106,20 @@ def capture_state(
         select(TwitchUpstreamLease).where(or_(*conditions)).with_for_update()
     ).all()
     states = [physical_state(local)] if local is not None else []
+    if local is not None and local.segment_recording_id == recording.id:
+        # A reaped child leaves its segment owner responsible for publication.
+        # Generic recovery must not infer ownership of the old catalogue path.
+        states.append(CaptureState.UNKNOWN)
     for lease in leases:
         if lease.state in {"STARTING", "ROTATING", "RECOVERING"}:
             states.append(CaptureState.UNKNOWN)
+        elif (
+            lease.state == "RELEASED"
+            and lease.release_reason == REAPED_STARTUP_COMPLETION
+        ):
+            # Only the completion owner of an already reaped child uses this
+            # release. The writer may have exited before its PID was recorded.
+            states.append(CaptureState.DEAD)
         else:
             states.append(
                 physical_state(

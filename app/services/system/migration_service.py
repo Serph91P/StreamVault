@@ -19,6 +19,7 @@ import glob
 import logging
 import importlib.util
 import inspect as py_inspect
+from time import sleep
 from contextlib import contextmanager
 from collections.abc import Callable
 from pathlib import Path
@@ -46,6 +47,10 @@ from sqlalchemy.orm import Session
 logger = logging.getLogger("streamvault")
 
 _MIGRATIONS_SAFE_NAME = "migrations"
+
+
+class MigrationStartupInterrupted(RuntimeError):
+    """Startup was stopped before it could finish entering service."""
 
 
 def migration_session(
@@ -141,26 +146,60 @@ class MigrationService:
 
     @classmethod
     @contextmanager
-    def _migration_orchestration_lock(cls) -> Iterator[None]:
+    def _migration_orchestration_lock(
+        cls, should_stop: Callable[[], bool] | None = None
+    ) -> Iterator[None]:
         """Serialize the complete migration sequence between PostgreSQL processes."""
+        if should_stop is not None and should_stop():
+            raise MigrationStartupInterrupted(
+                "Startup interrupted before database migrations"
+            )
         if cls._engine().dialect.name != "postgresql":
             yield
             return
 
         with cls._engine().connect() as lock_connection:
             logger.info("Waiting for PostgreSQL migration orchestration lock...")
-            lock_connection.execute(
-                text("SELECT pg_advisory_lock(:lock_id)"),
-                {"lock_id": cls._POSTGRES_MIGRATION_LOCK_ID},
-            )
+            params = {"lock_id": cls._POSTGRES_MIGRATION_LOCK_ID}
+            if should_stop is None:
+                lock_connection.execute(
+                    text("SELECT pg_advisory_lock(:lock_id)"), params
+                )
+            else:
+                try_lock = text("SELECT pg_try_advisory_lock(:lock_id)")
+                contended = False
+                while not should_stop():
+                    if lock_connection.execute(try_lock, params).scalar_one():
+                        break
+                    lock_connection.rollback()
+                    if not contended:
+                        logger.info(
+                            "PostgreSQL migration orchestration lock held by another session"
+                        )
+                        contended = True
+                    sleep(0.1)
+                else:
+                    raise MigrationStartupInterrupted(
+                        "Startup interrupted waiting for database migrations"
+                    )
             logger.info("PostgreSQL migration orchestration lock acquired")
             try:
+                # The holder can release the lock at the same time as SIGTERM.
+                if should_stop is not None and should_stop():
+                    raise MigrationStartupInterrupted(
+                        "Startup interrupted before database migrations"
+                    )
                 yield
             finally:
-                lock_connection.execute(
-                    text("SELECT pg_advisory_unlock(:lock_id)"),
-                    {"lock_id": cls._POSTGRES_MIGRATION_LOCK_ID},
-                )
+                try:
+                    lock_connection.execute(
+                        text("SELECT pg_advisory_unlock(:lock_id)"), params
+                    )
+                except Exception:
+                    # A pooled session must not retain an advisory lock if
+                    # the explicit unlock failed.
+                    lock_connection.invalidate()
+                    raise
                 logger.info("PostgreSQL migration orchestration lock released")
 
     @classmethod
@@ -278,11 +317,11 @@ class MigrationService:
             raise
 
     @classmethod
-    def run_migrations(cls):
+    def run_migrations(cls, *, should_stop: Callable[[], bool] | None = None) -> bool:
         """Bring legacy databases to their final identity and hand off to Alembic."""
         logger.info("🔄 Starting database migrations...")
 
-        with cls._migration_orchestration_lock():
+        with cls._migration_orchestration_lock(should_stop):
             if cls._alembic_revision() is None:
                 cls.ensure_migrations_table()
                 file_migration_results = cls._run_pending_migrations()
@@ -362,9 +401,11 @@ class MigrationService:
             command.upgrade(config, "head")
 
     @classmethod
-    def run_safe_migrations(cls) -> bool:
+    def run_safe_migrations(
+        cls, *, should_stop: Callable[[], bool] | None = None
+    ) -> bool:
         """Run all database migrations safely (alias for run_migrations)"""
-        return cls.run_migrations()
+        return cls.run_migrations(should_stop=should_stop)
 
     @staticmethod
     def get_all_migration_scripts() -> List[str]:

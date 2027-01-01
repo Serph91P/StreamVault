@@ -93,6 +93,35 @@ async def test_all_chapter_writers_cover_timing_and_title_fallbacks(
 
 
 @pytest.mark.asyncio
+async def test_vtt_without_end_time_keeps_one_start_chapter(metadata_catalog):
+    service, _, directory, _, _ = metadata_catalog
+    start = datetime(2026, 11, 1)
+    stream = Stream(id=1, streamer_id=1, started_at=start, ended_at=None)
+    events = [
+        StreamEvent(
+            stream_id=1,
+            event_type="channel.update",
+            timestamp=start - timedelta(seconds=30),
+            title="Before stream",
+        ),
+        StreamEvent(
+            stream_id=1,
+            event_type="channel.update",
+            timestamp=start,
+            title="At stream start",
+        ),
+    ]
+    output = directory / "chapters.vtt"
+
+    assert await run_in_thread_pool(
+        service._generate_vtt_chapters, stream, events, output
+    )
+    header, _, cues = output.read_text(encoding="utf-8").partition("\n\n")
+    assert header.startswith("WEBVTT")
+    assert cues == "00:00:00.000 --> 00:02:07.000\nBefore stream\n\n"
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("failure", ["missing", "undated", "database"])
 async def test_all_chapter_generation_fails_closed_before_files(
     metadata_catalog, monkeypatch, failure

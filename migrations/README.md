@@ -98,6 +98,45 @@ It covers fresh, current, representative legacy (`name` ledger), interrupted,
 concurrent first-start and immediate-restart paths while comparing schema identity
 and asserting sentinel data preservation.
 
+### PostgreSQL lookup-index cleanup (`20261229_redundant_lookups`)
+
+This revision follows `20261228_recording_history`. It drops only the nine
+allowlisted legacy lookup indexes that still match their measured definitions
+in `public` and have the expected valid UNIQUE constraint index. The revision
+checks that the `alembic_version` and legacy `migrations` tables resolved by this
+connection share a schema and owner, and checks the legacy table's columns and
+successful history. Run the upgrade as the common ledger owner. A consistent
+non-`public` scope without a rollback receipt is a no-op. With a `public` ledger,
+only `public` tables that resolve on the active `search_path` are eligible. The
+UNIQUE ORM variant of `ix_api_keys_key_hash`, shadowed tables, custom definitions
+and unproven pairs are left in place. Other dialects have no schema change.
+
+Use a quiet maintenance window: ordinary `DROP INDEX … RESTRICT` needs
+`ACCESS EXCLUSIVE` on each affected table and index until the transaction
+ends. Both ledgers are locked in `SHARE ROW EXCLUSIVE` mode so their identities
+and history stay stable through the version update. The revision uses
+`READ COMMITTED`, rechecks the catalog under locks, and sets a transaction-local
+5s `lock_timeout` only if none is configured. The timeout is per lock attempt,
+not a bound on total downtime.
+On lock failure, the revision and its changes roll back together; retry only
+after clearing contention. Do not edit the migration ledger to bypass a failure.
+
+Keep the pre-upgrade backup and the migration-owned
+`public.sv_20261229_dropped_lookup_indexes` receipt in logical backups, including
+its table comment. The downgrade verifies the receipt's owner, shape and
+migration-specific comment, then rechecks its OID after locking. Logical restores
+assign new OIDs; preserve the common owner (or restore all three tables under the
+same new owner) and the original comment. A downgrade to
+`20261228_recording_history` rebuilds only the recorded indexes and does not
+overwrite a reused name. A receipt name in another schema (even outside the
+`search_path`), an unverified receipt, or a disagreement between the ledgers stops
+the revision before index or version changes. Do not copy or move the ledgers or
+receipt independently. Restore their original schema and table resolution before
+retrying. Rebuilding takes an exclusive table lock and can be costly. If the
+receipt or database no longer supports a safe downgrade, restore the verified
+pre-upgrade backup with the matching application version rather than guessing
+which indexes existed.
+
 ## Example Alembic revision
 
 ```python

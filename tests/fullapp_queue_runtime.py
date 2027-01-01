@@ -16,13 +16,20 @@ from app.dependencies import get_recording_manager
 if os.environ.get('STREAMVAULT_PROMOTION_CRASH_MARKER'):
     from pathlib import Path
     import signal
-    native_replace=os.replace
-    def crash_after_real_promotion(source,destination):
-        native_replace(source,destination)
-        if Path(destination)==Path(os.environ['STREAMVAULT_SYNTHETIC_MEDIA']).with_suffix('.mp4'):
+    from app.services.processing.post_processing_task_handlers import PostProcessingTaskHandlers
+
+    # Fresh publication uses a hard link, not os.replace. Observe the actual
+    # publication boundary before the separate catalog registration call.
+    publish_remux = PostProcessingTaskHandlers._publish_remux
+
+    def crash_after_real_promotion(self, payload, output, stage, previous, expected_stream_path):
+        published = publish_remux(self, payload, output, stage, previous, expected_stream_path)
+        if output == Path(os.environ['STREAMVAULT_SYNTHETIC_MEDIA']).with_suffix('.mp4'):
             Path(os.environ['STREAMVAULT_PROMOTION_CRASH_MARKER']).write_text('promoted-before-step-commit')
-            os.kill(os.getpid(),signal.SIGKILL)
-    os.replace=crash_after_real_promotion
+            os.kill(os.getpid(), signal.SIGKILL)
+        return published
+
+    PostProcessingTaskHandlers._publish_remux = crash_after_real_promotion
 
 
 @app.post('/__local_fixture/chain')

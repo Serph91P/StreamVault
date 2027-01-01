@@ -69,7 +69,7 @@ async def test_factory_recovery_provider_shares_only_its_owned_http_and_closes_o
         monkeypatch.setattr(
             MigrationService,
             "for_engine",
-            lambda _: SimpleNamespace(run_safe_migrations=lambda: False),
+            lambda _: SimpleNamespace(run_safe_migrations=lambda **_: False),
         )
         with pytest.raises(RuntimeError, match="migrations"):
             async with lifespan(applications[0]):

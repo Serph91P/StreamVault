@@ -69,35 +69,45 @@ def _make_streamer(session, twitch_id="111", username="streamer_a"):
     return streamer
 
 
-class TestIsDuplicateMessage:
-    def test_same_message_id_is_duplicate(self):
+class TestDeliveryClaims:
+    def test_same_message_id_is_pending_until_processed(self):
         registry = _make_registry()
-        assert registry.is_duplicate_message("msg-1", "channel.update", "111") is False
-        assert registry.is_duplicate_message("msg-1", "channel.update", "111") is True
+        message = ("msg-1", "channel.update", "111")
+        assert registry.claim_message(*message) == "claimed"
+        assert registry.claim_message(*message) == "pending"
+        registry.finish_message(*message, succeeded=True)
+        assert registry.claim_message(*message) == "processed"
 
     def test_different_message_ids_are_not_duplicates(self):
         registry = _make_registry()
-        assert registry.is_duplicate_message("msg-1", "stream.online", "111") is False
-        assert registry.is_duplicate_message("msg-2", "stream.online", "111") is False
+        assert registry.claim_message("msg-1", "stream.online", "111") == "claimed"
+        assert registry.claim_message("msg-2", "stream.online", "111") == "claimed"
 
     def test_missing_message_id_never_dedups(self):
         registry = _make_registry()
-        assert registry.is_duplicate_message("", "stream.online", "111") is False
-        assert registry.is_duplicate_message(None, "stream.online", "111") is False
+        for missing in ("", None):
+            message = (missing, "stream.online", "111")
+            assert registry.claim_message(*message) == "claimed"
+            assert registry.claim_message(*message) == "claimed"
+            registry.finish_message(*message, succeeded=True)
+            assert registry.claim_message(*message) == "claimed"
 
     def test_old_broken_method_is_gone(self):
         registry = _make_registry()
         assert not hasattr(registry, "_is_duplicate_event")
 
-    def test_forget_message_allows_retry_to_be_processed(self):
+    def test_failed_claim_allows_retry_to_be_processed(self):
         registry = _make_registry()
-        assert registry.is_duplicate_message("msg-1", "stream.online", "111") is False
-        registry.forget_message("msg-1", "stream.online", "111")
-        assert registry.is_duplicate_message("msg-1", "stream.online", "111") is False
+        message = ("msg-1", "stream.online", "111")
+        assert registry.claim_message(*message) == "claimed"
+        registry.finish_message(*message, succeeded=False)
+        assert registry.claim_message(*message) == "claimed"
 
-    def test_forget_message_tolerates_unknown_fingerprint(self):
+    def test_finish_failed_message_tolerates_unknown_fingerprint(self):
         registry = _make_registry()
-        registry.forget_message("never-seen", "stream.online", "111")
+        message = ("never-seen", "stream.online", "111")
+        registry.finish_message(*message, succeeded=False)
+        assert registry.claim_message(*message) == "claimed"
 
 
 class TestHandleStreamOnline:
