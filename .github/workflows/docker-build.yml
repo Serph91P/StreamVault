@@ -158,7 +158,7 @@ jobs:
           push: false
           load: true
           tags: streamvault:pr-${{ github.event.pull_request.number }}-final
-          cache-from: type=gha
+          cache-from: ${{ (github.event_name != 'pull_request' || github.run_attempt == '1') && 'type=gha' || '' }}
           no-cache-filters: base
 
       - name: Smoke-test runtime and final Docker stages

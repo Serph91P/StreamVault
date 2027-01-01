@@ -8,12 +8,18 @@ import yaml
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+PR_RUNTIME_BUILD_STEP = (
+    ".github/workflows/docker-build.yml",
+    "build",
+    "Build Docker image (validation only)",
+)
+PR_FINAL_BUILD_STEP = (
+    ".github/workflows/docker-build.yml",
+    "build",
+    "Build final Docker stage (validation only)",
+)
 VALIDATION_BUILD_STEPS = [
-    (
-        ".github/workflows/docker-build.yml",
-        "build",
-        "Build Docker image (validation only)",
-    ),
+    PR_RUNTIME_BUILD_STEP,
     (".github/workflows/test.yml", "integration-tests", "Build Docker image"),
 ]
 RELEASE_BUILD_STEP = (
@@ -67,7 +73,9 @@ def validation_cache_import(cache_from: str, event: str, attempt: str) -> str:
 
 
 @pytest.mark.parametrize(
-    ("workflow_path", "job_name", "step_name"), VALIDATION_BUILD_STEPS
+    ("workflow_path", "job_name", "step_name"),
+    [*VALIDATION_BUILD_STEPS, PR_FINAL_BUILD_STEP],
+    ids=["pr-runtime", "integration-runtime", "pr-final"],
 )
 @pytest.mark.parametrize(
     ("event", "attempt", "expected"),

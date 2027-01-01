@@ -55,7 +55,6 @@ def test_final_build_bypasses_the_apk_base_cache(workflow):
         for step in workflow["jobs"]["build"]["steps"]
         if step.get("with", {}).get("target") == "final"
     ]
-    assert final["cache-from"] == "type=gha"
     assert "base" in final.get("no-cache-filters", "").split(",")
     assert "cache-to" not in final
     assert final.get("no-cache", "false") == "false"
