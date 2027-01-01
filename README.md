@@ -212,11 +212,17 @@ override `PGDATA` to get past the error.
    docker volume create "$STREAMVAULT_PG19_VOLUME"
    new=(docker compose --env-file "$env_file" -p "$project" -f "$after" -f docker/postgres19-volume.yml)
    "${new[@]}" config --quiet
-   "${new[@]}" up -d --wait --no-deps db
-   db_id=$("${new[@]}" ps -q db)
+   # Remove only the stopped database container, without -v. Keep its volumes.
+   "${old[@]}" rm -f db
+   "${new[@]}" create db
+   db_id=$("${new[@]}" ps -aq db)
    test "$(docker inspect --format '{{range .Mounts}}{{if eq .Destination "/var/lib/postgresql"}}{{.Name}}{{end}}{{end}}' "$db_id")" \
      = "$STREAMVAULT_PG19_VOLUME"
+   "${new[@]}" up -d --no-recreate --wait --no-deps db
    ```
+
+   A change to the volume name alone may leave the stopped container using its
+   old mount. The commands above verify the actual mount before starting it.
 
 4. **Restore and verify before starting the app.** Confirm the mount check
    passed, the database reports PostgreSQL 19 and has no application objects, and
@@ -251,9 +257,11 @@ override `PGDATA` to get past the error.
    project, volume name and override) for every future Compose operation or
    deployment. Protect the old volume and backup until recovery is no longer needed.
 
-   To roll back, keep external writers blocked, run `"${new[@]}" stop app db`,
-   then `"${old[@]}" up -d --wait --no-deps db`. Verify the original volume,
-   PostgreSQL 18 and the original data before `"${old[@]}" up -d app`. Never run
+   To roll back, keep external writers blocked. Run `"${new[@]}" stop app db`
+   and `"${new[@]}" rm -f db` (again, no `-v`), then `"${old[@]}" create db`.
+   Use the same `ps -aq db` and `docker inspect` mount check with `old` and the
+   recorded original volume before `"${old[@]}" up -d --no-recreate --wait --no-deps db`.
+   Verify PostgreSQL 18 and the original data before `"${old[@]}" up -d app`. Never run
    PostgreSQL 18 on the PostgreSQL 19 volume. This is a return to the frozen
    PostgreSQL 18 state, not a reverse migration: after PostgreSQL 19 receives any
    writes (including startup migrations or background jobs), reverting does not
