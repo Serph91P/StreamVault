@@ -60,7 +60,7 @@ cryptography==51.0.1
     #   http-ece
     #   py-vapid
     #   streamvault
-fastapi==0.168.5
+fastapi==0.170.1
     # via streamvault
 frozenlist==1.8.0
     # via
