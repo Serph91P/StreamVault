@@ -151,7 +151,7 @@ docker run --rm -d \
     -e POSTGRES_USER="${db_user}" \
     -e POSTGRES_PASSWORD="${db_auth_component}" \
     -e POSTGRES_DB="${db_name}" \
-    postgres:18-alpine >/dev/null
+    postgres:19.0-alpine3.25 >/dev/null
 wait_for_postgres
 
 docker create --rm \
