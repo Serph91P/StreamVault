@@ -8,7 +8,8 @@ Handles all database CRUD operations for streamers and related entities.
 import logging
 from datetime import datetime, timezone
 from typing import List, Optional, Dict, Any
-from sqlalchemy.orm import Session
+from sqlalchemy import func, select
+from sqlalchemy.orm import Session, defer
 from app.models import (
     Streamer,
     Stream,
@@ -31,62 +32,68 @@ class StreamerRepository:
         """Get all streamers with their current status (excludes test data)"""
         try:
             # CRITICAL: Filter out test data to prevent appearing in frontend
-            streamers = (
-                self.db.query(Streamer)
-                .filter(
-                    (Streamer.is_test_data.is_(False))
-                    | (Streamer.is_test_data.is_(None))
+            visible = Streamer.is_test_data.is_(False) | Streamer.is_test_data.is_(None)
+            open_streams = (
+                select(
+                    Stream.id,
+                    Stream.streamer_id,
+                    func.row_number()
+                    .over(
+                        partition_by=Stream.streamer_id,
+                        order_by=(Stream.started_at.desc(), Stream.id.desc()),
+                    )
+                    .label("position"),
                 )
+                .where(Stream.ended_at.is_(None))
+                .subquery()
+            )
+            # Rank all open streams before checking recordings, not just those with one.
+            has_unfinished_recording = (
+                select(Recording.id)
+                .where(
+                    Recording.stream_id == open_streams.c.id,
+                    Recording.end_time.is_(None),
+                )
+                .exists()
+            )
+            streamers = (
+                self.db.query(Streamer, open_streams.c.id.label("active_stream_id"))
+                .options(defer(Streamer._is_recording_snapshot))
+                .outerjoin(
+                    open_streams,
+                    (open_streams.c.streamer_id == Streamer.id)
+                    & (open_streams.c.position == 1)
+                    & has_unfinished_recording,
+                )
+                .filter(visible)
                 .all()
             )
-            result = []
+            if not streamers:
+                return []
 
-            for streamer in streamers:
-                # Check if recording is active by looking for active recordings
-                is_recording = False
-                active_stream_id = None
-
-                # Find the most recent stream that hasn't ended
-                active_stream = (
-                    self.db.query(Stream)
-                    .filter(
-                        Stream.streamer_id == streamer.id, Stream.ended_at.is_(None)
+            enabled_by_streamer = {}
+            try:
+                settings = (
+                    self.db.query(
+                        StreamerRecordingSettings.streamer_id,
+                        StreamerRecordingSettings.enabled,
                     )
-                    .order_by(Stream.started_at.desc())
-                    .first()
+                    .join(
+                        Streamer, Streamer.id == StreamerRecordingSettings.streamer_id
+                    )
+                    .filter(visible)
+                    .order_by(StreamerRecordingSettings.id)
+                    .all()
                 )
+                for streamer_id, enabled in settings:
+                    enabled_by_streamer.setdefault(streamer_id, enabled)
+            except Exception as e:
+                logger.warning(f"Could not check recording settings for streamers: {e}")
+                # Only use defaults if the transaction can still execute queries.
+                self.db.scalar(select(1))
 
-                # Check if this stream has an active recording
-                if active_stream:
-                    # Check if there's an active recording for this stream
-                    active_recording = (
-                        self.db.query(Recording)
-                        .filter(
-                            Recording.stream_id == active_stream.id,
-                            Recording.end_time.is_(None),
-                        )
-                        .first()
-                    )
-
-                    if active_recording:
-                        is_recording = True
-                        active_stream_id = active_stream.id
-
-                # Check if recording is enabled from StreamerRecordingSettings
-                recording_enabled = True  # Default
-                try:
-                    settings = (
-                        self.db.query(StreamerRecordingSettings)
-                        .filter(StreamerRecordingSettings.streamer_id == streamer.id)
-                        .first()
-                    )
-                    if settings:
-                        recording_enabled = settings.enabled
-                except Exception as e:
-                    logger.warning(
-                        f"Could not check recording settings for streamer {streamer.id}: {e}"
-                    )
-
+            result = []
+            for streamer, active_stream_id in streamers:
                 # Create StreamerResponse object
                 streamer_response = StreamerResponse(
                     id=streamer.id,
@@ -95,8 +102,8 @@ class StreamerRepository:
                     twitch_id=streamer.twitch_id,
                     profile_image_url=streamer.profile_image_url,
                     is_live=streamer.is_live,
-                    is_recording=is_recording,
-                    recording_enabled=recording_enabled,
+                    is_recording=active_stream_id is not None,
+                    recording_enabled=enabled_by_streamer.get(streamer.id, True),
                     active_stream_id=active_stream_id,
                     title=streamer.title,
                     category_name=streamer.category_name,
