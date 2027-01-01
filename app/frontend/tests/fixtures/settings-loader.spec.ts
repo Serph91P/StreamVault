@@ -47,6 +47,81 @@ async function switchSection(page: Page, section: string, name: RegExp) {
   else await page.getByRole('button', { name }).click()
 }
 
+const settingsLoader = /\/assets\/settings-panel-host-loader\.js(?:\?.*)?$/
+
+// Let the view's nextTick and scheduled frame run before checking retained focus.
+async function afterFocusFrame(page: Page) {
+  await page.evaluate(() => new Promise<void>(resolve => {
+    requestAnimationFrame(() => requestAnimationFrame(() => resolve()))
+  }))
+}
+
+test('Tab to Back to System survives the pending settings import and Enter opens System', async ({ page }) => {
+  await installSettingsApi(page)
+  let releaseLoader!: () => void
+  const gate = new Promise<void>(resolve => { releaseLoader = resolve })
+  await page.route(settingsLoader, async route => {
+    await gate
+    await route.continue()
+  })
+
+  try {
+    const request = page.waitForRequest(settingsLoader)
+    await page.goto('/settings', { waitUntil: 'domcontentloaded' })
+    await request
+    await expect(page.locator('.panel-load-state')).toBeVisible()
+    const back = page.getByRole('link', { name: 'Zurück zum System', exact: true })
+    await expect(back).toBeVisible()
+    for (let tab = 0; tab < 24 && !await back.evaluate(el => el === document.activeElement); tab++) {
+      await page.keyboard.press('Tab')
+    }
+    await expect(back).toBeFocused()
+
+    releaseLoader()
+    await expect(page.getByLabel('Twitch OAuth token')).toBeVisible()
+    await afterFocusFrame(page)
+    await expect(back).toBeFocused()
+    await page.keyboard.press('Enter')
+    await expect(page).toHaveURL(/\/system$/)
+    await expect(page.getByRole('heading', { name: 'System', exact: true })).toBeVisible()
+  } finally {
+    releaseLoader()
+  }
+})
+
+for (const moveFocus of [false, true]) {
+  test(`successful settings retry ${moveFocus ? 'respects later focus' : 'focuses the named region'}`, async ({ page }) => {
+    await installSettingsApi(page)
+    const panelChunk = /\/assets\/SettingsPanelHost-[^/]+\.js(?:\?.*)?$/
+    let releaseRetry!: () => void
+    const gate = new Promise<void>(resolve => { releaseRetry = resolve })
+    await page.route(panelChunk, async route => {
+      await gate
+      await route.continue()
+    })
+    await page.route(panelChunk, route => route.fulfill({ status: 503, body: '' }), { times: 1 })
+
+    try {
+      await page.goto('/settings?section=notifications')
+      const error = page.getByRole('alert').filter({ hasText: 'konnte nicht geladen werden' })
+      await expect(error).toBeVisible()
+      const request = page.waitForRequest(panelChunk)
+      await error.getByRole('button', { name: 'Erneut versuchen' }).press('Enter')
+      await request
+      const back = page.getByRole('link', { name: 'Zurück zum System', exact: true })
+      if (moveFocus) await back.focus()
+      releaseRetry()
+
+      await expect(page.getByLabel('URL des Benachrichtigungsdienstes')).toBeVisible()
+      await expect(error).toHaveCount(0)
+      await afterFocusFrame(page)
+      await expect(moveFocus ? back : page.getByRole('region', { name: 'Benachrichtigungen – Einstellungen', exact: true })).toBeFocused()
+    } finally {
+      releaseRetry()
+    }
+  })
+}
+
 // A real pointer must hit the checkbox, not URL help painted above it.
 test('notification URL editing leaves the checkbox reachable by mouse and touch', async ({ page, isMobile }, testInfo) => {
   const writes = await installSettingsApi(page)
@@ -127,7 +202,7 @@ for (const scenario of ['fresh assets', 'a cached loader from the previous deplo
     page.on('pageerror', error => pageErrors.push(error.message))
     const staleRequests: string[] = []
     const loaderRequests: string[] = []
-    await page.route(/\/assets\/settings-panel-host-loader\.js(?:\?.*)?$/, route => {
+    await page.route(settingsLoader, route => {
       const url = new URL(route.request().url())
       loaderRequests.push(url.href)
       if (scenario === 'an unavailable loader') return route.abort('internetdisconnected')
@@ -150,6 +225,7 @@ for (const scenario of ['fresh assets', 'a cached loader from the previous deplo
     await expect(page.getByRole('region', { name: 'Benachrichtigungen – Einstellungen', exact: true })).toBeFocused()
     await switchSection(page, 'twitch', /^Twitch-Verbindung$/)
     await expect(page.getByLabel('Twitch OAuth token')).toBeVisible()
+    await expect(page.getByRole('region', { name: 'Twitch-Verbindung – Einstellungen', exact: true })).toBeFocused()
     await switchSection(page, 'notifications', /^Benachrichtigungen$/)
     await expect(page.getByLabel('URL des Benachrichtigungsdienstes')).toBeVisible()
     await page.reload()

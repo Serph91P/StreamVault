@@ -189,7 +189,7 @@ export default defineConfig({
           // The app shell, runtime and shared primitives already load together.
           // Keep common feedback here without eagerly pulling in settings.
           if (/\/src\/(main|router\/index|services\/(api|api-real|session|storage|realtime|recording-status)|composables\/(useWebSocket|useTheme|useToast|useForceRecording)|stores\/(notifications|realtime|backgroundQueue))\.ts$/.test(id)
-            || /\/src\/components\/(base\/|(?:LoadingSkeleton|EmptyState)\.vue)/.test(id)) {
+            || /\/src\/components\/(base\/|(?:LoadingSkeleton|EmptyState|RealtimeSnapshotNotice)\.vue)/.test(id)) {
             return 'app-shared'
           }
           // Recording and notification controls share the same channel data;

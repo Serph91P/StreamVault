@@ -41,7 +41,10 @@ async function openStreamers(page: Page, theme: Theme) {
 for (const theme of ['dark', 'light'] as const) {
   test(`active streamer filter badge passes contrast in ${theme} theme`, async ({ page }, testInfo) => {
     await openStreamers(page, theme)
-    const badge = page.locator('.active.filter-tab > .tab-badge').first()
+    // The active filter is visible as "Alle 0" before the four mock channels load.
+    const badge = page.getByRole('button', { name: 'Alle 4', exact: true, pressed: true })
+      .locator(':scope.active.filter-tab > .tab-badge')
+    await expect(badge).toHaveText('4')
     await expect(badge).toBeVisible()
     await page.addScriptTag({ content: axe.source })
 
