@@ -165,5 +165,5 @@ def test_delivery_migration_preserves_legacy_and_uniqueness_after_restart(
             connection.execute(
                 text("SELECT version_num FROM alembic_version")
             ).scalar_one()
-            == "20261228_recording_history"
+            == "20261229_redundant_lookups"
         )
