@@ -125,9 +125,17 @@ def test_public_openapi_routes_and_middleware_preserve_verified_base():
     readiness["description"] = expected["openapi"]["paths"]["/api/health/ready"]["get"][
         "description"
     ]
+    expected_openapi = copy.deepcopy(expected["openapi"])
+    # #1185 gives exactly these two HEAD operations their own IDs. Compare the
+    # raw schema so a wrong ID or a removed operation cannot be normalized away.
+    expected_openapi["paths"]["/auth/login"]["head"]["operationId"] = (
+        "login_page_auth_login_head"
+    )
+    expected_openapi["paths"]["/auth/setup"]["head"]["operationId"] = (
+        "setup_page_auth_setup_head"
+    )
     # #1028 intentionally tightens only these retention fields. Keep the frozen
     # baseline and compare every other property and route without exceptions.
-    expected_openapi = copy.deepcopy(expected["openapi"])
     policy_schemas = expected_openapi["components"]["schemas"]
     policy = policy_schemas["CleanupPolicySchema"]
     policy["additionalProperties"] = False
@@ -193,6 +201,15 @@ def test_public_openapi_routes_and_middleware_preserve_verified_base():
             }
             route["path"] = "/ws"
     expected_routes = signatures(historical_routes)
+    for path, get_route_class in (
+        ("/auth/login", "APIRoute"),
+        ("/auth/setup", "_SetupPageGetRoute"),
+    ):
+        index = expected_routes.index((path, ["GET", "HEAD"], "APIRoute"))
+        expected_routes[index : index + 1] = [
+            (path, ["GET"], get_route_class),
+            (path, ["HEAD"], "APIRoute"),
+        ]
     insertion = expected_routes.index(("/streamers", ["GET"], "APIRoute")) + 1
     expected_routes[insertion:insertion] = [
         (path, ["GET"], "APIRoute") for path in spa_paths

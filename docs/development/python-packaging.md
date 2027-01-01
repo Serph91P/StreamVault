@@ -1,6 +1,6 @@
 # Locked Python packaging
 
-`pyproject.toml` and `uv.lock` are the canonical dependency inputs for StreamVault's Python 3.14 production line. Runtime dependencies are direct, pinned entries in `[project.dependencies]`; Streamlink is centrally pinned there at `8.4.0`. Tooling is isolated in the `dev`, `test`, `typing`, and `security` uv dependency groups.
+`pyproject.toml` and `uv.lock` are the canonical dependency inputs for StreamVault's Python 3.14 production line. Find the Streamlink pin alongside the other pinned runtime dependencies in `[project.dependencies]` in `pyproject.toml`. Tooling is isolated in the `dev`, `test`, `typing`, and `security` uv dependency groups.
 
 ## Local commands
 
@@ -19,7 +19,7 @@ Build metadata uses setuptools-scm and Git tags without importing `app` or `Sett
 
 ## Typing boundary
 
-The current legacy typing scope remains exactly five modules: `app/config/settings.py`, `app/core/exceptions.py`, `app/middleware/logging.py`, `app/observability.py`, and `app/routes/health.py`. New or rewritten Python modules must be typed strictly; this legacy scope must not grow before its phased migration.
+The original legacy typing boundary is a historical baseline, not a list of current exceptions. In `pyproject.toml`, `tool.mypy.files` lists the active mypy targets and `tool.mypy.overrides` sets per-module rules; `app.routes.health` now has strict overrides. New or rewritten Python modules must be typed strictly, and the legacy scope must not grow during the phased migration.
 
 ## Secret-file handling
 
