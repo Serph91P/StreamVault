@@ -8,12 +8,18 @@ import yaml
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+PR_RUNTIME_BUILD_STEP = (
+    ".github/workflows/docker-build.yml",
+    "build",
+    "Build Docker image (validation only)",
+)
+PR_FINAL_BUILD_STEP = (
+    ".github/workflows/docker-build.yml",
+    "build",
+    "Build final Docker stage (validation only)",
+)
 VALIDATION_BUILD_STEPS = [
-    (
-        ".github/workflows/docker-build.yml",
-        "build",
-        "Build Docker image (validation only)",
-    ),
+    PR_RUNTIME_BUILD_STEP,
     (".github/workflows/test.yml", "integration-tests", "Build Docker image"),
 ]
 RELEASE_BUILD_STEP = (
@@ -52,22 +58,35 @@ def test_container_build_cache_bypasses_base_and_runtime_layers(
     assert cache_settings["no-cache-filters"] == "base,runtime"
 
 
-def validation_cache_import(cache_from: str, event: str, attempt: str) -> str:
+def validation_cache_import(
+    cache_from: str, event: str, attempt: str, *, cold: bool = False
+) -> str:
     if "${{" not in cache_from:
         return cache_from
     # Evaluate only the supported guard shape, reading the literals from YAML.
     guard = re.fullmatch(
         r"\$\{\{\s*\(github\.event_name != '([^']*)' \|\| github\.run_attempt == '([^']*)'\)"
-        r" && '([^']+)' \|\| '([^']*)'\s*\}\}",
+        r" && (?:'([^']+)'|\(matrix\.cache == 'cold' && "
+        r"format\('([^']+)', github\.run_id\) \|\| '([^']+)'\))"
+        r" \|\| '([^']*)'\s*\}\}",
         cache_from,
     )
     assert guard is not None, f"unexpected cache import expression: {cache_from!r}"
-    excluded_event, first_attempt, enabled, disabled = guard.groups()
-    return enabled if event != excluded_event or attempt == first_attempt else disabled
+    excluded_event, first_attempt, plain, cold_scope, warm_scope, disabled = (
+        guard.groups()
+    )
+    if event == excluded_event and attempt != first_attempt:
+        return disabled
+    if cold:
+        assert cold_scope is not None, "expected an isolated cold import"
+        return cold_scope.format("12345")
+    return plain or warm_scope
 
 
 @pytest.mark.parametrize(
-    ("workflow_path", "job_name", "step_name"), VALIDATION_BUILD_STEPS
+    ("workflow_path", "job_name", "step_name"),
+    [*VALIDATION_BUILD_STEPS, PR_FINAL_BUILD_STEP],
+    ids=["pr-runtime", "integration-runtime", "pr-final"],
 )
 @pytest.mark.parametrize(
     ("event", "attempt", "expected"),
@@ -96,6 +115,38 @@ def pr_docker_build():
         (REPO_ROOT / ".github/workflows/docker-build.yml").read_text(encoding="utf-8")
     )
     return workflow["jobs"]["build"]
+
+
+@pytest.mark.parametrize("build_step", [PR_RUNTIME_BUILD_STEP, PR_FINAL_BUILD_STEP])
+def test_pr_docker_cache_matrix_is_read_only_and_uses_fresh_builders(build_step):
+    job = pr_docker_build()
+    assert job["strategy"]["matrix"]["cache"] == (
+        "${{ contains(github.event.pull_request.labels.*.name, 'area:docker') "
+        '&& fromJSON(\'["warm","cold"]\') || fromJSON(\'["warm"]\') }}'
+    )
+    assert job["strategy"]["fail-fast"] is False
+    assert job["needs"] == ["test"]
+    inputs = build_inputs(*build_step)
+    builder_id = (
+        "final-builder" if build_step == PR_FINAL_BUILD_STEP else "runtime-builder"
+    )
+    assert inputs["builder"] == f"${{{{ steps.{builder_id}.outputs.name }}}}"
+    builders = {
+        step["id"]
+        for step in job["steps"]
+        if step.get("uses", "").startswith("docker/setup-buildx-action@")
+    }
+    assert builders == {"runtime-builder", "final-builder"}
+    assert inputs["load"] is True
+    assert inputs["push"] is False
+    assert "cache-to" not in inputs
+    assert validation_cache_import(
+        inputs["cache-from"], "pull_request", "1", cold=True
+    ) == ("type=gha,scope=pr-cold-12345")
+    assert (
+        validation_cache_import(inputs["cache-from"], "pull_request", "2", cold=True)
+        == ""
+    )
 
 
 def test_pr_docker_build_only_caches_npm_downloads_and_always_builds_frontend():
