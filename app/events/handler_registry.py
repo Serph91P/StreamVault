@@ -476,9 +476,15 @@ class EventHandlerRegistry:
         return await self.twitch_api.list_eventsub_subscriptions(user_id=user_id)
 
     async def _subscription_ids(
-        self, user_id: str | None, subscription_id: str | None
+        self,
+        user_id: str | None,
+        subscription_id: str | None,
+        *,
+        confirm_absence_of: list[str] | None = None,
     ) -> list[str]:
-        snapshot = await self.list_subscriptions(user_id=user_id)
+        snapshot = await self.twitch_api.list_eventsub_subscriptions(
+            user_id=user_id, confirm_absence_of=confirm_absence_of
+        )
         ids = []
         for row in snapshot["data"]:
             identity = cast(str, row["id"])  # Validated by the adapter.
@@ -529,7 +535,13 @@ class EventHandlerRegistry:
             )
 
         try:
-            remaining = await self._subscription_ids(user_id, subscription_id)
+            remaining = await self._subscription_ids(
+                user_id,
+                subscription_id,
+                confirm_absence_of=[
+                    row["id"] for row in results if row["status"] == "deleted"
+                ],
+            )
         except (OSError, NonRetryableError, ValueError) as error:
             logger.warning(
                 "EventSub deletion readback failed (%s)", type(error).__name__

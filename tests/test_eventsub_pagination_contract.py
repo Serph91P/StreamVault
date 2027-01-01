@@ -52,6 +52,9 @@ class Provider:
         self.hang_after_delete = None
         self.fail_readback = False
         self.transient_page = None
+        self.shift_readback = None
+        self.lookup_status = 200
+        self.lookups = []
 
     async def request(self, request):
         if request.headers.get("Client-ID") != "synthetic-eventsub-client":
@@ -81,7 +84,24 @@ class Provider:
             return web.Response(status=204)
         if request.method != "GET":
             return web.Response(status=405)
+        if lookup := request.query.get("subscription_id"):
+            self.lookups.append(lookup)
+            if self.lookup_status != 200:
+                return web.Response(status=self.lookup_status)
+            return web.json_response(
+                {
+                    "data": [row for row in self.rows if row["id"] == lookup],
+                    "total": len(self.rows),
+                    "pagination": {},
+                }
+            )
         offset = int(cursor or "0")
+        if offset == 1 and self.complete_reads_before_delete is not None:
+            if self.shift_readback == "shrink":
+                self.rows.pop(0)
+            elif self.shift_readback == "replace":
+                self.rows.pop(0)
+                self.rows.append(subscription("newcomer"))
         if self.fail_readback and self.complete_reads_before_delete is not None:
             return web.Response(status=503)
         if self.transient_page == offset:
@@ -621,6 +641,51 @@ async def test_single_delete_checks_provider_state_after_ack(environment):
     assert [row["id"] for row in env.provider.rows] == ["first", "last"]
     assert env.provider.complete_reads_before_delete == 1
     assert env.provider.complete_reads == 2
+
+
+@pytest.mark.parametrize("suffix", ["", "/target"])
+@pytest.mark.parametrize("shift", ["shrink", "replace"])
+async def test_shifted_readback_never_confirms_missing_target(
+    environment, suffix, shift
+):
+    env = environment
+    env.provider.rows = [subscription("earlier"), subscription("target")]
+    env.provider.sticky_delete = True
+    env.provider.shift_readback = shift
+
+    response = await env.client.delete(f"/api/streamers/subscriptions{suffix}")
+
+    actual = [row["id"] for row in env.provider.rows]
+    assert actual == (["target"] if shift == "shrink" else ["target", "newcomer"])
+    assert [call[2] for call in env.provider.calls if call[0] == "DELETE"] == (
+        ["target"] if suffix else ["earlier", "target"]
+    )
+    assert env.provider.lookups == (["target"] if shift == "replace" else [])
+    if suffix:
+        assert response.status_code == 500
+    else:
+        assert response.status_code == 200
+        payload = response.json()
+        assert payload["success"] is False
+        assert payload["total_deleted"] == 0
+        assert payload["total_failed"] == 2
+        assert payload["remaining"] is None
+
+
+@pytest.mark.parametrize("lookup_status", [200, 503])
+async def test_paginated_readback_checks_missing_id_without_retry(
+    environment, lookup_status
+):
+    env = environment
+    env.provider.rows.append(subscription("third"))
+    env.provider.lookup_status = lookup_status
+
+    response = await env.client.delete("/api/streamers/subscriptions/first")
+
+    assert [row["id"] for row in env.provider.rows] == ["last", "third"]
+    assert [call[2] for call in env.provider.calls if call[0] == "DELETE"] == ["first"]
+    assert env.provider.lookups == ["first"]
+    assert response.status_code == (200 if lookup_status == 200 else 500)
 
 
 async def test_verify_does_not_turn_failed_enumeration_into_absence(environment):

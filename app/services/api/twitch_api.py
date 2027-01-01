@@ -175,11 +175,16 @@ class TwitchAPIService:
         )
 
     async def list_eventsub_subscriptions(
-        self, *, user_id: str | None = None
+        self,
+        *,
+        user_id: str | None = None,
+        confirm_absence_of: Sequence[str] | None = None,
     ) -> EventSubSnapshot:
-        """Return a complete cursor traversal or raise, never a partial snapshot."""
+        """Traverse all pages, with stricter consistency for deletion readback."""
         rows: dict[str, dict[str, object]] = {}
         cursors: set[str] = set()
+        readback_total: int | None = None
+        is_readback = confirm_absence_of is not None
         params = {"user_id": user_id} if user_id is not None else {}
         async with asyncio.timeout(EVENTSUB_FETCH_TIMEOUT):
             for _ in range(EVENTSUB_MAX_PAGES):
@@ -210,14 +215,28 @@ class TwitchAPIService:
                 cursor = pagination.get("cursor", "")
                 if not isinstance(cursor, str):
                     raise ValueError("Invalid EventSub cursor")
-                if not cursor:
+                if is_readback or not cursor:
                     total = page.get("total")
                     if type(total) is not int or total < 0:
                         raise ValueError("Invalid EventSub total")
-                    # The app-wide total can only prove a shortfall in an
-                    # unfiltered walk. Rows seen earlier may since be gone.
-                    if user_id is None and total > len(rows):
+                    if is_readback:
+                        if readback_total is not None and total != readback_total:
+                            raise ValueError("EventSub total changed during readback")
+                        readback_total = total
+                    if (
+                        not cursor
+                        and user_id is None
+                        and (total > len(rows) or (is_readback and total != len(rows)))
+                    ):
                         raise ValueError("Incomplete EventSub enumeration")
+                if not cursor:
+                    # A cursor walk is not a snapshot. Equal totals can hide a
+                    # replacement, so confirm missing IDs without a cursor.
+                    # This shares the traversal's deadline and never retries a DELETE.
+                    if cursors and confirm_absence_of:
+                        for identity in confirm_absence_of:
+                            if identity not in rows:
+                                await self._confirm_eventsub_absent(identity)
                     return {
                         "data": list(rows.values()),
                         "total": len(rows),
@@ -228,6 +247,18 @@ class TwitchAPIService:
                 cursors.add(cursor)
                 params["after"] = cursor
         raise ValueError("EventSub pagination exceeded page limit")
+
+    async def _confirm_eventsub_absent(self, subscription_id: str) -> None:
+        response = await self._eventsub_request(
+            "GET", params={"subscription_id": subscription_id}
+        )
+        if response.status_code != 200:
+            raise ConnectionError(
+                f"EventSub lookup failed: HTTP {response.status_code}"
+            )
+        page = self._json(response)
+        if page.get("data") != [] or page.get("pagination") != {}:
+            raise ValueError("EventSub lookup did not confirm absence")
 
     async def create_eventsub_subscription(self, payload: Mapping[str, object]) -> int:
         response = await self._eventsub_request("POST", payload=payload)
