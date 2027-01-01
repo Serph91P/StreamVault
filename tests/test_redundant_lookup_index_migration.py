@@ -16,6 +16,7 @@ predecessor = history_tests.predecessor
 
 HISTORY = "20261228_recording_history"
 CLEANUP = "20261229_redundant_lookups"
+RECEIPT = "sv_20261229_dropped_lookup_indexes"
 PAIRS = {
     "ix_api_keys_key_hash": "api_keys_key_hash_key",
     "idx_notification_settings_streamer_id": "notification_settings_streamer_id_key",
@@ -322,6 +323,111 @@ def test_split_migration_scope_refuses_atomically(predecessor, direction):
     _migrate(predecessor, CLEANUP)
     assert predecessor._alembic_revision() == CLEANUP
     assert _indexes(predecessor) == cleaned_indexes
+
+
+@pytest.mark.parametrize("drift", ["foreign-owner", "wrong-shape", "empty-history"])
+def test_upgrade_refuses_legacy_homonym_atomically(predecessor, drift):
+    _migrate(predecessor, HISTORY)
+    engine = predecessor._engine()
+
+    def snapshot(connection):
+        return (
+            connection.exec_driver_sql(
+                "SELECT 'public.migrations'::regclass::oid, "
+                "'public.saved_migrations'::regclass::oid, "
+                f"to_regclass('public.{RECEIPT}')"
+            ).one(),
+            connection.exec_driver_sql("TABLE public.migrations").all(),
+            connection.exec_driver_sql(
+                "SELECT * FROM public.saved_migrations ORDER BY script_name"
+            ).all(),
+        )
+
+    with engine.begin() as connection:
+        connection.exec_driver_sql(
+            "ALTER TABLE public.migrations RENAME TO saved_migrations"
+        )
+        if drift == "wrong-shape":
+            connection.exec_driver_sql("CREATE TABLE public.migrations (other text)")
+        else:
+            connection.exec_driver_sql(
+                "CREATE TABLE public.migrations (LIKE public.saved_migrations INCLUDING ALL)"
+            )
+            if drift == "foreign-owner":
+                connection.exec_driver_sql(
+                    "INSERT INTO public.migrations SELECT * FROM public.saved_migrations"
+                )
+                connection.exec_driver_sql(
+                    "ALTER TABLE public.migrations OWNER TO pg_database_owner"
+                )
+        before = snapshot(connection)
+    expected = _indexes(predecessor)
+    assert PAIRS.keys() <= expected.keys() and before[0][2] is None
+    assert len(before[2]) == 48
+    with pytest.raises(RuntimeError, match="legacy history"):
+        _migrate(predecessor, CLEANUP)
+    assert predecessor._alembic_revision() == HISTORY
+    assert _indexes(predecessor) == expected
+    with engine.connect() as connection:
+        assert snapshot(connection) == before
+
+
+@pytest.mark.parametrize(
+    "foreign_owner", [True, False], ids=["foreign-owner", "unmarked-copy"]
+)
+def test_downgrade_refuses_receipt_homonym_atomically(predecessor, foreign_owner):
+    _migrate(predecessor, CLEANUP)
+    engine = predecessor._engine()
+
+    def snapshot(connection):
+        return (
+            connection.exec_driver_sql(
+                f"SELECT 'public.{RECEIPT}'::regclass::oid, "
+                "'public.saved_receipt'::regclass::oid"
+            ).one(),
+            connection.exec_driver_sql(
+                f"SELECT dropped_indexes FROM public.{RECEIPT}"
+            ).scalar_one(),
+            connection.exec_driver_sql(
+                "SELECT dropped_indexes FROM public.saved_receipt"
+            ).scalar_one(),
+            connection.exec_driver_sql(
+                "SELECT * FROM public.migrations ORDER BY script_name"
+            ).all(),
+        )
+
+    with engine.begin() as connection:
+        connection.exec_driver_sql(
+            f"ALTER TABLE public.{RECEIPT} RENAME TO saved_receipt"
+        )
+        connection.exec_driver_sql(
+            f"CREATE TABLE public.{RECEIPT} (LIKE public.saved_receipt INCLUDING ALL)"
+        )
+        connection.exec_driver_sql(
+            f"INSERT INTO public.{RECEIPT} VALUES (ARRAY[]::text[])"
+        )
+        if foreign_owner:
+            connection.exec_driver_sql(
+                f"ALTER TABLE public.{RECEIPT} OWNER TO pg_database_owner"
+            )
+        before = snapshot(connection)
+    expected = _indexes(predecessor)
+    assert PAIRS.keys().isdisjoint(expected)
+    assert before[1] == [] and set(before[2]) == PAIRS.keys() and len(before[3]) == 48
+    with pytest.raises(RuntimeError, match="rollback receipt identity"):
+        with engine.begin() as connection:
+            command.downgrade(predecessor._alembic_config(connection), HISTORY)
+    assert predecessor._alembic_revision() == CLEANUP
+    assert _indexes(predecessor) == expected
+    with engine.begin() as connection:
+        assert snapshot(connection) == before
+        connection.exec_driver_sql(f"DROP TABLE public.{RECEIPT}")
+        connection.exec_driver_sql(
+            f"ALTER TABLE public.saved_receipt RENAME TO {RECEIPT}"
+        )
+        command.downgrade(predecessor._alembic_config(connection), HISTORY)
+    assert predecessor._alembic_revision() == HISTORY
+    assert PAIRS.keys() <= _indexes(predecessor).keys()
 
 
 def test_downgrade_refuses_a_reused_name_without_partial_recreates(predecessor):

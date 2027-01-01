@@ -18,6 +18,7 @@ depends_on = None
 logger = logging.getLogger("streamvault")
 _RECEIPT_NAME = "sv_20261229_dropped_lookup_indexes"
 _RECEIPT = f"public.{_RECEIPT_NAME}"
+_RECEIPT_COMMENT = "StreamVault #1221: rollback receipt for 20261229_redundant_lookups"
 
 
 class _Pair(NamedTuple):
@@ -84,6 +85,7 @@ class _Identity(NamedTuple):
 
 class _Scope(NamedTuple):
     ledger_oid: int
+    owner_oid: int
     namespace_oid: int
     schema: str
     receipt_oid: int | None
@@ -97,7 +99,22 @@ def _scope(bind: Connection) -> _Scope:
     # the ledger can move independently, leaving the receipt out of sight.
     row = bind.execute(
         text("""
-        SELECT v.oid, n.oid, n.nspname, r.oid, legacy.oid,
+        SELECT v.oid, v.relowner, n.oid, n.nspname, r.oid, legacy.oid,
+               r.relkind = 'r' AND r.relpersistence = 'p' AND r.relowner = v.relowner
+               AND NOT r.relispartition AND NOT r.relrowsecurity
+               AND pg_catalog.obj_description(r.oid, 'pg_class') = :receipt_comment
+               AND NOT EXISTS (
+                   SELECT FROM pg_catalog.pg_inherits h WHERE r.oid IN (h.inhrelid, h.inhparent)
+               )
+               AND ARRAY(
+                   SELECT a.attname::text FROM pg_catalog.pg_attribute a
+                   WHERE a.attrelid = r.oid AND a.attnum > 0 AND NOT a.attisdropped
+               ) = ARRAY['dropped_indexes']
+               AND EXISTS (
+                   SELECT FROM pg_catalog.pg_attribute a
+                   WHERE a.attrelid = r.oid AND a.attname = 'dropped_indexes'
+                     AND a.atttypid = 'pg_catalog.text[]'::regtype AND a.attnotnull
+               ) AS receipt_matches,
                EXISTS (
                    SELECT FROM pg_catalog.pg_class other_receipt
                    WHERE other_receipt.relname = :receipt
@@ -108,30 +125,70 @@ def _scope(bind: Connection) -> _Scope:
         LEFT JOIN pg_catalog.pg_class r ON r.relnamespace = n.oid AND r.relname = :receipt
         LEFT JOIN pg_catalog.pg_class legacy ON legacy.oid = pg_catalog.to_regclass('migrations')
             AND legacy.relnamespace = n.oid AND legacy.relkind = 'r' AND legacy.relpersistence = 'p'
+            AND legacy.relowner = v.relowner AND NOT legacy.relispartition AND NOT legacy.relrowsecurity
+            AND NOT EXISTS (
+                SELECT FROM pg_catalog.pg_inherits h WHERE legacy.oid IN (h.inhrelid, h.inhparent)
+            )
+            AND ARRAY(
+                SELECT a.attname || ':' || pg_catalog.format_type(a.atttypid, a.atttypmod)
+                FROM pg_catalog.pg_attribute a
+                WHERE a.attrelid = legacy.oid AND a.attnum > 0 AND NOT a.attisdropped
+                ORDER BY a.attname
+            ) = ARRAY['applied_at:timestamp with time zone', 'id:integer',
+                      'script_name:character varying(255)', 'success:boolean']
         WHERE v.oid = pg_catalog.to_regclass('alembic_version')
           AND v.relkind = 'r' AND v.relpersistence = 'p'
     """),
-        {"receipt": _RECEIPT_NAME},
+        {"receipt": _RECEIPT_NAME, "receipt_comment": _RECEIPT_COMMENT},
     ).one_or_none()
     if row is None:
         raise RuntimeError(
             "Lookup-index migration scope is ambiguous: no persistent Alembic ledger"
         )
-    ledger_oid, namespace_oid, schema, receipt_oid, legacy_oid, receipt_elsewhere = row
+    (
+        ledger_oid,
+        owner_oid,
+        namespace_oid,
+        schema,
+        receipt_oid,
+        legacy_oid,
+        receipt_matches,
+        receipt_elsewhere,
+    ) = row
     if receipt_elsewhere:
         raise RuntimeError(
             "Lookup-index migration scope is ambiguous: receipt outside the active ledger schema"
         )
     if legacy_oid is None:
         raise RuntimeError(
-            "Lookup-index migration scope is ambiguous: legacy history and Alembic ledger disagree"
+            "Lookup-index migration scope is ambiguous: legacy history and Alembic ledger disagree "
+            "on schema, ownership, or table structure"
         )
-    return _Scope(ledger_oid, namespace_oid, schema, receipt_oid, legacy_oid)
+    if receipt_oid is not None and receipt_matches is not True:
+        raise RuntimeError("Lookup-index rollback receipt identity is unverified")
+    return _Scope(ledger_oid, owner_oid, namespace_oid, schema, receipt_oid, legacy_oid)
 
 
 def _require_scope(bind: Connection, scope: _Scope) -> None:
     if _scope(bind) != scope:
         raise RuntimeError("Lookup-index ledger or receipt namespace changed")
+
+
+def _lock_ledgers(bind: Connection, scope: _Scope) -> None:
+    schema = bind.dialect.identifier_preparer.quote_schema(scope.schema)
+    bind.exec_driver_sql(
+        f"LOCK TABLE ONLY {schema}.alembic_version, ONLY {schema}.migrations "
+        "IN SHARE ROW EXCLUSIVE MODE"
+    )
+    _require_scope(bind, scope)
+    if not bind.exec_driver_sql(f"""
+        SELECT count(DISTINCT script_name) >= 48
+               AND bool_or(script_name = '041_encrypt_proxy_credentials_after_schema.py')
+        FROM ONLY {schema}.migrations WHERE success IS TRUE
+    """).scalar_one():
+        raise RuntimeError(
+            "Lookup-index migration scope is ambiguous: legacy history is incomplete"
+        )
 
 
 _MATCH = text("""
@@ -258,6 +315,8 @@ def upgrade() -> None:
     if bind.dialect.name != "postgresql":
         return
     scope = _scope(bind)
+    _configure(bind)
+    _lock_ledgers(bind, scope)
     if scope.schema != "public":
         if scope.receipt_oid is not None:
             raise RuntimeError("Lookup-index rollback receipt is outside public")
@@ -265,10 +324,20 @@ def upgrade() -> None:
             "Retaining lookup indexes: both migration ledgers are outside public"
         )
         return
-    _configure(bind)
+    if scope.receipt_oid is not None:
+        raise RuntimeError("Lookup-index rollback receipt already exists")
+    if not bind.execute(
+        text("SELECT pg_catalog.pg_get_userbyid(:owner_oid) = current_user"),
+        {"owner_oid": scope.owner_oid},
+    ).scalar_one():
+        raise RuntimeError(
+            "Lookup-index upgrade must run as the migration ledger owner"
+        )
     bind.exec_driver_sql(
         f"CREATE TABLE {_RECEIPT} (dropped_indexes pg_catalog.text[] NOT NULL)"
     )
+    # Unlike a persisted OID, the table marker survives a logical dump/restore.
+    bind.exec_driver_sql(f"COMMENT ON TABLE {_RECEIPT} IS '{_RECEIPT_COMMENT}'")
     created = _scope(bind)
     receipt_oid = created.receipt_oid
     if (
@@ -355,6 +424,8 @@ def downgrade() -> None:
     if bind.dialect.name != "postgresql":
         return
     scope = _scope(bind)
+    _configure(bind)
+    _lock_ledgers(bind, scope)
     if scope.schema != "public":
         if scope.receipt_oid is not None:
             raise RuntimeError("Lookup-index rollback receipt is outside public")
@@ -362,14 +433,16 @@ def downgrade() -> None:
     receipt_oid = scope.receipt_oid
     if receipt_oid is None:
         raise RuntimeError("Lookup-index rollback receipt is missing in public")
-    _configure(bind)
     bind.exec_driver_sql(f"LOCK TABLE ONLY {_RECEIPT} IN ACCESS EXCLUSIVE MODE")
-    locked_oid, dropped = bind.exec_driver_sql(
-        f"SELECT tableoid, dropped_indexes FROM ONLY {_RECEIPT}"
-    ).one()
-    if locked_oid != receipt_oid or not _holds_exclusive_lock(bind, receipt_oid):
+    if not _holds_exclusive_lock(bind, receipt_oid):
         raise RuntimeError("Lookup-index receipt namespace changed while locking")
     _require_scope(bind, scope)
+    rows = bind.exec_driver_sql(
+        f"SELECT tableoid, dropped_indexes FROM ONLY {_RECEIPT} LIMIT 2"
+    ).all()
+    if len(rows) != 1 or rows[0][0] != receipt_oid:
+        raise RuntimeError("Invalid lookup-index rollback receipt")
+    _, dropped = rows[0]
     if len(set(dropped)) != len(dropped) or set(dropped) - {
         pair.plain for pair in _PAIRS
     }:
